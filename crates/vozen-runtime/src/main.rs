@@ -3517,7 +3517,12 @@ fn spawn_vote_retention(store: Arc<Mutex<SqliteStore>>) {
         loop {
             interval.tick().await;
             if let Ok(store) = store.lock() {
-                let _ = purge_vote_retention(&store, system_now_ms());
+                let now = system_now_ms();
+                let _ = purge_vote_retention(&store, now);
+                // Giveaway entries, votes, awards and winner DMs: 90 days after the end.
+                if let Err(error) = store.purge_finished_giveaway_participants(now) {
+                    eprintln!("[retention] giveaway participant purge failed: {error}");
+                }
             }
         }
     });

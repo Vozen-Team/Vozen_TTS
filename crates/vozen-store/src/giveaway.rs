@@ -112,6 +112,9 @@ pub struct GiveawayAward {
     pub dm_blocked: bool,
 }
 
+/// How long giveaway participant data is kept after the giveaway ends (90 days).
+pub const GIVEAWAY_PARTICIPANT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GiveawayClick {
     /// The free entry was recorded: one entry, the same weight as a TTS vote.
@@ -348,6 +351,34 @@ impl SqliteStore {
             params![id, error],
         )?;
         Ok(())
+    }
+
+    /// Deletes participant data (free entries, votes, awards and winner-DM records) of giveaways
+    /// that ended more than [`GIVEAWAY_PARTICIPANT_RETENTION_MS`] ago. The campaign row (prize,
+    /// dates, no personal data) is kept. A giveaway with an accepted prize that is still waiting
+    /// for delivery keeps its rows until the prize is delivered. Returns the rows removed.
+    pub fn purge_finished_giveaway_participants(&self, now: i64) -> Result<usize, StoreError> {
+        let cutoff = now.saturating_sub(GIVEAWAY_PARTICIPANT_RETENTION_MS);
+        let finished = "SELECT g.id FROM giveaway g
+            WHERE g.status IN ('closed','cancelled') AND g.ends_at < ?1
+            AND NOT EXISTS (SELECT 1 FROM giveaway_award a WHERE a.giveaway_id=g.id
+                AND a.accepted_at IS NOT NULL AND a.expires_at IS NULL)";
+        let tx = self.connection().unchecked_transaction()?;
+        let mut removed = tx.execute(
+            &format!(
+                "DELETE FROM giveaway_dm WHERE award_id IN
+                 (SELECT id FROM giveaway_award WHERE giveaway_id IN ({finished}))"
+            ),
+            [cutoff],
+        )?;
+        for table in ["giveaway_award", "giveaway_vote", "giveaway_entry"] {
+            removed += tx.execute(
+                &format!("DELETE FROM {table} WHERE giveaway_id IN ({finished})"),
+                [cutoff],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Shuffled tickets for a draw. The free entry and the TTS vote are the same ticket (one per
@@ -1106,6 +1137,63 @@ mod free_entry_tests {
             GiveawayClick::Closed
         );
         assert!(tickets(&db, id, false).is_empty());
+    }
+
+    fn participant_rows(db: &SqliteStore, id: i64) -> i64 {
+        db.connection()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM giveaway_entry WHERE giveaway_id=?1)
+                 + (SELECT COUNT(*) FROM giveaway_vote WHERE giveaway_id=?1)
+                 + (SELECT COUNT(*) FROM giveaway_award WHERE giveaway_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn participant_data_is_deleted_90_days_after_the_giveaway_ends() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        db.giveaway_click("100", "300", id, "601", "join", NOW)
+            .unwrap();
+        vote(&db, id, "602", 0, "evt-602");
+        db.giveaway_draw(id, None, &["601".into()], NOW + HOUR)
+            .unwrap();
+        assert_eq!(participant_rows(&db, id), 3);
+        let ended = NOW + HOUR;
+        assert_eq!(
+            db.purge_finished_giveaway_participants(ended + GIVEAWAY_PARTICIPANT_RETENTION_MS)
+                .unwrap(),
+            0,
+            "kept until the 90 days have passed"
+        );
+        assert!(
+            db.purge_finished_giveaway_participants(ended + GIVEAWAY_PARTICIPANT_RETENTION_MS + 1)
+                .unwrap()
+                >= 3
+        );
+        assert_eq!(participant_rows(&db, id), 0);
+        assert_eq!(db.giveaways("100").unwrap().len(), 1, "campaign row kept");
+    }
+
+    #[test]
+    fn a_prize_waiting_for_delivery_keeps_its_giveaway_rows() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        db.giveaway_click("100", "300", id, "601", "join", NOW)
+            .unwrap();
+        db.giveaway_draw(id, None, &["601".into()], NOW + HOUR)
+            .unwrap();
+        db.connection()
+            .execute(
+                "UPDATE giveaway_award SET accepted_at=?2 WHERE giveaway_id=?1",
+                params![id, NOW + HOUR],
+            )
+            .unwrap();
+        let later = NOW + HOUR + GIVEAWAY_PARTICIPANT_RETENTION_MS + 1;
+        assert_eq!(db.purge_finished_giveaway_participants(later).unwrap(), 0);
+        assert_eq!(participant_rows(&db, id), 2);
     }
 
     #[test]
