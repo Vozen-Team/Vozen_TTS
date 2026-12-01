@@ -253,6 +253,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spoken_preference_confirmation_explains_the_playback_limit() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let sink = TranslationPreferenceGatewaySink::new(store).expect("sink");
+        let params = BTreeMap::from([("locale", "es".into())]);
+        for (locale, saved, cleared) in [
+            (
+                "en-US",
+                "Spoken translation preference saved: **es**. Playback does not use this preference yet.",
+                "Spoken translation preference cleared.",
+            ),
+            (
+                "pt-BR",
+                "Preferência de tradução da fala guardada: **es**. A reprodução ainda não usa esta preferência.",
+                "Preferência de tradução da fala removida.",
+            ),
+        ] {
+            assert_eq!(
+                sink.message("translation.speakOn", locale, None, &params)
+                    .expect("saved confirmation"),
+                saved,
+            );
+            assert_eq!(
+                sink.message("translation.speakOff", locale, None, &BTreeMap::new())
+                    .expect("cleared confirmation"),
+                cleared,
+            );
+        }
+    }
+
+    #[test]
     fn preference_updates_preserve_unrelated_translation_fields() {
         let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
         let sink = TranslationPreferenceGatewaySink::new(Arc::clone(&store)).expect("sink");

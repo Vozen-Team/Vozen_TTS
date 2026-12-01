@@ -744,18 +744,12 @@ impl GatewayEventSink for TranslationTextGatewaySink {
                         )?
                     }
                 }
-                ExplicitTranslationOutcome::Disabled => {
-                    if is_preview {
-                        "Translation is currently disabled.".to_owned()
-                    } else {
-                        self.message(
-                            "translation.disabled",
-                            &command.locale,
-                            guild_locale,
-                            &parameters,
-                        )?
-                    }
-                }
+                ExplicitTranslationOutcome::Disabled => self.message(
+                    "translation.disabled",
+                    &command.locale,
+                    guild_locale,
+                    &parameters,
+                )?,
                 ExplicitTranslationOutcome::QuotaExceeded => {
                     if is_preview {
                         "The rolling 30-day translation limit has been reached.".to_owned()
