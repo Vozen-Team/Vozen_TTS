@@ -49,3 +49,21 @@ curl -X POST https://<api-host>/api/admin/privacy/block \
 Not covered here: the website session and dashboard (they still accept a Discord login from the
 account), and the Vozen Helper and Vozen Music bots, which keep their own data. Repeat the
 procedure there.
+
+## Live transcription (`/transcribe`)
+
+- Only members who press **Consent to be transcribed** are transcribed. The consent text states
+  that the person is at least 13 and at least the age of digital consent in their country.
+- When transcription starts, the bot posts the announcement (text) and speaks a notice in the
+  call. Whenever someone joins the call while it runs, the bot posts a notice that mentions them
+  (in the voice channel chat, or the announcement channel if it cannot post there) and speaks the
+  notice again. A member who rejoins within 60 seconds is not announced twice.
+- While it runs, the announcement message says transcription is ON and, where the bot has the
+  Set Voice Channel Status permission, the voice channel status shows "🔴 Live transcription ON
+  (Vozen)". Both are cleared when transcription stops. If the bot process stops unexpectedly, the
+  status can remain until the channel empties; the bot is deafened again after a restart, so
+  nothing is recorded.
+- Transcripts are attributed using Discord's per-member audio streams, which arrive already
+  tagged with the member's user ID. Vozen never analyses a voice to find out who is speaking.
+  **Never add speaker identification, diarization, voiceprints or any other voice biometrics**:
+  that would be biometric processing (GDPR art. 9, Illinois BIPA) and is excluded by policy.

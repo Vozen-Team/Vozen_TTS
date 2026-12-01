@@ -245,6 +245,23 @@ mod tests {
                 "{locale} consent lacks the age statement: {announcement}"
             );
             assert!(chars(&announcement) <= 2_000, "{locale} announcement");
+            let join = message("stt.joinNotice");
+            assert!(
+                join.contains("{user}") && join.contains("{link}"),
+                "{locale} join notice placeholders: {join}"
+            );
+            // Ten mentions and a message link still fit in one Discord message.
+            assert!(
+                chars(&join) + 10 * 24 + 100 <= 2_000,
+                "{locale} join notice"
+            );
+            let spoken = message("stt.voiceNotice");
+            assert!(
+                !spoken.contains(['*', '`', '{']),
+                "{locale} spoken notice must be plain text: {spoken}"
+            );
+            let status = message("stt.voiceStatus");
+            assert!(chars(&status) <= 500, "{locale} voice channel status");
         }
     }
 

@@ -585,7 +585,10 @@
     "voice.config.summary",
     "voice.config.title",
     "speak.authorOptedOut",
-    "welcome.aiVoices"
+    "welcome.aiVoices",
+    "stt.joinNotice",
+    "stt.voiceNotice",
+    "stt.voiceStatus"
   ],
   "messages": {
     "en": {
@@ -1134,7 +1137,10 @@
       "voice.config.summary": "Current selection: **{voice}** · engine **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Voice setup** — pick your options below, then press **Save**. Nothing changes until you do.",
       "speak.authorOptedOut": "I won't read that message: its author turned off being read aloud with `/voice opt-out`.",
-      "welcome.aiVoices": "Vozen voices are AI-generated (synthetic speech)."
+      "welcome.aiVoices": "Vozen voices are AI-generated (synthetic speech).",
+      "stt.joinNotice": "🎙️ {user} — live transcription is ON in this call. Only people who consent are transcribed; to consent or read the details, see {link}. Withdraw anytime with `/transcribe revoke`.",
+      "stt.voiceNotice": "Live transcription is on in this call. Only people who consent with the button in the text chat are transcribed.",
+      "stt.voiceStatus": "🔴 Live transcription ON (Vozen)"
     },
     "pt": {
       "speak.emptyMessage": "Essa mensagem não tem texto para ler em voz alta.",
@@ -1682,7 +1688,10 @@
       "voice.config.summary": "Seleção atual: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuração de voz** — escolhe as opções abaixo e carrega em **Guardar**. Nada muda até o fazeres.",
       "speak.authorOptedOut": "Não vou ler essa mensagem: o autor desativou a leitura em voz alta com `/voice opt-out`.",
-      "welcome.aiVoices": "As vozes do Vozen são geradas por IA (voz sintética)."
+      "welcome.aiVoices": "As vozes do Vozen são geradas por IA (voz sintética).",
+      "stt.joinNotice": "🎙️ {user} — a transcrição ao vivo está LIGADA nesta chamada. Só quem consente é transcrito; para consentir ou ver os detalhes, vê {link}. Podes retirar quando quiseres com `/transcribe revoke`.",
+      "stt.voiceNotice": "A transcrição ao vivo está ligada nesta chamada. Só é transcrito quem consentir no botão do chat de texto.",
+      "stt.voiceStatus": "🔴 Transcrição ao vivo LIGADA (Vozen)"
     },
     "es": {
       "speak.emptyMessage": "Ese mensaje no tiene texto para leer en voz alta.",
@@ -2230,7 +2239,10 @@
       "voice.config.summary": "Selección actual: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuración de voz** — elige las opciones de abajo y pulsa **Guardar**. Nada cambiará hasta entonces.",
       "speak.authorOptedOut": "No voy a leer ese mensaje: su autor desactivó la lectura en voz alta con `/voice opt-out`.",
-      "welcome.aiVoices": "Las voces de Vozen están generadas por IA (voz sintética)."
+      "welcome.aiVoices": "Las voces de Vozen están generadas por IA (voz sintética).",
+      "stt.joinNotice": "🎙️ {user} — la transcripción en vivo está ACTIVADA en esta llamada. Solo se transcribe a quienes consienten; para consentir o ver los detalles, mira {link}. Puedes retirarlo cuando quieras con `/transcribe revoke`.",
+      "stt.voiceNotice": "La transcripción en vivo está activada en esta llamada. Solo se transcribe a quien consienta con el botón del chat de texto.",
+      "stt.voiceStatus": "🔴 Transcripción en vivo ACTIVADA (Vozen)"
     },
     "fr": {
       "speak.emptyMessage": "Ce message n'a pas de texte à lire à voix haute.",
@@ -2778,7 +2790,10 @@
       "voice.config.summary": "Sélection actuelle : **{voice}** · moteur **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuration de la voix** — choisissez les options ci-dessous, puis appuyez sur **Enregistrer**. Rien ne change avant cela.",
       "speak.authorOptedOut": "Je ne lirai pas ce message : son auteur a désactivé la lecture à voix haute avec `/voice opt-out`.",
-      "welcome.aiVoices": "Les voix de Vozen sont générées par IA (voix de synthèse)."
+      "welcome.aiVoices": "Les voix de Vozen sont générées par IA (voix de synthèse).",
+      "stt.joinNotice": "🎙️ {user} — la transcription en direct est ACTIVÉE dans cet appel. Seules les personnes qui consentent sont transcrites ; pour consentir ou voir les détails, consultez {link}. Vous pouvez vous rétracter à tout moment avec `/transcribe revoke`.",
+      "stt.voiceNotice": "La transcription en direct est activée dans cet appel. Seules les personnes qui consentent avec le bouton du salon textuel sont transcrites.",
+      "stt.voiceStatus": "🔴 Transcription en direct ACTIVÉE (Vozen)"
     },
     "de": {
       "speak.emptyMessage": "Diese Nachricht hat keinen Text zum Vorlesen.",
@@ -3326,7 +3341,10 @@
       "voice.config.summary": "Aktuelle Auswahl: **{voice}** · Engine **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stimme einrichten** — wähle unten deine Optionen und drücke dann **Speichern**. Bis dahin ändert sich nichts.",
       "speak.authorOptedOut": "Diese Nachricht lese ich nicht vor: Die Person hat das Vorlesen mit `/voice opt-out` abgeschaltet.",
-      "welcome.aiVoices": "Die Stimmen von Vozen sind KI-generiert (synthetische Sprache)."
+      "welcome.aiVoices": "Die Stimmen von Vozen sind KI-generiert (synthetische Sprache).",
+      "stt.joinNotice": "🎙️ {user} — Live-Transkription ist in diesem Anruf AN. Nur wer zustimmt, wird transkribiert; zum Zustimmen oder für Details siehe {link}. Du kannst jederzeit mit `/transcribe revoke` widerrufen.",
+      "stt.voiceNotice": "Die Live-Transkription ist in diesem Anruf an. Transkribiert wird nur, wer mit dem Button im Textkanal zustimmt.",
+      "stt.voiceStatus": "🔴 Live-Transkription AN (Vozen)"
     },
     "nl": {
       "speak.emptyMessage": "Dat bericht heeft geen tekst om hardop voor te lezen.",
@@ -3874,7 +3892,10 @@
       "voice.config.summary": "Huidige selectie: **{voice}** · engine **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stem instellen** — kies hieronder je opties en druk daarna op **Opslaan**. Tot die tijd verandert er niets.",
       "speak.authorOptedOut": "Dat bericht lees ik niet voor: de schrijver heeft voorlezen uitgezet met `/voice opt-out`.",
-      "welcome.aiVoices": "De stemmen van Vozen zijn door AI gegenereerd (synthetische spraak)."
+      "welcome.aiVoices": "De stemmen van Vozen zijn door AI gegenereerd (synthetische spraak).",
+      "stt.joinNotice": "🎙️ {user} — live transcriptie staat AAN in dit gesprek. Alleen wie toestemming geeft, wordt getranscribeerd; toestemming geven of details bekijken: {link}. Je kunt altijd intrekken met `/transcribe revoke`.",
+      "stt.voiceNotice": "Live transcriptie staat aan in dit gesprek. Alleen wie toestemming geeft met de knop in de tekstchat, wordt getranscribeerd.",
+      "stt.voiceStatus": "🔴 Live transcriptie AAN (Vozen)"
     },
     "pl": {
       "speak.emptyMessage": "Ta wiadomość nie ma tekstu do przeczytania na głos.",
@@ -4422,7 +4443,10 @@
       "voice.config.summary": "Bieżący wybór: **{voice}** · silnik **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Konfiguracja głosu** — wybierz opcje poniżej, a następnie naciśnij **Zapisz**. Do tego czasu nic się nie zmieni.",
       "speak.authorOptedOut": "Nie przeczytam tej wiadomości: jej autor wyłączył czytanie na głos poleceniem `/voice opt-out`.",
-      "welcome.aiVoices": "Głosy Vozen są generowane przez AI (mowa syntetyczna)."
+      "welcome.aiVoices": "Głosy Vozen są generowane przez AI (mowa syntetyczna).",
+      "stt.joinNotice": "🎙️ {user} — transkrypcja na żywo jest WŁĄCZONA w tej rozmowie. Transkrybowane są tylko osoby, które wyraziły zgodę; aby wyrazić zgodę lub zobaczyć szczegóły, zajrzyj tutaj: {link}. Zgodę możesz wycofać w każdej chwili poleceniem `/transcribe revoke`.",
+      "stt.voiceNotice": "W tej rozmowie włączona jest transkrypcja na żywo. Transkrybowane są tylko osoby, które wyrażą zgodę przyciskiem na czacie tekstowym.",
+      "stt.voiceStatus": "🔴 Transkrypcja na żywo WŁĄCZONA (Vozen)"
     },
     "tr": {
       "speak.emptyMessage": "Bu mesajda sesli okunacak metin yok.",
@@ -4970,7 +4994,10 @@
       "voice.config.summary": "Geçerli seçim: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Ses ayarı** — aşağıdaki seçenekleri belirleyip **Kaydet** düğmesine bas. Bunu yapana kadar hiçbir şey değişmez.",
       "speak.authorOptedOut": "Bu mesajı okumayacağım: yazarı `/voice opt-out` ile sesli okunmayı kapattı.",
-      "welcome.aiVoices": "Vozen'in sesleri yapay zekâ ile üretilir (sentetik konuşma)."
+      "welcome.aiVoices": "Vozen'in sesleri yapay zekâ ile üretilir (sentetik konuşma).",
+      "stt.joinNotice": "🎙️ {user} — bu görüşmede canlı transkripsiyon AÇIK. Yalnızca onay verenler transkript edilir; onay vermek veya ayrıntıları görmek için: {link}. İstediğin zaman `/transcribe revoke` ile geri çekebilirsin.",
+      "stt.voiceNotice": "Bu görüşmede canlı transkripsiyon açık. Yalnızca metin sohbetindeki düğmeyle onay verenler transkript edilir.",
+      "stt.voiceStatus": "🔴 Canlı transkripsiyon AÇIK (Vozen)"
     },
     "cs": {
       "speak.emptyMessage": "Tato zpráva nemá žádný text ke čtení nahlas.",
@@ -5518,7 +5545,10 @@
       "voice.config.summary": "Aktuální výběr: **{voice}** · modul **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Nastavení hlasu** — vyber možnosti níže a stiskni **Uložit**. Do té doby se nic nezmění.",
       "speak.authorOptedOut": "Tuto zprávu nepřečtu: její autor si vypnul čtení nahlas pomocí `/voice opt-out`.",
-      "welcome.aiVoices": "Hlasy Vozenu jsou generované umělou inteligencí (syntetická řeč)."
+      "welcome.aiVoices": "Hlasy Vozenu jsou generované umělou inteligencí (syntetická řeč).",
+      "stt.joinNotice": "🎙️ {user} — v tomto hovoru je ZAPNUTÝ živý přepis. Přepisují se jen lidé, kteří souhlasí; souhlas a podrobnosti najdeš zde: {link}. Souhlas můžeš kdykoliv odvolat pomocí `/transcribe revoke`.",
+      "stt.voiceNotice": "V tomto hovoru je zapnutý živý přepis. Přepisují se jen lidé, kteří souhlasí tlačítkem v textovém chatu.",
+      "stt.voiceStatus": "🔴 Živý přepis ZAPNUTÝ (Vozen)"
     },
     "sv": {
       "speak.emptyMessage": "Det meddelandet har ingen text att läsa upp.",
@@ -6066,7 +6096,10 @@
       "voice.config.summary": "Aktuellt val: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Röstinställning** — välj alternativen nedan och tryck sedan på **Spara**. Inget ändras förrän du gör det.",
       "speak.authorOptedOut": "Jag läser inte upp det meddelandet: avsändaren har stängt av uppläsning med `/voice opt-out`.",
-      "welcome.aiVoices": "Vozens röster är AI-genererade (syntetiskt tal)."
+      "welcome.aiVoices": "Vozens röster är AI-genererade (syntetiskt tal).",
+      "stt.joinNotice": "🎙️ {user} — livetranskribering är PÅ i det här samtalet. Bara de som samtycker transkriberas; samtyck eller läs mer här: {link}. Du kan återkalla när som helst med `/transcribe revoke`.",
+      "stt.voiceNotice": "Livetranskribering är på i det här samtalet. Bara de som samtycker med knappen i textchatten transkriberas.",
+      "stt.voiceStatus": "🔴 Livetranskribering PÅ (Vozen)"
     },
     "fi": {
       "speak.emptyMessage": "Tuossa viestissä ei ole ääneen luettavaa tekstiä.",
@@ -6614,7 +6647,10 @@
       "voice.config.summary": "Nykyinen valinta: **{voice}** · moottori **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Ääniasetukset** — valitse vaihtoehdot alta ja paina sitten **Tallenna**. Mikään ei muutu ennen sitä.",
       "speak.authorOptedOut": "En lue tuota viestiä: sen kirjoittaja on poistanut ääneen lukemisen käytöstä komennolla `/voice opt-out`.",
-      "welcome.aiVoices": "Vozenin äänet ovat tekoälyn tuottamia (synteettistä puhetta)."
+      "welcome.aiVoices": "Vozenin äänet ovat tekoälyn tuottamia (synteettistä puhetta).",
+      "stt.joinNotice": "🎙️ {user} — live-transkriptio on PÄÄLLÄ tässä puhelussa. Vain suostumuksen antaneet transkriboidaan; suostumus ja lisätiedot: {link}. Voit peruuttaa milloin tahansa komennolla `/transcribe revoke`.",
+      "stt.voiceNotice": "Live-transkriptio on päällä tässä puhelussa. Vain tekstikanavan painikkeella suostumuksen antaneet transkriboidaan.",
+      "stt.voiceStatus": "🔴 Live-transkriptio PÄÄLLÄ (Vozen)"
     },
     "da": {
       "speak.emptyMessage": "Den besked har ingen tekst at læse højt.",
@@ -7162,7 +7198,10 @@
       "voice.config.summary": "Aktuelt valg: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stemmeopsætning** — vælg mulighederne nedenfor, og tryk derefter på **Gem**. Intet ændres, før du gør det.",
       "speak.authorOptedOut": "Jeg læser ikke den besked op: afsenderen har slået oplæsning fra med `/voice opt-out`.",
-      "welcome.aiVoices": "Vozens stemmer er AI-genererede (syntetisk tale)."
+      "welcome.aiVoices": "Vozens stemmer er AI-genererede (syntetisk tale).",
+      "stt.joinNotice": "🎙️ {user} — live-transskription er slået TIL i dette opkald. Kun personer, der samtykker, bliver transskriberet; giv samtykke eller se detaljer her: {link}. Du kan trække det tilbage når som helst med `/transcribe revoke`.",
+      "stt.voiceNotice": "Live-transskription er slået til i dette opkald. Kun dem, der giver samtykke med knappen i tekstchatten, bliver transskriberet.",
+      "stt.voiceStatus": "🔴 Live-transskription TIL (Vozen)"
     },
     "ro": {
       "speak.emptyMessage": "Acel mesaj nu are text de citit cu voce tare.",
@@ -7710,7 +7749,10 @@
       "voice.config.summary": "Selecția curentă: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configurarea vocii** — alege opțiunile de mai jos, apoi apasă **Salvează**. Nimic nu se schimbă până atunci.",
       "speak.authorOptedOut": "Nu citesc acel mesaj: autorul a dezactivat citirea cu voce tare cu `/voice opt-out`.",
-      "welcome.aiVoices": "Vocile Vozen sunt generate de IA (vorbire sintetică)."
+      "welcome.aiVoices": "Vocile Vozen sunt generate de IA (vorbire sintetică).",
+      "stt.joinNotice": "🎙️ {user} — transcrierea în timp real este PORNITĂ în acest apel. Sunt transcriși doar cei care consimt; pentru consimțământ sau detalii, vezi {link}. Poți retrage oricând cu `/transcribe revoke`.",
+      "stt.voiceNotice": "Transcrierea în timp real este pornită în acest apel. Sunt transcriși doar cei care consimt prin butonul din chatul text.",
+      "stt.voiceStatus": "🔴 Transcriere în timp real PORNITĂ (Vozen)"
     },
     "hu": {
       "speak.emptyMessage": "Ennek az üzenetnek nincs felolvasható szövege.",
@@ -8258,7 +8300,10 @@
       "voice.config.summary": "Jelenlegi választás: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Hangbeállítás** — válaszd ki az alábbi lehetőségeket, majd nyomd meg a **Mentés** gombot. Addig semmi sem változik.",
       "speak.authorOptedOut": "Ezt az üzenetet nem olvasom fel: a szerzője a `/voice opt-out` paranccsal kikapcsolta a felolvasást.",
-      "welcome.aiVoices": "A Vozen hangjait mesterséges intelligencia hozza létre (szintetikus beszéd)."
+      "welcome.aiVoices": "A Vozen hangjait mesterséges intelligencia hozza létre (szintetikus beszéd).",
+      "stt.joinNotice": "🎙️ {user} — ebben a hívásban BE van kapcsolva az élő átírás. Csak azokat írom át, akik hozzájárulnak; a hozzájáruláshoz és a részletekhez lásd: {link}. Bármikor visszavonhatod a `/transcribe revoke` paranccsal.",
+      "stt.voiceNotice": "Ebben a hívásban be van kapcsolva az élő átírás. Csak azokat írom át, akik a szöveges csatorna gombjával hozzájárulnak.",
+      "stt.voiceStatus": "🔴 Élő átírás BE (Vozen)"
     },
     "cy": {
       "speak.emptyMessage": "Does dim testun yn y neges yna i'w ddarllen yn uchel.",
@@ -8806,7 +8851,10 @@
       "voice.config.summary": "Dewis cyfredol: **{voice}** · peiriant **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Gosodiad llais** — dewiswch yr opsiynau isod, yna pwyswch **Cadw**. Ni fydd dim yn newid tan hynny.",
       "speak.authorOptedOut": "Fydda i ddim yn darllen y neges yna: mae'r awdur wedi diffodd darllen yn uchel gyda `/voice opt-out`.",
-      "welcome.aiVoices": "Mae lleisiau Vozen wedi'u cynhyrchu gan AI (lleferydd synthetig)."
+      "welcome.aiVoices": "Mae lleisiau Vozen wedi'u cynhyrchu gan AI (lleferydd synthetig).",
+      "stt.joinNotice": "🎙️ {user} — mae trawsgrifio byw YMLAEN yn yr alwad hon. Dim ond pobl sy'n cydsynio sy'n cael eu trawsgrifio; i gydsynio neu weld y manylion, gweler {link}. Gelli dynnu'n ôl unrhyw bryd gyda `/transcribe revoke`.",
+      "stt.voiceNotice": "Mae trawsgrifio byw ymlaen yn yr alwad hon. Dim ond pobl sy'n cydsynio gyda'r botwm yn y sgwrs destun sy'n cael eu trawsgrifio.",
+      "stt.voiceStatus": "🔴 Trawsgrifio byw YMLAEN (Vozen)"
     },
     "is": {
       "speak.emptyMessage": "Þessi skilaboð hafa engan texta til að lesa upphátt.",
@@ -9354,7 +9402,10 @@
       "voice.config.summary": "Núverandi val: **{voice}** · vél **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Raddstilling** — veldu valkostina hér fyrir neðan og ýttu síðan á **Vista**. Ekkert breytist fyrr en þú gerir það.",
       "speak.authorOptedOut": "Ég les ekki þessi skilaboð: höfundurinn slökkti á upplestri með `/voice opt-out`.",
-      "welcome.aiVoices": "Raddir Vozen eru búnar til með gervigreind (gervital)."
+      "welcome.aiVoices": "Raddir Vozen eru búnar til með gervigreind (gervital).",
+      "stt.joinNotice": "🎙️ {user} — bein umritun er KVEIKT í þessu símtali. Aðeins þeir sem samþykkja eru umritaðir; til að samþykkja eða sjá nánar: {link}. Þú getur dregið það til baka hvenær sem er með `/transcribe revoke`.",
+      "stt.voiceNotice": "Bein umritun er kveikt í þessu símtali. Aðeins þeir sem samþykkja með hnappinum í textaspjallinu eru umritaðir.",
+      "stt.voiceStatus": "🔴 Bein umritun KVEIKT (Vozen)"
     },
     "lb": {
       "speak.emptyMessage": "Dëse Message huet keen Text fir haart virzeliesen.",
@@ -9902,7 +9953,10 @@
       "voice.config.summary": "Aktuell Auswiel: **{voice}** · Motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stëmmastellung** — wiel d’Optiounen hei drënner a dréck dann op **Späicheren**. Bis dohi gëtt näischt geännert.",
       "speak.authorOptedOut": "Dëse Message liesen ech net vir: den Auteur huet d'Virliesen mat `/voice opt-out` ausgeschalt.",
-      "welcome.aiVoices": "D'Stëmme vu Vozen gi vun AI generéiert (synthetesch Sprooch)."
+      "welcome.aiVoices": "D'Stëmme vu Vozen gi vun AI generéiert (synthetesch Sprooch).",
+      "stt.joinNotice": "🎙️ {user} — Live-Transkriptioun ass AN an dësem Uruff. Nëmme Leit, déi zoustëmmen, ginn transkribéiert; fir zouzestëmmen oder d'Detailer ze gesinn: {link}. Du kanns jidderzäit mat `/transcribe revoke` zréckzéien.",
+      "stt.voiceNotice": "D'Live-Transkriptioun ass an dësem Uruff un. Nëmme Leit, déi mam Knäppchen am Textchat zoustëmmen, ginn transkribéiert.",
+      "stt.voiceStatus": "🔴 Live-Transkriptioun AN (Vozen)"
     },
     "lv": {
       "speak.emptyMessage": "Šai ziņai nav teksta, ko nolasīt skaļi.",
@@ -10450,7 +10504,10 @@
       "voice.config.summary": "Pašreizējā izvēle: **{voice}** · dzinējs **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Balss iestatīšana** — izvēlies opcijas zemāk un pēc tam nospied **Saglabāt**. Līdz tam nekas nemainīsies.",
       "speak.authorOptedOut": "Šo ziņu nenolasīšu: autors ir izslēdzis skaļu nolasīšanu ar `/voice opt-out`.",
-      "welcome.aiVoices": "Vozen balsis ir ģenerējis mākslīgais intelekts (sintētiska runa)."
+      "welcome.aiVoices": "Vozen balsis ir ģenerējis mākslīgais intelekts (sintētiska runa).",
+      "stt.joinNotice": "🎙️ {user} — šajā zvanā ir IESLĒGTA tiešā transkripcija. Tiek transkribēti tikai tie, kas piekrīt; piekrišana un sīkāka informācija: {link}. Vari to atsaukt jebkurā laikā ar `/transcribe revoke`.",
+      "stt.voiceNotice": "Šajā zvanā ir ieslēgta tiešā transkripcija. Tiek transkribēti tikai tie, kas piekrīt ar pogu teksta tērzēšanā.",
+      "stt.voiceStatus": "🔴 Tiešā transkripcija IESLĒGTA (Vozen)"
     },
     "sk": {
       "speak.emptyMessage": "Táto správa nemá žiadny text na čítanie nahlas.",
@@ -10998,7 +11055,10 @@
       "voice.config.summary": "Aktuálny výber: **{voice}** · modul **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Nastavenie hlasu** — vyber možnosti nižšie a stlač **Uložiť**. Dovtedy sa nič nezmení.",
       "speak.authorOptedOut": "Túto správu neprečítam: jej autor si vypol čítanie nahlas cez `/voice opt-out`.",
-      "welcome.aiVoices": "Hlasy Vozenu sú generované umelou inteligenciou (syntetická reč)."
+      "welcome.aiVoices": "Hlasy Vozenu sú generované umelou inteligenciou (syntetická reč).",
+      "stt.joinNotice": "🎙️ {user} — v tomto hovore je ZAPNUTÝ živý prepis. Prepisujú sa len ľudia, ktorí súhlasia; súhlas a podrobnosti nájdeš tu: {link}. Súhlas môžeš kedykoľvek odvolať cez `/transcribe revoke`.",
+      "stt.voiceNotice": "V tomto hovore je zapnutý živý prepis. Prepisujú sa len ľudia, ktorí súhlasia tlačidlom v textovom chate.",
+      "stt.voiceStatus": "🔴 Živý prepis ZAPNUTÝ (Vozen)"
     },
     "sl": {
       "speak.emptyMessage": "To sporočilo nima besedila za branje na glas.",
@@ -11546,7 +11606,10 @@
       "voice.config.summary": "Trenutna izbira: **{voice}** · mehanizem **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Nastavitev glasu** — izberi spodnje možnosti in nato pritisni **Shrani**. Do takrat se nič ne spremeni.",
       "speak.authorOptedOut": "Tega sporočila ne bom prebral: avtor je izklopil branje na glas z `/voice opt-out`.",
-      "welcome.aiVoices": "Glasove Vozen ustvarja umetna inteligenca (sintetični govor)."
+      "welcome.aiVoices": "Glasove Vozen ustvarja umetna inteligenca (sintetični govor).",
+      "stt.joinNotice": "🎙️ {user} — v tem klicu je VKLOPLJENO prepisovanje v živo. Prepisani so samo tisti, ki privolijo; za privolitev ali podrobnosti glej {link}. Privolitev lahko kadar koli prekličeš z `/transcribe revoke`.",
+      "stt.voiceNotice": "V tem klicu je vklopljeno prepisovanje v živo. Prepisani so samo tisti, ki privolijo z gumbom v besedilnem klepetu.",
+      "stt.voiceStatus": "🔴 Prepisovanje v živo VKLOPLJENO (Vozen)"
     },
     "sw": {
       "speak.emptyMessage": "Ujumbe huo hauna maandishi ya kusoma kwa sauti.",
@@ -12094,7 +12157,10 @@
       "voice.config.summary": "Chaguo la sasa: **{voice}** · injini **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Mipangilio ya sauti** — chagua machaguo yaliyo hapa chini, kisha bonyeza **Hifadhi**. Hakuna kitakachobadilika hadi ufanye hivyo.",
       "speak.authorOptedOut": "Sitasoma ujumbe huo: mwandishi wake amezima kusomwa kwa sauti kwa `/voice opt-out`.",
-      "welcome.aiVoices": "Sauti za Vozen zimetengenezwa na AI (sauti bandia)."
+      "welcome.aiVoices": "Sauti za Vozen zimetengenezwa na AI (sauti bandia).",
+      "stt.joinNotice": "🎙️ {user} — unukuzi wa moja kwa moja UMEWASHWA katika simu hii. Ni wanaokubali pekee wanaonukuliwa; kukubali au kuona maelezo, angalia {link}. Unaweza kujiondoa wakati wowote kwa `/transcribe revoke`.",
+      "stt.voiceNotice": "Unukuzi wa moja kwa moja umewashwa katika simu hii. Ni wanaokubali kwa kitufe kwenye gumzo la maandishi pekee wanaonukuliwa.",
+      "stt.voiceStatus": "🔴 Unukuzi wa moja kwa moja UMEWASHWA (Vozen)"
     },
     "vi": {
       "speak.emptyMessage": "Tin nhắn đó không có văn bản để đọc to.",
@@ -12642,7 +12708,10 @@
       "voice.config.summary": "Lựa chọn hiện tại: **{voice}** · bộ máy **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Thiết lập giọng nói** — chọn các tùy chọn bên dưới rồi nhấn **Lưu**. Sẽ không có gì thay đổi cho đến lúc đó.",
       "speak.authorOptedOut": "Tôi sẽ không đọc tin nhắn đó: người viết đã tắt tính năng đọc to bằng `/voice opt-out`.",
-      "welcome.aiVoices": "Giọng nói của Vozen được tạo bằng AI (giọng nói tổng hợp)."
+      "welcome.aiVoices": "Giọng nói của Vozen được tạo bằng AI (giọng nói tổng hợp).",
+      "stt.joinNotice": "🎙️ {user} — ghi lời thoại trực tiếp đang BẬT trong cuộc gọi này. Chỉ những người đồng ý mới được ghi lời thoại; để đồng ý hoặc xem chi tiết, hãy xem {link}. Bạn có thể rút lại bất cứ lúc nào với `/transcribe revoke`.",
+      "stt.voiceNotice": "Ghi lời thoại trực tiếp đang bật trong cuộc gọi này. Chỉ những người đồng ý bằng nút trong kênh văn bản mới được ghi lời thoại.",
+      "stt.voiceStatus": "🔴 Ghi lời thoại trực tiếp BẬT (Vozen)"
     },
     "ca": {
       "speak.emptyMessage": "Aquest missatge no té text per llegir en veu alta.",
@@ -13190,7 +13259,10 @@
       "voice.config.summary": "Selecció actual: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuració de veu** — tria les opcions de sota i prem **Desa**. No canviarà res fins que ho facis.",
       "speak.authorOptedOut": "No llegiré aquest missatge: l'autor ha desactivat la lectura en veu alta amb `/voice opt-out`.",
-      "welcome.aiVoices": "Les veus de Vozen estan generades per IA (veu sintètica)."
+      "welcome.aiVoices": "Les veus de Vozen estan generades per IA (veu sintètica).",
+      "stt.joinNotice": "🎙️ {user} — la transcripció en directe està ACTIVADA en aquesta trucada. Només es transcriu qui hi consent; per consentir o veure els detalls, mira {link}. Pots retirar-ho quan vulguis amb `/transcribe revoke`.",
+      "stt.voiceNotice": "La transcripció en directe està activada en aquesta trucada. Només es transcriu qui hi consenti amb el botó del xat de text.",
+      "stt.voiceStatus": "🔴 Transcripció en directe ACTIVADA (Vozen)"
     },
     "it": {
       "speak.emptyMessage": "Quel messaggio non ha testo da leggere ad alta voce.",
@@ -13738,7 +13810,10 @@
       "voice.config.summary": "Selezione attuale: **{voice}** · motore **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configurazione della voce** — scegli le opzioni qui sotto, poi premi **Salva**. Nulla cambierà fino ad allora.",
       "speak.authorOptedOut": "Non leggerò quel messaggio: l'autore ha disattivato la lettura ad alta voce con `/voice opt-out`.",
-      "welcome.aiVoices": "Le voci di Vozen sono generate dall'IA (voce sintetica)."
+      "welcome.aiVoices": "Le voci di Vozen sono generate dall'IA (voce sintetica).",
+      "stt.joinNotice": "🎙️ {user} — la trascrizione dal vivo è ATTIVA in questa chiamata. Vengono trascritte solo le persone che acconsentono; per acconsentire o vedere i dettagli, guarda {link}. Puoi ritirare il consenso quando vuoi con `/transcribe revoke`.",
+      "stt.voiceNotice": "La trascrizione dal vivo è attiva in questa chiamata. Viene trascritto solo chi acconsente con il pulsante nella chat testuale.",
+      "stt.voiceStatus": "🔴 Trascrizione dal vivo ATTIVA (Vozen)"
     },
     "el": {
       "speak.emptyMessage": "Αυτό το μήνυμα δεν έχει κείμενο για ανάγνωση δυνατά.",
@@ -14286,7 +14361,10 @@
       "voice.config.summary": "Τρέχουσα επιλογή: **{voice}** · μηχανή **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Ρύθμιση φωνής** — διάλεξε τις επιλογές παρακάτω και πάτησε **Αποθήκευση**. Τίποτα δεν αλλάζει μέχρι τότε.",
       "speak.authorOptedOut": "Δεν θα διαβάσω αυτό το μήνυμα: ο συντάκτης του απενεργοποίησε την ανάγνωση με `/voice opt-out`.",
-      "welcome.aiVoices": "Οι φωνές του Vozen δημιουργούνται από τεχνητή νοημοσύνη (συνθετική ομιλία)."
+      "welcome.aiVoices": "Οι φωνές του Vozen δημιουργούνται από τεχνητή νοημοσύνη (συνθετική ομιλία).",
+      "stt.joinNotice": "🎙️ {user} — η ζωντανή μεταγραφή είναι ΕΝΕΡΓΗ σε αυτή την κλήση. Μεταγράφονται μόνο όσοι συναινούν· για συναίνεση ή λεπτομέρειες, δες {link}. Μπορείς να την ανακαλέσεις όποτε θες με `/transcribe revoke`.",
+      "stt.voiceNotice": "Η ζωντανή μεταγραφή είναι ενεργή σε αυτή την κλήση. Μεταγράφονται μόνο όσοι συναινούν με το κουμπί στη συνομιλία κειμένου.",
+      "stt.voiceStatus": "🔴 Ζωντανή μεταγραφή ΕΝΕΡΓΗ (Vozen)"
     },
     "ru": {
       "speak.emptyMessage": "В этом сообщении нет текста, который можно прочитать вслух.",
@@ -14834,7 +14912,10 @@
       "voice.config.summary": "Текущий выбор: **{voice}** · движок **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Настройка голоса** — выберите параметры ниже и нажмите **Сохранить**. До этого ничего не изменится.",
       "speak.authorOptedOut": "Я не буду читать это сообщение: его автор отключил чтение вслух через `/voice opt-out`.",
-      "welcome.aiVoices": "Голоса Vozen созданы ИИ (синтезированная речь)."
+      "welcome.aiVoices": "Голоса Vozen созданы ИИ (синтезированная речь).",
+      "stt.joinNotice": "🎙️ {user} — в этом звонке ВКЛЮЧЕНА транскрипция в реальном времени. Транскрибируются только те, кто дал согласие; дать согласие или узнать подробности: {link}. Отозвать согласие можно в любой момент через `/transcribe revoke`.",
+      "stt.voiceNotice": "В этом звонке включена транскрипция в реальном времени. Транскрибируются только те, кто дал согласие кнопкой в текстовом чате.",
+      "stt.voiceStatus": "🔴 Транскрипция ВКЛЮЧЕНА (Vozen)"
     },
     "uk": {
       "speak.emptyMessage": "У цьому повідомленні немає тексту для читання вголос.",
@@ -15382,7 +15463,10 @@
       "voice.config.summary": "Поточний вибір: **{voice}** · рушій **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Налаштування голосу** — виберіть параметри нижче й натисніть **Зберегти**. До цього нічого не зміниться.",
       "speak.authorOptedOut": "Я не читатиму це повідомлення: його автор вимкнув читання вголос через `/voice opt-out`.",
-      "welcome.aiVoices": "Голоси Vozen створені ШІ (синтезоване мовлення)."
+      "welcome.aiVoices": "Голоси Vozen створені ШІ (синтезоване мовлення).",
+      "stt.joinNotice": "🎙️ {user} — у цій розмові УВІМКНЕНА транскрипція наживо. Транскрибуються лише ті, хто дав згоду; надати згоду чи переглянути деталі: {link}. Відкликати згоду можна будь-коли за допомогою `/transcribe revoke`.",
+      "stt.voiceNotice": "У цій розмові увімкнена транскрипція наживо. Транскрибуються лише ті, хто дав згоду кнопкою в текстовому чаті.",
+      "stt.voiceStatus": "🔴 Транскрипція УВІМКНЕНА (Vozen)"
     },
     "kk": {
       "speak.emptyMessage": "Бұл хабарламада дауыстап оқитын мәтін жоқ.",
@@ -15930,7 +16014,10 @@
       "voice.config.summary": "Ағымдағы таңдау: **{voice}** · қозғалтқыш **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Дауысты баптау** — төмендегі параметрлерді таңдап, **Сақтау** түймесін басыңыз. Оған дейін ештеңе өзгермейді.",
       "speak.authorOptedOut": "Бұл хабарламаны оқымаймын: авторы `/voice opt-out` арқылы дауыстап оқуды өшірген.",
-      "welcome.aiVoices": "Vozen дауыстарын жасанды интеллект жасайды (синтезделген сөйлеу)."
+      "welcome.aiVoices": "Vozen дауыстарын жасанды интеллект жасайды (синтезделген сөйлеу).",
+      "stt.joinNotice": "🎙️ {user} — бұл қоңырауда тікелей транскрипция ҚОСУЛЫ. Тек келісім бергендер ғана транскрипцияланады; келісім беру немесе толығырақ: {link}. Кез келген уақытта `/transcribe revoke` арқылы бас тарта аласыз.",
+      "stt.voiceNotice": "Бұл қоңырауда тікелей транскрипция қосулы. Мәтіндік чаттағы түйме арқылы келісім бергендер ғана транскрипцияланады.",
+      "stt.voiceStatus": "🔴 Тікелей транскрипция ҚОСУЛЫ (Vozen)"
     },
     "sr": {
       "speak.emptyMessage": "Та порука нема текст за читање наглас.",
@@ -16478,7 +16565,10 @@
       "voice.config.summary": "Тренутни избор: **{voice}** · механизам **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Подешавање гласа** — изаберите опције испод, па притисните **Сачувај**. До тада се ништа неће променити.",
       "speak.authorOptedOut": "Нећу прочитати ту поруку: аутор је искључио читање наглас помоћу `/voice opt-out`.",
-      "welcome.aiVoices": "Гласове Vozen-а генерише вештачка интелигенција (синтетички говор)."
+      "welcome.aiVoices": "Гласове Vozen-а генерише вештачка интелигенција (синтетички говор).",
+      "stt.joinNotice": "🎙️ {user} — у овом позиву је УКЉУЧЕНА транскрипција уживо. Транскрибују се само они који пристану; за пристанак или детаље погледај {link}. Пристанак можеш повући у било ком тренутку помоћу `/transcribe revoke`.",
+      "stt.voiceNotice": "У овом позиву је укључена транскрипција уживо. Транскрибују се само они који пристану дугметом у текстуалном ћаскању.",
+      "stt.voiceStatus": "🔴 Транскрипција уживо УКЉУЧЕНА (Vozen)"
     },
     "ar": {
       "speak.emptyMessage": "هذه الرسالة لا تحتوي على نص لقراءته بصوت عالٍ.",
@@ -17026,7 +17116,10 @@
       "voice.config.summary": "الاختيار الحالي: **{voice}** · المحرك **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **إعداد الصوت** — اختر الخيارات أدناه، ثم اضغط **حفظ**. لن يتغير شيء حتى تفعل ذلك.",
       "speak.authorOptedOut": "لن أقرأ هذه الرسالة: أوقف كاتبها القراءة بصوت عالٍ عبر `/voice opt-out`.",
-      "welcome.aiVoices": "أصوات Vozen مولَّدة بالذكاء الاصطناعي (كلام اصطناعي)."
+      "welcome.aiVoices": "أصوات Vozen مولَّدة بالذكاء الاصطناعي (كلام اصطناعي).",
+      "stt.joinNotice": "🎙️ {user} — النسخ النصي المباشر مُفعّل في هذه المكالمة. لا يُنسخ إلا من يوافق؛ للموافقة أو لمعرفة التفاصيل راجع {link}. يمكنك السحب في أي وقت عبر `/transcribe revoke`.",
+      "stt.voiceNotice": "النسخ النصي المباشر مُفعّل في هذه المكالمة. لا يُنسخ إلا من يوافق عبر الزر في الدردشة النصية.",
+      "stt.voiceStatus": "🔴 النسخ النصي المباشر مُفعّل (Vozen)"
     },
     "fa": {
       "speak.emptyMessage": "این پیام متنی برای خواندن با صدای بلند ندارد.",
@@ -17574,7 +17667,10 @@
       "voice.config.summary": "انتخاب فعلی: **{voice}** · موتور **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **تنظیم صدا** — گزینه‌های زیر را انتخاب کنید، سپس **ذخیره** را بزنید. تا آن زمان چیزی تغییر نمی‌کند.",
       "speak.authorOptedOut": "این پیام را نمی‌خوانم: نویسنده‌اش خواندن با صدای بلند را با `/voice opt-out` خاموش کرده است.",
-      "welcome.aiVoices": "صداهای Vozen با هوش مصنوعی ساخته می‌شوند (گفتار مصنوعی)."
+      "welcome.aiVoices": "صداهای Vozen با هوش مصنوعی ساخته می‌شوند (گفتار مصنوعی).",
+      "stt.joinNotice": "🎙️ {user} — رونویسی زنده در این تماس روشن است. فقط گفتار افرادی که رضایت می‌دهند رونویسی می‌شود؛ برای رضایت یا جزئیات، {link} را ببین. هر وقت خواستی می‌توانی با `/transcribe revoke` رضایتت را پس بگیری.",
+      "stt.voiceNotice": "رونویسی زنده در این تماس روشن است. فقط کسانی که با دکمهٔ گفت‌وگوی متنی رضایت بدهند رونویسی می‌شوند.",
+      "stt.voiceStatus": "🔴 رونویسی زنده روشن است (Vozen)"
     },
     "ka": {
       "speak.emptyMessage": "ამ შეტყობინებას ხმამაღლა წასაკითხი ტექსტი არ აქვს.",
@@ -18122,7 +18218,10 @@
       "voice.config.summary": "მიმდინარე არჩევანი: **{voice}** · ძრავა **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **ხმის დაყენება** — აირჩიეთ ქვემოთ მოცემული ვარიანტები და დააჭირეთ **შენახვას**. მანამდე არაფერი შეიცვლება.",
       "speak.authorOptedOut": "ამ შეტყობინებას არ წავიკითხავ: ავტორმა ხმამაღლა კითხვა `/voice opt-out`-ით გამორთო.",
-      "welcome.aiVoices": "Vozen-ის ხმები ხელოვნური ინტელექტით არის შექმნილი (სინთეზური მეტყველება)."
+      "welcome.aiVoices": "Vozen-ის ხმები ხელოვნური ინტელექტით არის შექმნილი (სინთეზური მეტყველება).",
+      "stt.joinNotice": "🎙️ {user} — ამ ზარში ცოცხალი ტრანსკრიფცია ჩართულია. ტექსტად მხოლოდ თანხმობის მიმცემები იწერებიან; თანხმობისთვის ან დეტალებისთვის იხილეთ {link}. თანხმობის გაუქმება ნებისმიერ დროს შეგიძლიათ `/transcribe revoke`-ით.",
+      "stt.voiceNotice": "ამ ზარში ცოცხალი ტრანსკრიფცია ჩართულია. ტექსტად იწერებიან მხოლოდ ისინი, ვინც ტექსტურ ჩატში ღილაკით თანხმობას განაცხადებენ.",
+      "stt.voiceStatus": "🔴 ცოცხალი ტრანსკრიფცია ჩართულია (Vozen)"
     },
     "ne": {
       "speak.emptyMessage": "त्यो सन्देशमा ठूलो स्वरमा पढ्ने कुनै पाठ छैन।",
@@ -18670,7 +18769,10 @@
       "voice.config.summary": "हालको छनोट: **{voice}** · इन्जिन **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **आवाज सेटअप** — तलका विकल्पहरू छान्नुहोस् र त्यसपछि **सेभ** थिच्नुहोस्। त्यसअघि केही परिवर्तन हुँदैन।",
       "speak.authorOptedOut": "म त्यो सन्देश पढ्दिनँ: लेखकले `/voice opt-out` बाट ठूलो स्वरमा पढ्न बन्द गर्नुभएको छ।",
-      "welcome.aiVoices": "Vozen का आवाजहरू AI द्वारा बनाइएका हुन् (कृत्रिम बोली)।"
+      "welcome.aiVoices": "Vozen का आवाजहरू AI द्वारा बनाइएका हुन् (कृत्रिम बोली)।",
+      "stt.joinNotice": "🎙️ {user} — यो कलमा लाइभ ट्रान्सक्रिप्सन सक्रिय छ। सहमति जनाउनेको वाणी मात्र ट्रान्सक्राइब हुन्छ; सहमति दिन वा विवरण हेर्न {link} हेर्नुहोस्। तपाईं `/transcribe revoke` ले जुनसुकै बेला फिर्ता लिन सक्नुहुन्छ।",
+      "stt.voiceNotice": "यो कलमा लाइभ ट्रान्सक्रिप्सन सक्रिय छ। टेक्स्ट च्याटको बटनबाट सहमति दिनेहरू मात्र ट्रान्सक्राइब हुन्छन्।",
+      "stt.voiceStatus": "🔴 लाइभ ट्रान्सक्रिप्सन सक्रिय (Vozen)"
     },
     "zh": {
       "speak.emptyMessage": "那条消息没有可朗读的文字。",
@@ -19218,7 +19320,10 @@
       "voice.config.summary": "当前选择：**{voice}** · 引擎 **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **语音设置** — 选择下面的选项，然后按 **保存**。保存前不会有任何更改。",
       "speak.authorOptedOut": "我不会朗读这条消息：作者已用 `/voice opt-out` 关闭了朗读。",
-      "welcome.aiVoices": "Vozen 的语音由 AI 生成（合成语音）。"
+      "welcome.aiVoices": "Vozen 的语音由 AI 生成（合成语音）。",
+      "stt.joinNotice": "🎙️ {user} — 本通话的实时转录已开启。只有同意的人才会被转录；如需同意或查看详情，请看 {link}。你随时可以用 `/transcribe revoke` 撤回。",
+      "stt.voiceNotice": "本通话已开启实时转录。只有在文字频道中点击按钮表示同意的人才会被转录。",
+      "stt.voiceStatus": "🔴 实时转录已开启（Vozen）"
     },
     "ja": {
       "speak.emptyMessage": "そのメッセージには読み上げるテキストがありません。",
@@ -19766,7 +19871,10 @@
       "voice.config.summary": "現在の選択：**{voice}** · エンジン **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **音声設定** — 下の項目を選び、**保存**を押してください。保存するまで変更は反映されません。",
       "speak.authorOptedOut": "そのメッセージは読み上げません。投稿者が `/voice opt-out` で読み上げをオフにしています。",
-      "welcome.aiVoices": "Vozen の音声は AI によって生成されています（合成音声）。"
+      "welcome.aiVoices": "Vozen の音声は AI によって生成されています（合成音声）。",
+      "stt.joinNotice": "🎙️ {user} — この通話ではライブ文字起こしがオンです。文字起こしされるのは同意した人だけです。同意や詳細は {link} をご覧ください。いつでも `/transcribe revoke` で撤回できます。",
+      "stt.voiceNotice": "この通話ではライブ文字起こしがオンです。テキストチャットのボタンで同意した人だけが文字起こしされます。",
+      "stt.voiceStatus": "🔴 ライブ文字起こし オン（Vozen）"
     }
   }
 }

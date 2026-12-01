@@ -5,6 +5,10 @@
 //! with the resulting utterance (for example, convert it to WAV and send it to Whisper). Audio
 //! is never retained for a user who has not consented, and revoking consent drops any pending
 //! buffer on the next received frame.
+//!
+//! Who is speaking comes from Discord's SSRC-to-user mapping, never from the audio itself. Never
+//! add speaker identification, diarization or voiceprints here: that is biometric processing
+//! (GDPR art. 9, Illinois BIPA) and is excluded by policy. See docs/PRIVACY-OPERATIONS.md.
 
 use std::{collections::BTreeMap, sync::Arc};
 

@@ -3,6 +3,16 @@
 //! The sink keeps all sensitive work off Songbird's audio callback: that callback only applies
 //! the in-memory consent gate and forwards bounded PCM utterances to a Tokio channel. This sink
 //! owns the Whisper/ffmpeg pipeline, Discord messages, consent button and teardown.
+//!
+//! Everyone in the call is told, by text and by voice, when transcription starts and whenever
+//! someone joins while it runs. While a session runs the announcement message says it is ON and,
+//! where Discord allows it, the voice channel status shows a red "Live transcription ON" marker.
+//!
+//! Speaker attribution comes only from Discord: each member's audio arrives on its own stream,
+//! already tagged with their user ID. Vozen never analyses a voice to work out who is speaking.
+//! Do NOT add speaker identification, diarization, voiceprints or any other voice biometrics to
+//! this pipeline: that would be biometric processing (GDPR art. 9, Illinois BIPA) and is excluded
+//! by policy, not just unimplemented.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,9 +52,34 @@ const FRAME_SAMPLES: usize = 1_920;
 const MAX_SESSION_SECONDS: u64 = 20;
 // Four 20-second PCM turns cap queued audio at roughly 15 MiB per active session.
 const MAX_QUEUED_UTTERANCES: usize = 4;
+// A member who drops and rejoins within this window is not announced again.
+const JOIN_NOTICE_COOLDOWN_MS: i64 = 60_000;
 
 fn session_should_stop(bot_left: bool, humans_empty: bool, no_consent: bool) -> bool {
     bot_left || humans_empty || no_consent
+}
+
+/// Members who entered the call since the last voice update and were not announced within the
+/// cooldown. Mute/deafen updates keep the member set unchanged, so they never count as a join.
+fn call_arrivals(
+    present: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+    noticed_at: &BTreeMap<String, i64>,
+    now_ms: i64,
+) -> Vec<String> {
+    current
+        .difference(present)
+        .filter(|user| {
+            noticed_at
+                .get(*user)
+                .is_none_or(|at| now_ms.saturating_sub(*at) >= JOIN_NOTICE_COOLDOWN_MS)
+        })
+        .cloned()
+        .collect()
+}
+
+fn message_link(guild_id: &str, channel_id: ChannelId, message_id: MessageId) -> String {
+    format!("https://discord.com/channels/{guild_id}/{channel_id}/{message_id}")
 }
 
 struct LiveSession {
@@ -54,6 +89,12 @@ struct LiveSession {
     announcement_id: MessageId,
     announcement_stop: String,
     ever_consented: Arc<std::sync::atomic::AtomicBool>,
+    /// Humans in the call at the last voice update; arrivals are announced once.
+    present: BTreeSet<String>,
+    /// When each member was last announced, for `JOIN_NOTICE_COOLDOWN_MS`.
+    noticed_at: BTreeMap<String, i64>,
+    /// Whether this session set the voice channel status and must clear it.
+    voice_status_set: bool,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -66,9 +107,20 @@ pub struct LiveTranscriptionGatewaySink {
     slots: Arc<Semaphore>,
     consent_registry: SttConsentRegistry,
     localizer: VoiceResponseLocalizer,
+    voice: Option<Arc<crate::core_voice_sink::CoreVoiceGatewaySink>>,
 }
 
 impl LiveTranscriptionGatewaySink {
+    /// Lets the sink speak its start and join notices through the core voice playback queue.
+    #[must_use]
+    pub fn with_voice_sink(
+        mut self,
+        voice: Option<Arc<crate::core_voice_sink::CoreVoiceGatewaySink>>,
+    ) -> Self {
+        self.voice = voice;
+        self
+    }
+
     pub fn new(
         store: Arc<Mutex<SqliteStore>>,
         gateway_state: vozen_discord::GatewayState,
@@ -86,7 +138,123 @@ impl LiveTranscriptionGatewaySink {
             consent_registry,
             localizer: VoiceResponseLocalizer::from_generated_contract()
                 .map_err(|_| GatewayEventDispatchError)?,
+            voice: None,
         })
+    }
+
+    /// The server's configured language, used for notices everyone in the call hears or reads.
+    fn guild_locale(&self, guild_key: &str) -> String {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|store| store.guild_config(guild_key).ok())
+            .map(|config| config.locale)
+            .unwrap_or_else(|| "en".to_owned())
+    }
+
+    /// Speaks the transcription notice in the call without blocking the gateway handler.
+    fn speak_notice(&self, context: &Context, guild_key: &str) {
+        let Some(voice) = self.voice.clone() else {
+            return;
+        };
+        let locale = self.guild_locale(guild_key);
+        let Ok(text) = self.message("stt.voiceNotice", None, Some(&locale)) else {
+            return;
+        };
+        let context = context.clone();
+        let guild_key = guild_key.to_owned();
+        tokio::spawn(async move {
+            if !voice
+                .speak_system_notice(&context, &guild_key, &locale, &text)
+                .await
+            {
+                eprintln!("[transcribe] spoken notice was not queued");
+            }
+        });
+    }
+
+    /// Posts the join notice in the voice channel's chat, falling back to the announcement
+    /// channel, and speaks it in the call.
+    #[allow(clippy::too_many_arguments)]
+    fn announce_arrivals(
+        &self,
+        context: &Context,
+        guild_key: &str,
+        voice_channel_id: &str,
+        announcement_channel_id: ChannelId,
+        announcement_id: MessageId,
+        arrivals: &[String],
+    ) {
+        let locale = self.guild_locale(guild_key);
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "user",
+            arrivals
+                .iter()
+                .map(|user| format!("<@{user}>"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        parameters.insert(
+            "link",
+            message_link(guild_key, announcement_channel_id, announcement_id),
+        );
+        let Some(content) =
+            self.localizer
+                .render_key("stt.joinNotice", None, Some(&locale), &parameters)
+        else {
+            return;
+        };
+        let mentioned = arrivals
+            .iter()
+            .filter_map(|user| user.parse::<u64>().ok())
+            .map(serenity::model::id::UserId::new)
+            .collect::<Vec<_>>();
+        let voice_chat = voice_channel_id.parse::<u64>().ok().map(ChannelId::new);
+        let http = context.http.clone();
+        tokio::spawn(async move {
+            let message = || {
+                CreateMessage::new()
+                    .content(content.clone())
+                    .allowed_mentions(
+                        CreateAllowedMentions::new()
+                            .users(mentioned.clone())
+                            .all_roles(false)
+                            .everyone(false),
+                    )
+            };
+            let posted = match voice_chat {
+                Some(channel) => channel.send_message(&http, message()).await.is_ok(),
+                None => false,
+            };
+            if !posted {
+                let _ = announcement_channel_id.send_message(&http, message()).await;
+            }
+        });
+        self.speak_notice(context, guild_key);
+    }
+
+    /// Best-effort red marker under the voice channel name while transcription runs. Discord
+    /// requires the Set Voice Channel Status permission; the announcement message stays the
+    /// guaranteed indicator.
+    async fn set_voice_status(
+        &self,
+        context: &Context,
+        voice_channel_id: &str,
+        status: &str,
+    ) -> bool {
+        let Ok(channel) = voice_channel_id.parse::<u64>() else {
+            return false;
+        };
+        context
+            .http
+            .edit_voice_status(
+                ChannelId::new(channel),
+                &serde_json::json!({ "status": status }),
+                None,
+            )
+            .await
+            .is_ok()
     }
 
     fn message(
@@ -341,6 +509,11 @@ impl LiveTranscriptionGatewaySink {
             Some(&command.locale),
             command.guild_locale.as_deref(),
         )?;
+        let voice_status = self.message(
+            "stt.voiceStatus",
+            None,
+            Some(&self.guild_locale(&guild_key)),
+        )?;
         let started_content = self.message(
             "stt.started",
             Some(&command.locale),
@@ -424,6 +597,16 @@ impl LiveTranscriptionGatewaySink {
             .filter_map(|user_id| user_id.parse::<u64>().ok())
             .any(|user_id| self.consent_registry.is_consented(&guild_key, user_id));
         ever_consented.store(has_existing_consent, std::sync::atomic::Ordering::Release);
+        let present = self
+            .gateway_state
+            .voice_member_ids(&guild_key, &voice_channel_id)
+            .into_iter()
+            .filter(|user_id| self.gateway_state.bot_user_id().as_deref() != Some(user_id))
+            .collect::<BTreeSet<_>>();
+        let voice_status_set = self
+            .set_voice_status(context, &voice_channel_id, &voice_status)
+            .await;
+        let guild_key_for_notice = guild_key.clone();
         self.spawn_consumer(
             command.channel_id,
             context.http.clone(),
@@ -444,9 +627,13 @@ impl LiveTranscriptionGatewaySink {
                     announcement_id: announcement.id,
                     announcement_stop,
                     ever_consented,
+                    present,
+                    noticed_at: BTreeMap::new(),
+                    voice_status_set,
                     _slot: slot,
                 },
             );
+        self.speak_notice(context, &guild_key_for_notice);
         self.edit_response(context, command, started_content).await
     }
 
@@ -588,6 +775,11 @@ impl LiveTranscriptionGatewaySink {
             return Ok(false);
         };
         session.receiver.stop();
+        if session.voice_status_set {
+            let _ = self
+                .set_voice_status(context, &session.voice_channel_id, "")
+                .await;
+        }
         if let Ok(parsed) = guild_id.parse::<u64>()
             && let Some(call) = songbird::get(context)
                 .await
@@ -796,6 +988,44 @@ impl GatewayEventSink for LiveTranscriptionGatewaySink {
             && new.channel_id.map(|id| id.get().to_string()) != Some(voice_channel_id);
         if session_should_stop(bot_left, humans.is_empty(), no_consent) {
             let _ = self.stop_session(&context, &guild_key, true).await?;
+            return Ok(());
+        }
+        let current = humans.into_iter().collect::<BTreeSet<_>>();
+        let now = now_ms();
+        let announce = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| GatewayEventDispatchError)?;
+            let Some(session) = sessions.get_mut(&guild_key) else {
+                return Ok(());
+            };
+            let arrivals = call_arrivals(&session.present, &current, &session.noticed_at, now);
+            session.present = current;
+            session
+                .noticed_at
+                .retain(|_, at| now.saturating_sub(*at) < JOIN_NOTICE_COOLDOWN_MS);
+            for user in &arrivals {
+                session.noticed_at.insert(user.clone(), now);
+            }
+            (!arrivals.is_empty()).then(|| {
+                (
+                    session.voice_channel_id.clone(),
+                    session.announcement_channel_id,
+                    session.announcement_id,
+                    arrivals,
+                )
+            })
+        };
+        if let Some((voice_channel_id, channel_id, message_id, arrivals)) = announce {
+            self.announce_arrivals(
+                &context,
+                &guild_key,
+                &voice_channel_id,
+                channel_id,
+                message_id,
+                &arrivals,
+            );
         }
         Ok(())
     }
@@ -862,6 +1092,40 @@ mod tests {
         assert_eq!(
             defuse_mentions("@everyone @here hello"),
             "@\u{200b}everyone @\u{200b}here hello"
+        );
+    }
+
+    #[test]
+    fn arrivals_are_new_members_outside_the_cooldown() {
+        let set = |users: &[&str]| users.iter().map(|user| (*user).to_owned()).collect();
+        let present: BTreeSet<String> = set(&["a", "b"]);
+        let mut noticed = BTreeMap::new();
+        // A mute/deafen update keeps the same members: nobody is announced.
+        assert!(call_arrivals(&present, &set(&["a", "b"]), &noticed, 1_000).is_empty());
+        // Someone new joins; someone leaving is not an arrival.
+        assert_eq!(
+            call_arrivals(&present, &set(&["a", "c"]), &noticed, 1_000),
+            vec!["c".to_owned()]
+        );
+        // A member who rejoins within the cooldown is not announced again.
+        noticed.insert("c".to_owned(), 1_000);
+        assert!(call_arrivals(&present, &set(&["a", "b", "c"]), &noticed, 30_000).is_empty());
+        assert_eq!(
+            call_arrivals(
+                &present,
+                &set(&["a", "b", "c"]),
+                &noticed,
+                1_000 + JOIN_NOTICE_COOLDOWN_MS
+            ),
+            vec!["c".to_owned()]
+        );
+    }
+
+    #[test]
+    fn join_notice_links_to_the_consent_announcement() {
+        assert_eq!(
+            message_link("1", ChannelId::new(2), MessageId::new(3)),
+            "https://discord.com/channels/1/2/3"
         );
     }
 

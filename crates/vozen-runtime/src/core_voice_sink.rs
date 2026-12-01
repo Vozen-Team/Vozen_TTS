@@ -2165,6 +2165,55 @@ impl CoreVoiceGatewaySink {
             .await;
     }
 
+    /// Speaks a service notice (the live transcription notice) in the call Vozen is in, as
+    /// Vozen itself, using an installed voice for `locale` when there is one. Returns whether the
+    /// notice was queued. Rate limits do not apply: the notice is required, not user speech.
+    pub(crate) async fn speak_system_notice(
+        &self,
+        context: &Context,
+        guild_id: &str,
+        locale: &str,
+        text: &str,
+    ) -> bool {
+        let (Some(channel_id), Some(bot_id)) = (
+            self.gateway_state.bot_voice_channel_id(guild_id),
+            self.gateway_state.bot_user_id(),
+        ) else {
+            return false;
+        };
+        let Ok(executor) = self.executor(context) else {
+            return false;
+        };
+        // Reuse the greeting's language-to-voice choice; only its model is used here.
+        let voice = build_greeting(
+            locale,
+            "",
+            &self.options.settings.available_models,
+            &self.options.settings.default_voice,
+            self.options.settings.default_speed,
+            false,
+        );
+        let facts = CoreVoiceInteractionFacts {
+            guild_id: guild_id.to_owned(),
+            channel_id,
+            user_id: bot_id,
+            member_role_ids: None,
+        };
+        matches!(
+            executor
+                .speak_text_with_voice(
+                    &facts,
+                    text,
+                    &voice.model,
+                    voice.speed,
+                    self.options.settings.default_engine,
+                    false,
+                )
+                .await,
+            CoreVoiceOutcome::Tts(CoreTtsOutcome::Queued)
+        )
+    }
+
     async fn leave_if_alone(&self, context: &Context, guild_id: &str, bot_channel_id: &str) {
         let humans = self
             .gateway_state

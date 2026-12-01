@@ -1481,6 +1481,7 @@ fn transcription_live_event_sink(
     store: Arc<Mutex<SqliteStore>>,
     gateway_state: GatewayState,
     consent_registry: SttConsentRegistry,
+    voice_sink: Option<Arc<core_voice_sink::CoreVoiceGatewaySink>>,
 ) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
     if !enabled {
         return Ok(None);
@@ -1497,7 +1498,8 @@ fn transcription_live_event_sink(
             max_concurrency,
             consent_registry,
         )
-        .map_err(|_| RuntimeError::TranscriptionGateway)?,
+        .map_err(|_| RuntimeError::TranscriptionGateway)?
+        .with_voice_sink(voice_sink),
     )))
 }
 
@@ -2666,6 +2668,8 @@ async fn run() -> Result<(), RuntimeError> {
     if let Some(sink) = owner_command_event_sink(config.owner_commands, store.clone())? {
         event_sinks.push(sink);
     }
+    #[cfg(feature = "voice-driver")]
+    let live_transcription_voice = voice_sink.clone();
     if let Some(sink) = voice_sink {
         event_sinks.push(sink);
     }
@@ -2682,6 +2686,7 @@ async fn run() -> Result<(), RuntimeError> {
         store.clone(),
         gateway_state.clone(),
         consent_registry.clone(),
+        live_transcription_voice,
     )? {
         event_sinks.push(sink);
     }

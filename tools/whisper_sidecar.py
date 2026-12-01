@@ -21,6 +21,12 @@ import json
 import argparse
 import os
 
+# PRIVACY RULE: this sidecar only turns speech into text. The bot already knows who is
+# speaking from Discord's per-member audio streams. Never add speaker identification,
+# diarization (e.g. pyannote) or voiceprints/voice embeddings here: that is biometric
+# processing (GDPR art. 9, Illinois BIPA) and is excluded by policy. See
+# docs/PRIVACY-OPERATIONS.md.
+
 # Limiares ANTI-ALUCINACAO (ver o filtro no loop). O Whisper inventa frases sobre
 # silencio/ruido; estes cortes usam a confianca do proprio modelo para as descartar.
 #  - no_speech_prob > 0.6  => o segmento e provavelmente NAO-fala (silencio/ruido).
