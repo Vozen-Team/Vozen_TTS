@@ -19,6 +19,7 @@ pub mod dashboard_validation;
 pub mod discord_oauth;
 pub mod install_api;
 pub mod premium_api;
+mod request_limit;
 pub mod stripe_api;
 pub mod topgg_webhook;
 pub mod web_analytics;

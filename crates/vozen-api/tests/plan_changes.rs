@@ -587,3 +587,95 @@ async fn removing_a_pending_change_rechecks_identity_time_schedule_and_mode() {
         assert!(provider.posts.lock().unwrap().is_empty(), "{case}");
     }
 }
+
+async fn status_from(app: &Router, path: &str, ip: &str) -> (StatusCode, Value, bool) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("x-forwarded-for", ip)
+                .header("authorization", "Bearer invalid")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let cors = response
+        .headers()
+        .contains_key("access-control-allow-origin");
+    let data = serde_json::from_slice(&to_bytes(response.into_body(), 64_000).await.unwrap())
+        .unwrap_or(Value::Null);
+    (status, data, cors)
+}
+
+#[tokio::test]
+async fn billing_routes_are_rate_limited_per_ip_but_the_stripe_webhook_is_not() {
+    let (app, _, _, clock) = fixture();
+    for _ in 0..30 {
+        let (status, _, _) = status_from(&app, "/api/billing/plans", "198.51.100.7").await;
+        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    for path in [
+        "/api/billing/plans",
+        "/api/billing/checkout",
+        "/api/billing/checkout/status",
+        "/api/billing/change/preview",
+        "/api/billing/portal",
+    ] {
+        let (status, value, cors) = status_from(&app, path, "198.51.100.7").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(value["error"], "rate_limited");
+        assert!(cors, "the browser must be able to read the 429");
+    }
+    let (status, _, _) = status_from(&app, "/api/billing/plans", "198.51.100.8").await;
+    assert_ne!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "other clients keep access"
+    );
+    let (status, _, _) = status_from(&app, "/webhook/stripe", "198.51.100.7").await;
+    assert_ne!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "Stripe webhooks are never limited"
+    );
+    clock.fetch_add(10_000, Ordering::SeqCst);
+    let (status, _, _) = status_from(&app, "/api/billing/plans", "198.51.100.7").await;
+    assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "the window resets");
+}
+
+#[tokio::test]
+async fn checkout_session_creation_is_capped_per_user_before_stripe_is_called() {
+    let (app, _, provider, clock) = fixture();
+    let body = json!({"plan":"plus","interval":"monthly"});
+    // `owner` already pays for Plus, so allowed attempts stop at 409 without reaching Stripe.
+    for burst in 0..3 {
+        for path in [
+            "/api/billing/checkout",
+            "/api/billing/checkout/elements",
+            "/api/billing/checkout",
+            "/api/billing/checkout/elements",
+            "/api/billing/checkout",
+        ] {
+            let (status, value) = request(&app, path, "owner", body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "burst {burst} {path}: {value}"
+            );
+        }
+        let (status, value) = request(&app, "/api/billing/checkout", "owner", body.clone()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "burst {burst}");
+        assert_eq!(value["error"], "rate_limited");
+        clock.fetch_add(10 * 60 * 1_000 + 1, Ordering::SeqCst);
+    }
+    // 3 bursts x 6 counted attempts leave 2 of the daily budget of 20 for a fresh burst window.
+    for _ in 0..2 {
+        let (status, _) = request(&app, "/api/billing/checkout", "owner", body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let (status, _) = request(&app, "/api/billing/checkout/elements", "owner", body).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "daily cap");
+    assert!(provider.posts.lock().unwrap().is_empty());
+}

@@ -26,7 +26,10 @@ use vozen_store::{
     SqliteStore, StripeEventApplyOutcome, StripeEventInput, StripePaidPlan, StripeSubscriptionInput,
 };
 
-use crate::premium_api::DiscordIdentityVerifier;
+use crate::{
+    premium_api::DiscordIdentityVerifier,
+    request_limit::{FixedWindowLimiter, client_ip},
+};
 
 mod plan_changes;
 
@@ -37,6 +40,17 @@ const STRIPE_API: &str = "https://api.stripe.com/v1";
 // `ui_mode=embedded` was removed in favour of `embedded_page`.
 const STRIPE_API_VERSION: &str = "2026-06-24.dahlia";
 const SIGNATURE_TOLERANCE_SECONDS: i64 = 300;
+// Per-IP budget for every `/api/billing/*` route, matching the dashboard, account and admin APIs.
+// After a payment the site polls `checkout/status` five times in about eleven seconds, well inside
+// this window. The signed Stripe webhook is not limited.
+const BILLING_RATE_MAX: usize = 30;
+const BILLING_RATE_WINDOW_MS: i64 = 10_000;
+const BILLING_RATE_MAX_ENTRIES: usize = 2_048;
+// Each checkout call creates a Stripe Checkout Session, so it is also capped per Discord user.
+const CHECKOUT_SESSIONS_PER_BURST: usize = 5;
+const CHECKOUT_BURST_WINDOW_MS: i64 = 10 * 60 * 1_000;
+const CHECKOUT_SESSIONS_PER_DAY: usize = 20;
+const CHECKOUT_DAY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Convert Stripe's Unix-seconds timestamps to the store's Unix-milliseconds unit.
 fn stripe_period_end_ms(seconds: i64) -> Option<i64> {
@@ -131,6 +145,68 @@ struct StripeState {
     client: reqwest::Client,
     subscription_lookup: Arc<dyn StripeSubscriptionLookup>,
     change_gate: Arc<tokio::sync::Mutex<()>>,
+    limits: Arc<BillingLimits>,
+}
+
+/// Abuse limits for the billing routes: per client IP for every route, and per Discord user for
+/// Checkout Session creation.
+struct BillingLimits {
+    per_ip: FixedWindowLimiter,
+    checkout_burst: FixedWindowLimiter,
+    checkout_daily: FixedWindowLimiter,
+}
+
+impl BillingLimits {
+    fn new() -> Self {
+        Self {
+            per_ip: FixedWindowLimiter::new(
+                BILLING_RATE_MAX,
+                BILLING_RATE_WINDOW_MS,
+                BILLING_RATE_MAX_ENTRIES,
+            ),
+            checkout_burst: FixedWindowLimiter::new(
+                CHECKOUT_SESSIONS_PER_BURST,
+                CHECKOUT_BURST_WINDOW_MS,
+                BILLING_RATE_MAX_ENTRIES,
+            ),
+            checkout_daily: FixedWindowLimiter::new(
+                CHECKOUT_SESSIONS_PER_DAY,
+                CHECKOUT_DAY_WINDOW_MS,
+                BILLING_RATE_MAX_ENTRIES,
+            ),
+        }
+    }
+
+    /// Counts one checkout attempt against both windows. Both are always counted so retrying
+    /// while blocked does not open a gap in the daily budget.
+    fn checkout_limited(&self, user_id: &str, now_ms: i64) -> bool {
+        let burst = self.checkout_burst.hit(user_id, now_ms);
+        let daily = self.checkout_daily.hit(user_id, now_ms);
+        burst || daily
+    }
+}
+
+async fn billing_rate_limit(
+    State(state): State<StripeState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state
+        .limits
+        .per_ip
+        .hit(&client_ip(request.headers()), (state.now)())
+    {
+        return rate_limited(&state);
+    }
+    next.run(request).await
+}
+
+fn rate_limited(state: &StripeState) -> Response {
+    json_no_store_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"error":"rate_limited"}),
+        state,
+    )
 }
 
 pub fn stripe_router(config: StripeApiConfig) -> Result<Router, StripeApiConfigError> {
@@ -279,6 +355,21 @@ fn build_stripe_router(
             secret: config.secret_key.clone(),
         })
     });
+    let state = StripeState {
+        origin,
+        purchases_enabled: config.purchases_enabled,
+        secret_key: Arc::from(config.secret_key),
+        publishable_key: Arc::from(config.publishable_key),
+        webhook_secret: Arc::from(config.webhook_secret),
+        prices: Arc::new(config.prices),
+        store: config.store,
+        verifier: config.identity_verifier,
+        now: config.now,
+        client,
+        subscription_lookup,
+        change_gate: Arc::new(tokio::sync::Mutex::new(())),
+        limits: Arc::new(BillingLimits::new()),
+    };
     let router = Router::new()
         .route("/api/billing/plans", any(plan_changes::plans))
         .route("/api/billing/change/preview", any(plan_changes::preview))
@@ -291,21 +382,13 @@ fn build_stripe_router(
         .route("/api/billing/checkout/elements", any(checkout_elements))
         .route("/api/billing/checkout/status", any(checkout_status))
         .route("/api/billing/portal", any(portal))
+        // `route_layer` covers only the billing routes above; the webhook below stays unlimited.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            billing_rate_limit,
+        ))
         .route("/webhook/stripe", any(webhook))
-        .with_state(StripeState {
-            origin,
-            purchases_enabled: config.purchases_enabled,
-            secret_key: Arc::from(config.secret_key),
-            publishable_key: Arc::from(config.publishable_key),
-            webhook_secret: Arc::from(config.webhook_secret),
-            prices: Arc::new(config.prices),
-            store: config.store,
-            verifier: config.identity_verifier,
-            now: config.now,
-            client,
-            subscription_lookup,
-            change_gate: Arc::new(tokio::sync::Mutex::new(())),
-        })
+        .with_state(state)
         .layer(axum::extract::DefaultBodyLimit::max(256_000));
     Ok(router)
 }
@@ -376,6 +459,9 @@ async fn checkout(
     let Some((price, seats)) = state.prices.get(&input.plan, &input.interval) else {
         return cors(StatusCode::BAD_REQUEST, "unsupported plan", &state);
     };
+    if state.limits.checkout_limited(&user.id, (state.now)()) {
+        return rate_limited(&state);
+    }
     let customer = match checkout_customer(&state, &user.id, &input.plan) {
         Ok(customer) => customer,
         Err(SubscriptionExists) => return subscription_exists(&state),
@@ -502,6 +588,9 @@ async fn checkout_elements(
     let Some((price, seats)) = state.prices.get(&input.plan, &input.interval) else {
         return cors(StatusCode::BAD_REQUEST, "unsupported plan", &state);
     };
+    if state.limits.checkout_limited(&user.id, (state.now)()) {
+        return rate_limited(&state);
+    }
     let customer = match checkout_customer(&state, &user.id, &input.plan) {
         Ok(customer) => customer,
         Err(SubscriptionExists) => return subscription_exists(&state),
