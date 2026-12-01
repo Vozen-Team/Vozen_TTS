@@ -14,9 +14,11 @@ pub const EXPORT_WAV_COMMENT: &str = "AI-generated speech (synthetic voice)";
 /// Returns a copy of `wav` with a `LIST/INFO` chunk that marks it as AI-generated speech.
 ///
 /// Any existing `LIST/INFO` chunk is replaced so a file is never marked twice. A chunk whose
-/// declared size runs past the end of the file is clamped to the bytes actually present, and the
-/// RIFF size is rewritten to match the result. Returns `None` when the input is not a RIFF/WAVE
-/// file with a `data` chunk; callers then deliver the original bytes unchanged.
+/// declared size runs past the end of the file is clamped to the bytes actually present. A `data`
+/// chunk with a streaming placeholder size (0 or `u32::MAX`) is taken to run to the end of the
+/// file, so samples are never parsed as chunk headers. The RIFF size is rewritten to match the
+/// result. Returns `None` when the input is not a RIFF/WAVE file with a `data` chunk; callers then
+/// deliver the original bytes unchanged.
 #[must_use]
 pub fn mark_ai_generated_wav(wav: &[u8]) -> Option<Vec<u8>> {
     if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
@@ -30,9 +32,15 @@ pub fn mark_ai_generated_wav(wav: &[u8]) -> Option<Vec<u8>> {
         let id = &wav[offset..offset + 4];
         let declared = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().ok()?);
         let body_start = offset + 8;
-        let size = usize::try_from(declared)
-            .unwrap_or(usize::MAX)
-            .min(wav.len() - body_start);
+        let remaining = wav.len() - body_start;
+        let placeholder = id == b"data" && (declared == 0 || declared == u32::MAX);
+        let size = if placeholder {
+            remaining
+        } else {
+            usize::try_from(declared)
+                .unwrap_or(usize::MAX)
+                .min(remaining)
+        };
         let body = &wav[body_start..body_start + size];
         let existing_info = id == b"LIST" && body.starts_with(b"INFO");
         if !existing_info {
@@ -199,6 +207,21 @@ mod tests {
         let data = parsed.iter().find(|(id, _)| id == b"data").expect("data");
         assert_eq!(data.1, vec![1, 2, 3, 4]);
         assert_eq!(info_entries(&marked).len(), 1);
+    }
+
+    #[test]
+    fn placeholder_data_size_runs_to_the_end_of_the_file() {
+        for placeholder in [0u32, u32::MAX] {
+            let samples = [b'L', b'I', b'S', b'T', 9, 0, 0, 0, 7, 7];
+            let mut streamed = wav(&samples, &[]);
+            let size_at = streamed.len() - samples.len() - 4;
+            streamed[size_at..size_at + 4].copy_from_slice(&placeholder.to_le_bytes());
+            let marked = mark_ai_generated_wav(&streamed).expect("streamed wav");
+            let parsed = chunks(&marked);
+            let data = parsed.iter().find(|(id, _)| id == b"data").expect("data");
+            assert_eq!(data.1, samples.to_vec(), "samples must not become chunks");
+            assert_eq!(info_entries(&marked).len(), 1);
+        }
     }
 
     #[test]
