@@ -18,7 +18,7 @@ use serenity::{
 };
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, TtsFileExportInvocation, TtsFileExportOutcome,
-    TtsFileExportService, VoiceResponseLocalizer, parse_tts_file_command,
+    TtsFileExportService, VoiceResponseLocalizer, mark_ai_generated_wav, parse_tts_file_command,
     synthesize_prepared_tts_file,
 };
 use vozen_store::SqliteStore;
@@ -34,7 +34,12 @@ const EXPORT_SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(25);
 async fn take_export_attachment(path: &std::path::Path) -> serenity::Result<CreateAttachment> {
     let attachment = CreateAttachment::path(path).await;
     let removed = tokio::fs::remove_file(path).await;
-    let attachment = attachment?;
+    let mut attachment = attachment?;
+    // AI Act art. 50(2): every exported WAV carries a machine-readable "AI-generated" marker.
+    match mark_ai_generated_wav(&attachment.data) {
+        Some(marked) => attachment.data = marked,
+        None => eprintln!("[tts-file] export is not RIFF/WAVE; AI-generated marker not written"),
+    }
     match removed {
         Ok(()) => Ok(attachment),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(attachment),
@@ -341,6 +346,31 @@ mod tests {
                     .is_some_and(|text| !text.is_empty())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn private_export_attachment_marks_wav_audio_as_ai_generated() {
+        let path =
+            std::env::temp_dir().join(format!("vozen-private-export-{}.wav", uuid::Uuid::new_v4()));
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0, 0x22, 0x56, 0, 0, 0x44, 0xac, 0, 0, 2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 2, 3, 4]);
+        std::fs::write(&path, &wav).expect("write fixture");
+        let attachment = take_export_attachment(&path)
+            .await
+            .expect("read attachment");
+        assert!(!path.exists());
+        assert!(attachment.data.starts_with(&wav[..4]));
+        assert_eq!(&attachment.data[12..wav.len()], &wav[12..]);
+        let text = String::from_utf8_lossy(&attachment.data);
+        assert!(text.contains("LIST") && text.contains("INFOISFT"));
+        assert!(text.contains(vozen_discord::EXPORT_WAV_SOFTWARE));
+        assert!(text.contains(vozen_discord::EXPORT_WAV_COMMENT));
     }
 
     #[tokio::test]

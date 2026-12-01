@@ -146,6 +146,7 @@ mod voice_receiver;
 mod voice_session;
 mod vote_command;
 mod vozen_says_driver;
+mod wav_ai_marker;
 mod word_chain_driver;
 mod wordle_driver;
 
@@ -432,6 +433,7 @@ pub use voice_session::{
 };
 pub use vote_command::{VoteCommand, VoteCommandError, parse_vote_command};
 pub use vozen_says_driver::{VozenSaysDriver, VozenSaysDriverAction, VozenSaysGameDriver};
+pub use wav_ai_marker::{EXPORT_WAV_COMMENT, EXPORT_WAV_SOFTWARE, mark_ai_generated_wav};
 pub use word_chain_driver::{WordChainDriver, WordChainDriverAction, WordChainGameDriver};
 pub use wordle_driver::{WordleDriver, WordleDriverAction, WordleGameDriver};
 
