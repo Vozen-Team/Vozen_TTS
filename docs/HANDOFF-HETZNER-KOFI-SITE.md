@@ -5,7 +5,7 @@
 Data: 2026-07-09  
 Projeto local: `C:\Users\diogo\Videos\second brain\bots-discord\Vozen-bot`  
 Repo remoto: `https://github.com/Rexy40407/discord-bot-Vozen.git`  
-VPS Hetzner: `vozen-prod`, IPv4 `91.98.128.192`, Ubuntu 24.04.4 LTS  
+VPS Hetzner: `vozen-prod`, IPv4 `<VPS_IPV4>`, Ubuntu 24.04.4 LTS  
 Utilizador de deploy no VPS: `vozen`
 
 ## Regra importante
@@ -16,7 +16,7 @@ O token do Ko-fi foi colocado no `.env` do VPS durante esta sessao, mas nao deve
 
 ## Estado atual
 
-- SSH para o VPS funciona com `vozen@91.98.128.192`.
+- SSH para o VPS funciona com `vozen@<VPS_HOST>`.
 - Repo no VPS: `/home/vozen/discord-bot-Vozen`.
 - Servico systemd: `vozen.service`.
 - Bot online como `Vozen#2281`.
