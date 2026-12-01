@@ -6,8 +6,16 @@
 //! feature, and nobody can run a message command (Speak, Translate, Transcribe) on its messages.
 //! Voice-state and lifecycle events pass through unchanged: they keep the call map correct and
 //! carry no content; the greeting and live transcription check the block themselves.
+//!
+//! The filter never locks SQLite per event: it matches against an in-memory snapshot of the block
+//! keys, refreshed at most every `SNAPSHOT_TTL`. A new block therefore applies to gateway events
+//! within that time; the erase itself is immediate.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use serenity::{
@@ -18,32 +26,68 @@ use serenity::{
     },
 };
 use vozen_discord::{GatewayEventDispatchError, GatewayEventSink};
-use vozen_store::SqliteStore;
+use vozen_store::{SqliteStore, processing_block_key};
+
+const SNAPSHOT_TTL: Duration = Duration::from_secs(10);
+
+struct Snapshot {
+    keys: Arc<HashSet<String>>,
+    loaded_at: Option<Instant>,
+}
 
 pub struct ProcessingBlockGatewayFilter {
     store: Arc<Mutex<SqliteStore>>,
     inner: Arc<dyn GatewayEventSink>,
+    snapshot: RwLock<Snapshot>,
 }
 
 impl ProcessingBlockGatewayFilter {
     pub fn new(store: Arc<Mutex<SqliteStore>>, inner: Arc<dyn GatewayEventSink>) -> Self {
-        Self { store, inner }
+        Self {
+            store,
+            inner,
+            snapshot: RwLock::new(Snapshot {
+                keys: Arc::new(HashSet::new()),
+                loaded_at: None,
+            }),
+        }
     }
 
-    /// A store fault lets the event through (logged): failing closed would silence every user.
-    fn any_blocked(&self, users: &[UserId]) -> bool {
-        let Ok(store) = self.store.lock() else {
-            eprintln!("[privacy-block] store unavailable; event not filtered");
-            return false;
+    /// The current block keys. A failed refresh keeps the previous snapshot (logged): failing
+    /// closed would silence every user.
+    fn keys(&self) -> Arc<HashSet<String>> {
+        if let Ok(snapshot) = self.snapshot.read()
+            && snapshot
+                .loaded_at
+                .is_some_and(|loaded| loaded.elapsed() < SNAPSHOT_TTL)
+        {
+            return snapshot.keys.clone();
+        }
+        let fresh = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.processing_block_keys().ok());
+        let Ok(mut snapshot) = self.snapshot.write() else {
+            return fresh.map(Arc::new).unwrap_or_default();
         };
-        users.iter().any(|user| {
-            store
-                .is_processing_blocked(&user.get().to_string())
-                .unwrap_or_else(|_| {
-                    eprintln!("[privacy-block] lookup failed; event not filtered");
-                    false
-                })
-        })
+        match fresh {
+            Some(keys) => snapshot.keys = Arc::new(keys),
+            None => eprintln!("[privacy-block] block list unavailable; keeping previous snapshot"),
+        }
+        snapshot.loaded_at = Some(Instant::now());
+        snapshot.keys.clone()
+    }
+
+    fn any_blocked(&self, users: &[UserId]) -> bool {
+        if users.is_empty() {
+            return false;
+        }
+        let keys = self.keys();
+        !keys.is_empty()
+            && users
+                .iter()
+                .any(|user| keys.contains(&processing_block_key(&user.get().to_string())))
     }
 }
 

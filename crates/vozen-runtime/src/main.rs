@@ -3217,8 +3217,17 @@ fn build_http_router(
             })
         })
         .transpose()?;
+    // Accounts blocked after an under-13 report cannot sign in to the account or billing APIs.
+    let web_identity = verifier.clone().map(|verifier| {
+        Arc::new(
+            vozen_api::identity_block::ProcessingBlockIdentityVerifier::new(
+                verifier,
+                store.clone(),
+            ),
+        ) as Arc<dyn vozen_api::premium_api::DiscordIdentityVerifier>
+    });
     let account = if config.browser_api_enabled {
-        let verifier = verifier.clone().ok_or(RuntimeError::MissingClientId)?;
+        let verifier = web_identity.clone().ok_or(RuntimeError::MissingClientId)?;
         Some(AccountApiConfig {
             origin: config.origin.clone(),
             store: store.clone(),
@@ -3240,7 +3249,7 @@ fn build_http_router(
             config.stripe_publishable_key.clone(),
             config.stripe_webhook_secret.clone(),
             config.stripe_prices.clone(),
-            verifier.clone(),
+            web_identity.clone(),
         ) {
             (
                 Some(secret_key),

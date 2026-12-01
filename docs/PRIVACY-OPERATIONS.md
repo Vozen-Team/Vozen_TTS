@@ -32,10 +32,17 @@ While the account is blocked, Vozen TTS:
 - refuses message commands (Speak, Translate, Transcribe) on its messages;
 - does not greet it by name in voice;
 - does not transcribe its speech, even inside a running `/transcribe` session;
-- gives no vote reward and no giveaway entry for its top.gg votes.
+- gives no vote reward and no giveaway entry for its top.gg votes, and refuses the free giveaway
+  entry;
+- refuses its sign-in on the website's account and billing API (`/api/account/*`,
+  `/api/billing/*`).
 
-The block list stores only a SHA-256 of the Discord ID with a fixed prefix, never the raw ID. It
-is not removed by `/privacy erase`.
+Gateway events are checked against an in-memory copy of the block list refreshed every 10 seconds,
+so a new block applies to messages and commands within 10 seconds; the erase is immediate.
+
+The block list stores only a SHA-256 of the Discord ID with a fixed prefix, never the raw ID. That
+is pseudonymisation, not anonymisation: the hash is unkeyed, so someone holding the database and a
+candidate ID can test it. The block is not removed by `/privacy erase`.
 
 To lift a block created by mistake (the erased data is not restored):
 
@@ -46,8 +53,9 @@ curl -X POST https://<api-host>/api/admin/privacy/block \
   -d '{"id":"<discord user id>","action":"unblock"}'
 ```
 
-Not covered here: the website session and dashboard (they still accept a Discord login from the
-account), and the Vozen Helper and Vozen Music bots, which keep their own data. Repeat the
+Not covered here: the server dashboard (it only edits server settings, never personal rows, but
+still accepts the account's Discord login), existing Stripe subscriptions (renewal webhooks keep
+working), and the Vozen Helper and Vozen Music bots, which keep their own data. Repeat the
 procedure there.
 
 ## Live transcription (`/transcribe`)

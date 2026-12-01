@@ -78,7 +78,7 @@ pub use premium::{
 pub use premium_code::{
     PremiumCode, PremiumCodeInput, PremiumCodePlan, RedeemCodeResult, RedeemCodeStatus,
 };
-pub use processing_block::ProcessingBlockReason;
+pub use processing_block::{ProcessingBlockReason, processing_block_key};
 pub use pronunciation::{
     AddPronunciationResult, SERVER_PRON_LIMIT, SERVER_PRON_LIMIT_PREMIUM, USER_PRON_LIMIT_FREE,
     USER_PRON_LIMIT_PREMIUM,

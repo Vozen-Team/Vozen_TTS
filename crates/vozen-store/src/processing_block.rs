@@ -3,8 +3,9 @@
 //! When the operator learns that a Discord user is under 13 (or under the age of digital consent
 //! where they live), the user's data is erased and the account is blocked from further processing
 //! (COPPA; GDPR art. 8). The list keeps only a domain-separated SHA-256 of the Discord ID, never
-//! the raw ID: a lookup needs the ID itself, and the table cannot be read back into a list of
-//! people. It is deliberately *not* part of `/privacy erase`, so erasing can never lift a block.
+//! the raw ID. This is pseudonymisation, not anonymisation: the hash is unkeyed, so anyone who
+//! holds the database and a candidate ID can test it. It is deliberately *not* part of
+//! `/privacy erase`, so erasing can never lift a block.
 //! Like the runtime outbox it is a runtime table: local to SQLite and not mirrored to Postgres.
 
 use rusqlite::{Connection, params};
@@ -36,6 +37,13 @@ impl ProcessingBlockReason {
             Self::UnderAge => "under_age",
         }
     }
+}
+
+/// The stored key for a Discord user ID. Exposed so a caller can match a snapshot of
+/// [`SqliteStore::processing_block_keys`] without touching SQLite on every event.
+#[must_use]
+pub fn processing_block_key(user_id: &str) -> String {
+    block_hash(user_id)
 }
 
 fn block_hash(user_id: &str) -> String {
@@ -87,6 +95,15 @@ impl SqliteStore {
     /// Whether the operator blocked this Discord account from processing.
     pub fn is_processing_blocked(&self, user_id: &str) -> Result<bool, StoreError> {
         is_blocked_on(self.connection(), user_id)
+    }
+
+    /// Every stored block key, for an in-memory snapshot on hot paths.
+    pub fn processing_block_keys(&self) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut statement = self
+            .connection()
+            .prepare("SELECT user_hash FROM privacy_processing_block")?;
+        let keys = statement.query_map([], |row| row.get(0))?;
+        keys.collect::<Result<_, _>>().map_err(StoreError::from)
     }
 
     /// Lifts a block (for example after a mistaken report). Returns whether one existed.
@@ -143,6 +160,9 @@ mod tests {
             .expect("row");
         assert!(!stored.contains(CHILD));
         assert_eq!(stored.len(), 64);
+        let keys = store.processing_block_keys().expect("keys");
+        assert!(keys.contains(&processing_block_key(CHILD)));
+        assert!(!keys.contains(&processing_block_key(OTHER)));
     }
 
     #[test]

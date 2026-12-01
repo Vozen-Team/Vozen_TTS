@@ -103,7 +103,7 @@ bot leaves a server (§3).
 
 To synthesize speech, Vozen **reads the text content** of messages in the cases where it acts: the `/tts` command, auto-reading a configured channel, mentions/replies to the bot, and the **Speak** message action. Speak follows `/voice opt-out` like auto-reading: it does not read a message whose author opted out, unless that author runs Speak on their own message.
 
-All Vozen voices are **AI-generated (synthetic speech)**; the bot says so in `/help`, in its welcome message and in its `/join` reply. No voice imitates a real, identifiable person.
+All Vozen voices are **AI-generated (synthetic speech)**; the bot says so in `/help`, in its welcome message and in its `/join` reply. No voice is presented as a real, identifiable person.
 
 **Message text is NOT stored in any database table.** It is processed **transiently** in memory: text cleaning → applying the pronunciation dictionary → checking the blocklist → speech synthesis → playback. After playback, the plain text is not persisted anywhere.
 
@@ -242,7 +242,7 @@ To generate the audio, the **cleaned text to be synthesized** is handed to a TTS
 
 ### 4.3 Children and US privacy requests
 
-Vozen is not directed to children under 13 (or a higher local minimum age). If an operator learns that an underage child supplied personal data, the operator must stop the relevant processing and delete it unless retention is legally required. The operator does this with an owner-only erase-and-block action: it erases what `/privacy erase` erases and adds the account to a block list (stored only as a SHA-256 of the Discord ID) so the bot stops processing it. A parent or guardian may contact the operator using section 5.
+Vozen is not directed to children under 13 (or a higher local minimum age). If an operator learns that an underage child supplied personal data, the operator must stop the relevant processing and delete it unless retention is legally required. The operator does this with an owner-only erase-and-block action: it erases what `/privacy erase` erases and adds the account to a block list (stored only as a pseudonymised SHA-256 of the Discord ID) so the TTS bot ignores it in Discord and the website refuses its sign-in for the account and billing pages. A parent or guardian may contact the operator using section 5.
 
 Where US state privacy law applies, residents may request access, correction, deletion, or a portable copy and may appeal a refusal by contacting the operator. Vozen does not sell personal data, share it for cross-context behavioural advertising, run targeted advertising, or discriminate against a person for exercising a privacy right. An authorised agent may submit a request where local law permits, subject to identity and authority verification.
 

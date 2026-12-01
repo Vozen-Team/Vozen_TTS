@@ -17,6 +17,7 @@ pub mod dashboard_api;
 pub mod dashboard_oauth;
 pub mod dashboard_validation;
 pub mod discord_oauth;
+pub mod identity_block;
 pub mod install_api;
 pub mod premium_api;
 mod request_limit;
