@@ -94,9 +94,11 @@ impl HelpGatewaySink {
             .color(BRAND_COLOR)
             .title(self.message(command, "help.embedTitle", &BTreeMap::new())?)
             .description(format!(
-                "{}\n{}\n\n{}\n\n{}\n{}",
+                "{}\n{}\n{}\n\n{}\n\n{}\n{}",
                 self.message(command, "help.title", &BTreeMap::new())?,
                 self.message(command, "help.intro", &BTreeMap::new())?,
+                // AI Act art. 50: tell users the voices are synthetic.
+                self.message(command, "welcome.aiVoices", &BTreeMap::new())?,
                 self.message(command, "welcome.enginePlans", &BTreeMap::new())?,
                 support,
                 source,

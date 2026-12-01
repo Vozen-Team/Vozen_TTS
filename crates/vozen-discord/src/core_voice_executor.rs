@@ -211,23 +211,36 @@ where
             parameters.insert("readChannel", channel_mention(read_channel_id));
             response = CoreVoiceResponse::JoinedAutoread;
         }
-        let content = self
+        let reply_locale = if defer_ephemeral {
+            interaction_locale
+        } else {
+            None
+        };
+        let reply_guild_locale = if defer_ephemeral {
+            None
+        } else {
+            guild.as_ref().map(|config| config.locale.as_str())
+        };
+        let mut content = self
             .localizer
-            .render(
-                response,
-                if defer_ephemeral {
-                    interaction_locale
-                } else {
-                    None
-                },
-                if defer_ephemeral {
-                    None
-                } else {
-                    guild.as_ref().map(|config| config.locale.as_str())
-                },
-                &parameters,
-            )
+            .render(response, reply_locale, reply_guild_locale, &parameters)
             .ok_or(CoreVoiceExecutionError::MissingResponse)?;
+        if matches!(
+            response,
+            CoreVoiceResponse::Joined | CoreVoiceResponse::JoinedAutoread
+        ) {
+            // AI Act art. 50: say in the call's join reply that the voices are synthetic.
+            let notice = self
+                .localizer
+                .render_key(
+                    "welcome.aiVoices",
+                    reply_locale,
+                    reply_guild_locale,
+                    &BTreeMap::new(),
+                )
+                .ok_or(CoreVoiceExecutionError::MissingResponse)?;
+            content = format!("{content}\n-# {notice}");
+        }
         Ok(CoreVoiceInteractionExecution::Reply {
             content,
             defer_ephemeral,
@@ -582,6 +595,10 @@ mod tests {
                 panic!("expected a successful join reply");
             };
             assert!(defer_public && content.contains("<#88>"), "{content}");
+            assert!(
+                content.ends_with("\n-# Vozen voices are AI-generated (synthetic speech)."),
+                "{content}"
+            );
             assert_eq!(content.contains("<#123>"), available, "{content}");
             assert_eq!(content.contains("/tts"), !available, "{content}");
         }

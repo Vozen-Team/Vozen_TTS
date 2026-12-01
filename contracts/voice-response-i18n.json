@@ -584,7 +584,8 @@
     "voice.config.save",
     "voice.config.summary",
     "voice.config.title",
-    "speak.authorOptedOut"
+    "speak.authorOptedOut",
+    "welcome.aiVoices"
   ],
   "messages": {
     "en": {
@@ -1132,7 +1133,8 @@
       "voice.config.save": "Save",
       "voice.config.summary": "Current selection: **{voice}** · engine **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Voice setup** — pick your options below, then press **Save**. Nothing changes until you do.",
-      "speak.authorOptedOut": "I won't read that message: its author turned off being read aloud with `/voice opt-out`."
+      "speak.authorOptedOut": "I won't read that message: its author turned off being read aloud with `/voice opt-out`.",
+      "welcome.aiVoices": "Vozen voices are AI-generated (synthetic speech)."
     },
     "pt": {
       "speak.emptyMessage": "Essa mensagem não tem texto para ler em voz alta.",
@@ -1679,7 +1681,8 @@
       "voice.config.save": "Guardar",
       "voice.config.summary": "Seleção atual: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuração de voz** — escolhe as opções abaixo e carrega em **Guardar**. Nada muda até o fazeres.",
-      "speak.authorOptedOut": "Não vou ler essa mensagem: o autor desativou a leitura em voz alta com `/voice opt-out`."
+      "speak.authorOptedOut": "Não vou ler essa mensagem: o autor desativou a leitura em voz alta com `/voice opt-out`.",
+      "welcome.aiVoices": "As vozes do Vozen são geradas por IA (voz sintética)."
     },
     "es": {
       "speak.emptyMessage": "Ese mensaje no tiene texto para leer en voz alta.",
@@ -2226,7 +2229,8 @@
       "voice.config.save": "Guardar",
       "voice.config.summary": "Selección actual: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuración de voz** — elige las opciones de abajo y pulsa **Guardar**. Nada cambiará hasta entonces.",
-      "speak.authorOptedOut": "No voy a leer ese mensaje: su autor desactivó la lectura en voz alta con `/voice opt-out`."
+      "speak.authorOptedOut": "No voy a leer ese mensaje: su autor desactivó la lectura en voz alta con `/voice opt-out`.",
+      "welcome.aiVoices": "Las voces de Vozen están generadas por IA (voz sintética)."
     },
     "fr": {
       "speak.emptyMessage": "Ce message n'a pas de texte à lire à voix haute.",
@@ -2773,7 +2777,8 @@
       "voice.config.save": "Enregistrer",
       "voice.config.summary": "Sélection actuelle : **{voice}** · moteur **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuration de la voix** — choisissez les options ci-dessous, puis appuyez sur **Enregistrer**. Rien ne change avant cela.",
-      "speak.authorOptedOut": "Je ne lirai pas ce message : son auteur a désactivé la lecture à voix haute avec `/voice opt-out`."
+      "speak.authorOptedOut": "Je ne lirai pas ce message : son auteur a désactivé la lecture à voix haute avec `/voice opt-out`.",
+      "welcome.aiVoices": "Les voix de Vozen sont générées par IA (voix de synthèse)."
     },
     "de": {
       "speak.emptyMessage": "Diese Nachricht hat keinen Text zum Vorlesen.",
@@ -3320,7 +3325,8 @@
       "voice.config.save": "Speichern",
       "voice.config.summary": "Aktuelle Auswahl: **{voice}** · Engine **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stimme einrichten** — wähle unten deine Optionen und drücke dann **Speichern**. Bis dahin ändert sich nichts.",
-      "speak.authorOptedOut": "Diese Nachricht lese ich nicht vor: Die Person hat das Vorlesen mit `/voice opt-out` abgeschaltet."
+      "speak.authorOptedOut": "Diese Nachricht lese ich nicht vor: Die Person hat das Vorlesen mit `/voice opt-out` abgeschaltet.",
+      "welcome.aiVoices": "Die Stimmen von Vozen sind KI-generiert (synthetische Sprache)."
     },
     "nl": {
       "speak.emptyMessage": "Dat bericht heeft geen tekst om hardop voor te lezen.",
@@ -3867,7 +3873,8 @@
       "voice.config.save": "Opslaan",
       "voice.config.summary": "Huidige selectie: **{voice}** · engine **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stem instellen** — kies hieronder je opties en druk daarna op **Opslaan**. Tot die tijd verandert er niets.",
-      "speak.authorOptedOut": "Dat bericht lees ik niet voor: de schrijver heeft voorlezen uitgezet met `/voice opt-out`."
+      "speak.authorOptedOut": "Dat bericht lees ik niet voor: de schrijver heeft voorlezen uitgezet met `/voice opt-out`.",
+      "welcome.aiVoices": "De stemmen van Vozen zijn door AI gegenereerd (synthetische spraak)."
     },
     "pl": {
       "speak.emptyMessage": "Ta wiadomość nie ma tekstu do przeczytania na głos.",
@@ -4414,7 +4421,8 @@
       "voice.config.save": "Zapisz",
       "voice.config.summary": "Bieżący wybór: **{voice}** · silnik **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Konfiguracja głosu** — wybierz opcje poniżej, a następnie naciśnij **Zapisz**. Do tego czasu nic się nie zmieni.",
-      "speak.authorOptedOut": "Nie przeczytam tej wiadomości: jej autor wyłączył czytanie na głos poleceniem `/voice opt-out`."
+      "speak.authorOptedOut": "Nie przeczytam tej wiadomości: jej autor wyłączył czytanie na głos poleceniem `/voice opt-out`.",
+      "welcome.aiVoices": "Głosy Vozen są generowane przez AI (mowa syntetyczna)."
     },
     "tr": {
       "speak.emptyMessage": "Bu mesajda sesli okunacak metin yok.",
@@ -4961,7 +4969,8 @@
       "voice.config.save": "Kaydet",
       "voice.config.summary": "Geçerli seçim: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Ses ayarı** — aşağıdaki seçenekleri belirleyip **Kaydet** düğmesine bas. Bunu yapana kadar hiçbir şey değişmez.",
-      "speak.authorOptedOut": "Bu mesajı okumayacağım: yazarı `/voice opt-out` ile sesli okunmayı kapattı."
+      "speak.authorOptedOut": "Bu mesajı okumayacağım: yazarı `/voice opt-out` ile sesli okunmayı kapattı.",
+      "welcome.aiVoices": "Vozen'in sesleri yapay zekâ ile üretilir (sentetik konuşma)."
     },
     "cs": {
       "speak.emptyMessage": "Tato zpráva nemá žádný text ke čtení nahlas.",
@@ -5508,7 +5517,8 @@
       "voice.config.save": "Uložit",
       "voice.config.summary": "Aktuální výběr: **{voice}** · modul **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Nastavení hlasu** — vyber možnosti níže a stiskni **Uložit**. Do té doby se nic nezmění.",
-      "speak.authorOptedOut": "Tuto zprávu nepřečtu: její autor si vypnul čtení nahlas pomocí `/voice opt-out`."
+      "speak.authorOptedOut": "Tuto zprávu nepřečtu: její autor si vypnul čtení nahlas pomocí `/voice opt-out`.",
+      "welcome.aiVoices": "Hlasy Vozenu jsou generované umělou inteligencí (syntetická řeč)."
     },
     "sv": {
       "speak.emptyMessage": "Det meddelandet har ingen text att läsa upp.",
@@ -6055,7 +6065,8 @@
       "voice.config.save": "Spara",
       "voice.config.summary": "Aktuellt val: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Röstinställning** — välj alternativen nedan och tryck sedan på **Spara**. Inget ändras förrän du gör det.",
-      "speak.authorOptedOut": "Jag läser inte upp det meddelandet: avsändaren har stängt av uppläsning med `/voice opt-out`."
+      "speak.authorOptedOut": "Jag läser inte upp det meddelandet: avsändaren har stängt av uppläsning med `/voice opt-out`.",
+      "welcome.aiVoices": "Vozens röster är AI-genererade (syntetiskt tal)."
     },
     "fi": {
       "speak.emptyMessage": "Tuossa viestissä ei ole ääneen luettavaa tekstiä.",
@@ -6602,7 +6613,8 @@
       "voice.config.save": "Tallenna",
       "voice.config.summary": "Nykyinen valinta: **{voice}** · moottori **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Ääniasetukset** — valitse vaihtoehdot alta ja paina sitten **Tallenna**. Mikään ei muutu ennen sitä.",
-      "speak.authorOptedOut": "En lue tuota viestiä: sen kirjoittaja on poistanut ääneen lukemisen käytöstä komennolla `/voice opt-out`."
+      "speak.authorOptedOut": "En lue tuota viestiä: sen kirjoittaja on poistanut ääneen lukemisen käytöstä komennolla `/voice opt-out`.",
+      "welcome.aiVoices": "Vozenin äänet ovat tekoälyn tuottamia (synteettistä puhetta)."
     },
     "da": {
       "speak.emptyMessage": "Den besked har ingen tekst at læse højt.",
@@ -7149,7 +7161,8 @@
       "voice.config.save": "Gem",
       "voice.config.summary": "Aktuelt valg: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stemmeopsætning** — vælg mulighederne nedenfor, og tryk derefter på **Gem**. Intet ændres, før du gør det.",
-      "speak.authorOptedOut": "Jeg læser ikke den besked op: afsenderen har slået oplæsning fra med `/voice opt-out`."
+      "speak.authorOptedOut": "Jeg læser ikke den besked op: afsenderen har slået oplæsning fra med `/voice opt-out`.",
+      "welcome.aiVoices": "Vozens stemmer er AI-genererede (syntetisk tale)."
     },
     "ro": {
       "speak.emptyMessage": "Acel mesaj nu are text de citit cu voce tare.",
@@ -7696,7 +7709,8 @@
       "voice.config.save": "Salvează",
       "voice.config.summary": "Selecția curentă: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configurarea vocii** — alege opțiunile de mai jos, apoi apasă **Salvează**. Nimic nu se schimbă până atunci.",
-      "speak.authorOptedOut": "Nu citesc acel mesaj: autorul a dezactivat citirea cu voce tare cu `/voice opt-out`."
+      "speak.authorOptedOut": "Nu citesc acel mesaj: autorul a dezactivat citirea cu voce tare cu `/voice opt-out`.",
+      "welcome.aiVoices": "Vocile Vozen sunt generate de IA (vorbire sintetică)."
     },
     "hu": {
       "speak.emptyMessage": "Ennek az üzenetnek nincs felolvasható szövege.",
@@ -8243,7 +8257,8 @@
       "voice.config.save": "Mentés",
       "voice.config.summary": "Jelenlegi választás: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Hangbeállítás** — válaszd ki az alábbi lehetőségeket, majd nyomd meg a **Mentés** gombot. Addig semmi sem változik.",
-      "speak.authorOptedOut": "Ezt az üzenetet nem olvasom fel: a szerzője a `/voice opt-out` paranccsal kikapcsolta a felolvasást."
+      "speak.authorOptedOut": "Ezt az üzenetet nem olvasom fel: a szerzője a `/voice opt-out` paranccsal kikapcsolta a felolvasást.",
+      "welcome.aiVoices": "A Vozen hangjait mesterséges intelligencia hozza létre (szintetikus beszéd)."
     },
     "cy": {
       "speak.emptyMessage": "Does dim testun yn y neges yna i'w ddarllen yn uchel.",
@@ -8790,7 +8805,8 @@
       "voice.config.save": "Cadw",
       "voice.config.summary": "Dewis cyfredol: **{voice}** · peiriant **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Gosodiad llais** — dewiswch yr opsiynau isod, yna pwyswch **Cadw**. Ni fydd dim yn newid tan hynny.",
-      "speak.authorOptedOut": "Fydda i ddim yn darllen y neges yna: mae'r awdur wedi diffodd darllen yn uchel gyda `/voice opt-out`."
+      "speak.authorOptedOut": "Fydda i ddim yn darllen y neges yna: mae'r awdur wedi diffodd darllen yn uchel gyda `/voice opt-out`.",
+      "welcome.aiVoices": "Mae lleisiau Vozen wedi'u cynhyrchu gan AI (lleferydd synthetig)."
     },
     "is": {
       "speak.emptyMessage": "Þessi skilaboð hafa engan texta til að lesa upphátt.",
@@ -9337,7 +9353,8 @@
       "voice.config.save": "Vista",
       "voice.config.summary": "Núverandi val: **{voice}** · vél **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Raddstilling** — veldu valkostina hér fyrir neðan og ýttu síðan á **Vista**. Ekkert breytist fyrr en þú gerir það.",
-      "speak.authorOptedOut": "Ég les ekki þessi skilaboð: höfundurinn slökkti á upplestri með `/voice opt-out`."
+      "speak.authorOptedOut": "Ég les ekki þessi skilaboð: höfundurinn slökkti á upplestri með `/voice opt-out`.",
+      "welcome.aiVoices": "Raddir Vozen eru búnar til með gervigreind (gervital)."
     },
     "lb": {
       "speak.emptyMessage": "Dëse Message huet keen Text fir haart virzeliesen.",
@@ -9884,7 +9901,8 @@
       "voice.config.save": "Späicheren",
       "voice.config.summary": "Aktuell Auswiel: **{voice}** · Motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Stëmmastellung** — wiel d’Optiounen hei drënner a dréck dann op **Späicheren**. Bis dohi gëtt näischt geännert.",
-      "speak.authorOptedOut": "Dëse Message liesen ech net vir: den Auteur huet d'Virliesen mat `/voice opt-out` ausgeschalt."
+      "speak.authorOptedOut": "Dëse Message liesen ech net vir: den Auteur huet d'Virliesen mat `/voice opt-out` ausgeschalt.",
+      "welcome.aiVoices": "D'Stëmme vu Vozen gi vun AI generéiert (synthetesch Sprooch)."
     },
     "lv": {
       "speak.emptyMessage": "Šai ziņai nav teksta, ko nolasīt skaļi.",
@@ -10431,7 +10449,8 @@
       "voice.config.save": "Saglabāt",
       "voice.config.summary": "Pašreizējā izvēle: **{voice}** · dzinējs **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Balss iestatīšana** — izvēlies opcijas zemāk un pēc tam nospied **Saglabāt**. Līdz tam nekas nemainīsies.",
-      "speak.authorOptedOut": "Šo ziņu nenolasīšu: autors ir izslēdzis skaļu nolasīšanu ar `/voice opt-out`."
+      "speak.authorOptedOut": "Šo ziņu nenolasīšu: autors ir izslēdzis skaļu nolasīšanu ar `/voice opt-out`.",
+      "welcome.aiVoices": "Vozen balsis ir ģenerējis mākslīgais intelekts (sintētiska runa)."
     },
     "sk": {
       "speak.emptyMessage": "Táto správa nemá žiadny text na čítanie nahlas.",
@@ -10978,7 +10997,8 @@
       "voice.config.save": "Uložiť",
       "voice.config.summary": "Aktuálny výber: **{voice}** · modul **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Nastavenie hlasu** — vyber možnosti nižšie a stlač **Uložiť**. Dovtedy sa nič nezmení.",
-      "speak.authorOptedOut": "Túto správu neprečítam: jej autor si vypol čítanie nahlas cez `/voice opt-out`."
+      "speak.authorOptedOut": "Túto správu neprečítam: jej autor si vypol čítanie nahlas cez `/voice opt-out`.",
+      "welcome.aiVoices": "Hlasy Vozenu sú generované umelou inteligenciou (syntetická reč)."
     },
     "sl": {
       "speak.emptyMessage": "To sporočilo nima besedila za branje na glas.",
@@ -11525,7 +11545,8 @@
       "voice.config.save": "Shrani",
       "voice.config.summary": "Trenutna izbira: **{voice}** · mehanizem **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Nastavitev glasu** — izberi spodnje možnosti in nato pritisni **Shrani**. Do takrat se nič ne spremeni.",
-      "speak.authorOptedOut": "Tega sporočila ne bom prebral: avtor je izklopil branje na glas z `/voice opt-out`."
+      "speak.authorOptedOut": "Tega sporočila ne bom prebral: avtor je izklopil branje na glas z `/voice opt-out`.",
+      "welcome.aiVoices": "Glasove Vozen ustvarja umetna inteligenca (sintetični govor)."
     },
     "sw": {
       "speak.emptyMessage": "Ujumbe huo hauna maandishi ya kusoma kwa sauti.",
@@ -12072,7 +12093,8 @@
       "voice.config.save": "Hifadhi",
       "voice.config.summary": "Chaguo la sasa: **{voice}** · injini **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Mipangilio ya sauti** — chagua machaguo yaliyo hapa chini, kisha bonyeza **Hifadhi**. Hakuna kitakachobadilika hadi ufanye hivyo.",
-      "speak.authorOptedOut": "Sitasoma ujumbe huo: mwandishi wake amezima kusomwa kwa sauti kwa `/voice opt-out`."
+      "speak.authorOptedOut": "Sitasoma ujumbe huo: mwandishi wake amezima kusomwa kwa sauti kwa `/voice opt-out`.",
+      "welcome.aiVoices": "Sauti za Vozen zimetengenezwa na AI (sauti bandia)."
     },
     "vi": {
       "speak.emptyMessage": "Tin nhắn đó không có văn bản để đọc to.",
@@ -12619,7 +12641,8 @@
       "voice.config.save": "Lưu",
       "voice.config.summary": "Lựa chọn hiện tại: **{voice}** · bộ máy **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Thiết lập giọng nói** — chọn các tùy chọn bên dưới rồi nhấn **Lưu**. Sẽ không có gì thay đổi cho đến lúc đó.",
-      "speak.authorOptedOut": "Tôi sẽ không đọc tin nhắn đó: người viết đã tắt tính năng đọc to bằng `/voice opt-out`."
+      "speak.authorOptedOut": "Tôi sẽ không đọc tin nhắn đó: người viết đã tắt tính năng đọc to bằng `/voice opt-out`.",
+      "welcome.aiVoices": "Giọng nói của Vozen được tạo bằng AI (giọng nói tổng hợp)."
     },
     "ca": {
       "speak.emptyMessage": "Aquest missatge no té text per llegir en veu alta.",
@@ -13166,7 +13189,8 @@
       "voice.config.save": "Desa",
       "voice.config.summary": "Selecció actual: **{voice}** · motor **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configuració de veu** — tria les opcions de sota i prem **Desa**. No canviarà res fins que ho facis.",
-      "speak.authorOptedOut": "No llegiré aquest missatge: l'autor ha desactivat la lectura en veu alta amb `/voice opt-out`."
+      "speak.authorOptedOut": "No llegiré aquest missatge: l'autor ha desactivat la lectura en veu alta amb `/voice opt-out`.",
+      "welcome.aiVoices": "Les veus de Vozen estan generades per IA (veu sintètica)."
     },
     "it": {
       "speak.emptyMessage": "Quel messaggio non ha testo da leggere ad alta voce.",
@@ -13713,7 +13737,8 @@
       "voice.config.save": "Salva",
       "voice.config.summary": "Selezione attuale: **{voice}** · motore **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Configurazione della voce** — scegli le opzioni qui sotto, poi premi **Salva**. Nulla cambierà fino ad allora.",
-      "speak.authorOptedOut": "Non leggerò quel messaggio: l'autore ha disattivato la lettura ad alta voce con `/voice opt-out`."
+      "speak.authorOptedOut": "Non leggerò quel messaggio: l'autore ha disattivato la lettura ad alta voce con `/voice opt-out`.",
+      "welcome.aiVoices": "Le voci di Vozen sono generate dall'IA (voce sintetica)."
     },
     "el": {
       "speak.emptyMessage": "Αυτό το μήνυμα δεν έχει κείμενο για ανάγνωση δυνατά.",
@@ -14260,7 +14285,8 @@
       "voice.config.save": "Αποθήκευση",
       "voice.config.summary": "Τρέχουσα επιλογή: **{voice}** · μηχανή **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Ρύθμιση φωνής** — διάλεξε τις επιλογές παρακάτω και πάτησε **Αποθήκευση**. Τίποτα δεν αλλάζει μέχρι τότε.",
-      "speak.authorOptedOut": "Δεν θα διαβάσω αυτό το μήνυμα: ο συντάκτης του απενεργοποίησε την ανάγνωση με `/voice opt-out`."
+      "speak.authorOptedOut": "Δεν θα διαβάσω αυτό το μήνυμα: ο συντάκτης του απενεργοποίησε την ανάγνωση με `/voice opt-out`.",
+      "welcome.aiVoices": "Οι φωνές του Vozen δημιουργούνται από τεχνητή νοημοσύνη (συνθετική ομιλία)."
     },
     "ru": {
       "speak.emptyMessage": "В этом сообщении нет текста, который можно прочитать вслух.",
@@ -14807,7 +14833,8 @@
       "voice.config.save": "Сохранить",
       "voice.config.summary": "Текущий выбор: **{voice}** · движок **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Настройка голоса** — выберите параметры ниже и нажмите **Сохранить**. До этого ничего не изменится.",
-      "speak.authorOptedOut": "Я не буду читать это сообщение: его автор отключил чтение вслух через `/voice opt-out`."
+      "speak.authorOptedOut": "Я не буду читать это сообщение: его автор отключил чтение вслух через `/voice opt-out`.",
+      "welcome.aiVoices": "Голоса Vozen созданы ИИ (синтезированная речь)."
     },
     "uk": {
       "speak.emptyMessage": "У цьому повідомленні немає тексту для читання вголос.",
@@ -15354,7 +15381,8 @@
       "voice.config.save": "Зберегти",
       "voice.config.summary": "Поточний вибір: **{voice}** · рушій **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Налаштування голосу** — виберіть параметри нижче й натисніть **Зберегти**. До цього нічого не зміниться.",
-      "speak.authorOptedOut": "Я не читатиму це повідомлення: його автор вимкнув читання вголос через `/voice opt-out`."
+      "speak.authorOptedOut": "Я не читатиму це повідомлення: його автор вимкнув читання вголос через `/voice opt-out`.",
+      "welcome.aiVoices": "Голоси Vozen створені ШІ (синтезоване мовлення)."
     },
     "kk": {
       "speak.emptyMessage": "Бұл хабарламада дауыстап оқитын мәтін жоқ.",
@@ -15901,7 +15929,8 @@
       "voice.config.save": "Сақтау",
       "voice.config.summary": "Ағымдағы таңдау: **{voice}** · қозғалтқыш **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Дауысты баптау** — төмендегі параметрлерді таңдап, **Сақтау** түймесін басыңыз. Оған дейін ештеңе өзгермейді.",
-      "speak.authorOptedOut": "Бұл хабарламаны оқымаймын: авторы `/voice opt-out` арқылы дауыстап оқуды өшірген."
+      "speak.authorOptedOut": "Бұл хабарламаны оқымаймын: авторы `/voice opt-out` арқылы дауыстап оқуды өшірген.",
+      "welcome.aiVoices": "Vozen дауыстарын жасанды интеллект жасайды (синтезделген сөйлеу)."
     },
     "sr": {
       "speak.emptyMessage": "Та порука нема текст за читање наглас.",
@@ -16448,7 +16477,8 @@
       "voice.config.save": "Сачувај",
       "voice.config.summary": "Тренутни избор: **{voice}** · механизам **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **Подешавање гласа** — изаберите опције испод, па притисните **Сачувај**. До тада се ништа неће променити.",
-      "speak.authorOptedOut": "Нећу прочитати ту поруку: аутор је искључио читање наглас помоћу `/voice opt-out`."
+      "speak.authorOptedOut": "Нећу прочитати ту поруку: аутор је искључио читање наглас помоћу `/voice opt-out`.",
+      "welcome.aiVoices": "Гласове Vozen-а генерише вештачка интелигенција (синтетички говор)."
     },
     "ar": {
       "speak.emptyMessage": "هذه الرسالة لا تحتوي على نص لقراءته بصوت عالٍ.",
@@ -16995,7 +17025,8 @@
       "voice.config.save": "حفظ",
       "voice.config.summary": "الاختيار الحالي: **{voice}** · المحرك **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **إعداد الصوت** — اختر الخيارات أدناه، ثم اضغط **حفظ**. لن يتغير شيء حتى تفعل ذلك.",
-      "speak.authorOptedOut": "لن أقرأ هذه الرسالة: أوقف كاتبها القراءة بصوت عالٍ عبر `/voice opt-out`."
+      "speak.authorOptedOut": "لن أقرأ هذه الرسالة: أوقف كاتبها القراءة بصوت عالٍ عبر `/voice opt-out`.",
+      "welcome.aiVoices": "أصوات Vozen مولَّدة بالذكاء الاصطناعي (كلام اصطناعي)."
     },
     "fa": {
       "speak.emptyMessage": "این پیام متنی برای خواندن با صدای بلند ندارد.",
@@ -17542,7 +17573,8 @@
       "voice.config.save": "ذخیره",
       "voice.config.summary": "انتخاب فعلی: **{voice}** · موتور **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **تنظیم صدا** — گزینه‌های زیر را انتخاب کنید، سپس **ذخیره** را بزنید. تا آن زمان چیزی تغییر نمی‌کند.",
-      "speak.authorOptedOut": "این پیام را نمی‌خوانم: نویسنده‌اش خواندن با صدای بلند را با `/voice opt-out` خاموش کرده است."
+      "speak.authorOptedOut": "این پیام را نمی‌خوانم: نویسنده‌اش خواندن با صدای بلند را با `/voice opt-out` خاموش کرده است.",
+      "welcome.aiVoices": "صداهای Vozen با هوش مصنوعی ساخته می‌شوند (گفتار مصنوعی)."
     },
     "ka": {
       "speak.emptyMessage": "ამ შეტყობინებას ხმამაღლა წასაკითხი ტექსტი არ აქვს.",
@@ -18089,7 +18121,8 @@
       "voice.config.save": "შენახვა",
       "voice.config.summary": "მიმდინარე არჩევანი: **{voice}** · ძრავა **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **ხმის დაყენება** — აირჩიეთ ქვემოთ მოცემული ვარიანტები და დააჭირეთ **შენახვას**. მანამდე არაფერი შეიცვლება.",
-      "speak.authorOptedOut": "ამ შეტყობინებას არ წავიკითხავ: ავტორმა ხმამაღლა კითხვა `/voice opt-out`-ით გამორთო."
+      "speak.authorOptedOut": "ამ შეტყობინებას არ წავიკითხავ: ავტორმა ხმამაღლა კითხვა `/voice opt-out`-ით გამორთო.",
+      "welcome.aiVoices": "Vozen-ის ხმები ხელოვნური ინტელექტით არის შექმნილი (სინთეზური მეტყველება)."
     },
     "ne": {
       "speak.emptyMessage": "त्यो सन्देशमा ठूलो स्वरमा पढ्ने कुनै पाठ छैन।",
@@ -18636,7 +18669,8 @@
       "voice.config.save": "सेभ",
       "voice.config.summary": "हालको छनोट: **{voice}** · इन्जिन **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **आवाज सेटअप** — तलका विकल्पहरू छान्नुहोस् र त्यसपछि **सेभ** थिच्नुहोस्। त्यसअघि केही परिवर्तन हुँदैन।",
-      "speak.authorOptedOut": "म त्यो सन्देश पढ्दिनँ: लेखकले `/voice opt-out` बाट ठूलो स्वरमा पढ्न बन्द गर्नुभएको छ।"
+      "speak.authorOptedOut": "म त्यो सन्देश पढ्दिनँ: लेखकले `/voice opt-out` बाट ठूलो स्वरमा पढ्न बन्द गर्नुभएको छ।",
+      "welcome.aiVoices": "Vozen का आवाजहरू AI द्वारा बनाइएका हुन् (कृत्रिम बोली)।"
     },
     "zh": {
       "speak.emptyMessage": "那条消息没有可朗读的文字。",
@@ -19183,7 +19217,8 @@
       "voice.config.save": "保存",
       "voice.config.summary": "当前选择：**{voice}** · 引擎 **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **语音设置** — 选择下面的选项，然后按 **保存**。保存前不会有任何更改。",
-      "speak.authorOptedOut": "我不会朗读这条消息：作者已用 `/voice opt-out` 关闭了朗读。"
+      "speak.authorOptedOut": "我不会朗读这条消息：作者已用 `/voice opt-out` 关闭了朗读。",
+      "welcome.aiVoices": "Vozen 的语音由 AI 生成（合成语音）。"
     },
     "ja": {
       "speak.emptyMessage": "そのメッセージには読み上げるテキストがありません。",
@@ -19730,7 +19765,8 @@
       "voice.config.save": "保存",
       "voice.config.summary": "現在の選択：**{voice}** · エンジン **{engine}** · {speed}×",
       "voice.config.title": "🎙️ **音声設定** — 下の項目を選び、**保存**を押してください。保存するまで変更は反映されません。",
-      "speak.authorOptedOut": "そのメッセージは読み上げません。投稿者が `/voice opt-out` で読み上げをオフにしています。"
+      "speak.authorOptedOut": "そのメッセージは読み上げません。投稿者が `/voice opt-out` で読み上げをオフにしています。",
+      "welcome.aiVoices": "Vozen の音声は AI によって生成されています（合成音声）。"
     }
   }
 }

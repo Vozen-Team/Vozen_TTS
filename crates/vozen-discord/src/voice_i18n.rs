@@ -202,6 +202,46 @@ mod tests {
         assert!(portuguese.contains("4 recompensas"));
     }
 
+    /// Legal notices must exist in every locale and fit Discord's limits there too: a single
+    /// long translation would otherwise break `/help`, `/join` or `/transcribe start` only in
+    /// that language.
+    #[test]
+    fn legal_notices_exist_in_every_locale_within_discord_limits() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let chars = |text: &str| text.chars().count();
+        for locale in &localizer.catalog.supported_locales {
+            let message = |key: &str| {
+                localizer
+                    .catalog
+                    .message(key, locale)
+                    .unwrap_or_else(|| panic!("{locale} lacks {key}"))
+                    .to_owned()
+            };
+            let ai = message("welcome.aiVoices");
+            assert!(ai.contains("Vozen") && chars(&ai) <= 200, "{locale}: {ai}");
+            let help = [
+                "help.title",
+                "help.intro",
+                "welcome.aiVoices",
+                "welcome.enginePlans",
+                "help.support",
+                "help.source",
+            ]
+            .map(message)
+            .join("\n");
+            assert!(chars(&help) + 200 <= 4_096, "{locale} help description");
+            let welcome = message("welcome.description") + &ai;
+            assert!(chars(&welcome) + 10 <= 4_096, "{locale} welcome");
+            let joined = message("join.joinedAutoread") + &ai;
+            assert!(chars(&joined) + 200 <= 2_000, "{locale} join reply");
+            let opted_out = message("speak.authorOptedOut");
+            assert!(
+                opted_out.contains("/voice opt-out"),
+                "{locale}: {opted_out}"
+            );
+        }
+    }
+
     #[test]
     fn generated_vote_catalog_contains_the_current_policy_in_every_locale() {
         let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
