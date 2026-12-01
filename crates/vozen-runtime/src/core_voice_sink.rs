@@ -4368,16 +4368,29 @@ impl CoreVoiceGatewaySink {
             .await
             .map_err(|_| GatewayEventDispatchError)?;
         let raw = parsed.message.content.trim();
-        let content = if raw.is_empty() {
-            executor
-                .render_key("speak.emptyMessage", &facts, Some(&command.locale))
-                .map_err(|_| GatewayEventDispatchError)?
-        } else {
-            let outcome = executor.speak_text(&facts, raw).await;
-            executor
-                .render_speak_outcome(outcome, &facts, Some(&command.locale))
-                .map_err(|_| GatewayEventDispatchError)?
-        };
+        let author_id = parsed.message.author.id.get().to_string();
+        // Fail closed: if the opt-out cannot be read, treat the author as opted out.
+        let author_opted_out = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.is_opted_out(&facts.guild_id, &author_id).ok())
+            .unwrap_or(true);
+        let content =
+            if !vozen_discord::speak_target_allowed(&facts.user_id, &author_id, author_opted_out) {
+                executor
+                    .render_key("speak.authorOptedOut", &facts, Some(&command.locale))
+                    .map_err(|_| GatewayEventDispatchError)?
+            } else if raw.is_empty() {
+                executor
+                    .render_key("speak.emptyMessage", &facts, Some(&command.locale))
+                    .map_err(|_| GatewayEventDispatchError)?
+            } else {
+                let outcome = executor.speak_text(&facts, raw).await;
+                executor
+                    .render_speak_outcome(outcome, &facts, Some(&command.locale))
+                    .map_err(|_| GatewayEventDispatchError)?
+            };
         command
             .edit_response(
                 context,

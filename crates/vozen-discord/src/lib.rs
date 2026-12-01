@@ -370,7 +370,7 @@ pub use songbird_transport::SongbirdVoiceSessionTransport;
 pub use sound_text::{SOUNDS, SoundClip, sound_by_key, sound_list};
 pub use speak_message_command::{
     SPEAK_MESSAGE_COMMAND, SpeakMessageCommand, SpeakMessageCommandError,
-    parse_speak_message_command,
+    parse_speak_message_command, speak_target_allowed,
 };
 pub use speech_preparation::{
     MessagePreparationInput, MessagePreparationOutcome, MessageSpeechDraft, PreparedMessageSpeech,

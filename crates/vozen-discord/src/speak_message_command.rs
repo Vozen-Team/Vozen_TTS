@@ -52,9 +52,26 @@ pub fn parse_speak_message_command<'a>(
     }
 }
 
+/// Whether Speak may read a message written by `author_id` when `invoker_id` runs it.
+///
+/// Mirrors the message pipeline (`admit_message_speech`): `/voice opt-out` stops Vozen reading a
+/// member's messages unless that member asks for it themselves. In the pipeline that is a mention
+/// or reply by the author; here it is the author running Speak on their own message.
+#[must_use]
+pub fn speak_target_allowed(invoker_id: &str, author_id: &str, author_opted_out: bool) -> bool {
+    !author_opted_out || invoker_id == author_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speak_respects_the_author_opt_out_unless_the_author_asks() {
+        assert!(speak_target_allowed("reader", "author", false));
+        assert!(!speak_target_allowed("reader", "author", true));
+        assert!(speak_target_allowed("author", "author", true));
+    }
 
     fn command(payload: &str) -> CommandData {
         serde_json::from_str(payload).expect("valid Discord command payload")
