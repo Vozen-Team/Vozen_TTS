@@ -44,19 +44,16 @@ pub fn spawn(store: Arc<Mutex<SqliteStore>>) {
         return;
     };
     tokio::spawn(async move {
-        let three_bots = three_bots_enabled(
-            std::env::var("VOZEN_GIVEAWAY_THREE_BOTS_ENABLED")
+        let music_votes = music_votes_enabled(
+            std::env::var("VOZEN_GIVEAWAY_MUSIC_ENABLED")
                 .ok()
                 .as_deref(),
-            [
-                std::env::var("TOPGG_HELPER_WEBHOOK_SECRET").ok().as_deref(),
-                std::env::var("TOPGG_MUSIC_WEBHOOK_SECRET").ok().as_deref(),
-            ],
+            std::env::var("TOPGG_MUSIC_WEBHOOK_SECRET").ok().as_deref(),
         );
         let bot = GiveawayBot {
             store,
             guild,
-            three_bots,
+            music_votes,
         };
         // A transient store error must not disable giveaways for the rest of the process.
         while bot
@@ -92,7 +89,7 @@ type BotError = Box<dyn std::error::Error + Send + Sync>;
 struct GiveawayBot {
     store: Arc<Mutex<SqliteStore>>,
     guild: GuildId,
-    three_bots: bool,
+    music_votes: bool,
 }
 
 impl GiveawayBot {
@@ -156,7 +153,7 @@ impl GiveawayBot {
                     )
                 });
             }
-            let (embed, components) = announcement(g, true, self.three_bots);
+            let (embed, components) = announcement(g, true, self.music_votes);
             let message = channel
                 .send_message(
                     http,
@@ -210,7 +207,7 @@ impl GiveawayBot {
         if let Some(msg) = &g.message_id
             && g.synced < g.revision
         {
-            let (embed, components) = announcement(g, false, self.three_bots);
+            let (embed, components) = announcement(g, false, self.music_votes);
             let edited = channel
                 .edit_message(
                     http,
@@ -275,7 +272,7 @@ impl GiveawayBot {
     async fn eligible(&self, http: &Http, id: i64, count: usize) -> Result<Vec<String>, BotError> {
         let mut winners = Vec::new();
         let mut seen = HashSet::new();
-        for candidate in self.db(|db| db.giveaway_candidates(id, self.three_bots))? {
+        for candidate in self.db(|db| db.giveaway_candidates(id, self.music_votes))? {
             if !seen.insert(candidate.clone()) {
                 continue;
             }
@@ -310,13 +307,10 @@ fn button(g: i64, action: &str, label: &str, style: ButtonStyle) -> CreateButton
         .style(style)
 }
 
-const VOTE_RULE: &str = "Up to 3 entries: one vote per bot";
+const VOTE_RULE: &str = "Up to 2 entries: one vote per bot";
 
-fn three_bots_enabled(flag: Option<&str>, secrets: [Option<&str>; 2]) -> bool {
-    flag == Some("true")
-        && secrets
-            .iter()
-            .all(|secret| secret.is_some_and(|value| !value.trim().is_empty()))
+fn music_votes_enabled(flag: Option<&str>, secret: Option<&str>) -> bool {
+    flag == Some("true") && secret.is_some_and(|value| !value.trim().is_empty())
 }
 
 fn prize(g: &Giveaway) -> String {
@@ -338,7 +332,7 @@ fn prize(g: &Giveaway) -> String {
 fn announcement(
     g: &Giveaway,
     opening: bool,
-    three_bots: bool,
+    music_votes: bool,
 ) -> (CreateEmbed, Vec<CreateActionRow>) {
     let mut embed = CreateEmbed::new().colour(0xA4A4FF);
     if !g.description.is_empty() {
@@ -357,7 +351,7 @@ fn announcement(
                 g.winner_count,
                 g.ends_at / 1000
             ))
-            .footer(CreateEmbedFooter::new(if three_bots {
+            .footer(CreateEmbedFooter::new(if music_votes {
                 VOTE_RULE
             } else {
                 "One entry per person: vote for TTS"
@@ -365,7 +359,7 @@ fn announcement(
         return (
             embed,
             vec![CreateActionRow::Buttons(
-                vozen_core::GIVEAWAY_VOTE_BOTS[..if three_bots { 3 } else { 1 }]
+                vozen_core::GIVEAWAY_VOTE_BOTS[..if music_votes { 2 } else { 1 }]
                     .iter()
                     .map(|(name, id)| {
                         CreateButton::new_link(format!("https://top.gg/bot/{id}/vote"))
@@ -479,7 +473,7 @@ impl EventHandler for GiveawayBot {
                         )
                     });
                     match result {
-                        Ok(GiveawayClick::VoteRequired) if self.three_bots => "Vote using the TTS, Helper or Music buttons on the giveaway message. Each bot gives one entry, up to 3 entries per person for this giveaway.".into(),
+                        Ok(GiveawayClick::VoteRequired) if self.music_votes => "Vote using the TTS or Music buttons on the giveaway message. Each bot gives one entry, up to 2 entries per person for this giveaway.".into(),
                         Ok(GiveawayClick::VoteRequired) => "Vote using the TTS button on the giveaway message. One entry per person for this giveaway.".into(),
                         Ok(GiveawayClick::Left) => "Your entries have been removed.".to_owned(),
                         Ok(GiveawayClick::Closed) => "This giveaway is closed.".to_owned(),
@@ -507,21 +501,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extra_vote_buttons_require_explicit_activation_and_both_secrets() {
-        assert!(!three_bots_enabled(None, [Some("helper"), Some("music")]));
-        assert!(!three_bots_enabled(
-            Some("false"),
-            [Some("helper"), Some("music")]
-        ));
-        assert!(!three_bots_enabled(Some("true"), [Some("helper"), None]));
-        assert!(!three_bots_enabled(
-            Some("true"),
-            [Some("helper"), Some(" ")]
-        ));
-        assert!(three_bots_enabled(
-            Some("true"),
-            [Some("helper"), Some("music")]
-        ));
+    fn music_button_requires_explicit_activation_and_music_secret() {
+        assert!(!music_votes_enabled(None, Some("music")));
+        assert!(!music_votes_enabled(Some("false"), Some("music")));
+        assert!(!music_votes_enabled(Some("true"), None));
+        assert!(!music_votes_enabled(Some("true"), Some(" ")));
+        assert!(music_votes_enabled(Some("true"), Some("music")));
     }
 
     #[test]
@@ -539,7 +524,7 @@ mod tests {
         assert_eq!(card["title"], "🎉 Giveaway for Vozen Plus (1 Month)");
         assert_eq!(card["footer"]["text"], VOTE_RULE);
         let buttons = serde_json::to_value(buttons).unwrap();
-        assert_eq!(buttons[0]["components"].as_array().unwrap().len(), 3);
+        assert_eq!(buttons[0]["components"].as_array().unwrap().len(), 2);
         for (index, (name, id)) in vozen_core::GIVEAWAY_VOTE_BOTS.iter().enumerate() {
             assert_eq!(
                 buttons[0]["components"][index]["url"],
@@ -571,7 +556,7 @@ mod tests {
             replaced: false,
             replace_requested: false,
             delivery_error: false,
-            entries: 3,
+            entries: 2,
             dm_channel: None,
             dm_message: None,
             dm_attempt: None,
@@ -582,7 +567,7 @@ mod tests {
             serde_json::to_value(embed).unwrap()["description"]
                 .as_str()
                 .unwrap()
-                .contains("<@501> (3 entries)")
+                .contains("<@501> (2 entries)")
         );
         assert_eq!(
             serde_json::to_value(buttons).unwrap()[0]["components"][0]["label"],
@@ -658,7 +643,7 @@ mod tests {
             let bot = GiveawayBot {
                 store: Arc::new(Mutex::new(store)),
                 guild: GuildId::new(100),
-                three_bots: false,
+                music_votes: false,
             };
             bot.notify(&http, &g, &g.awards[0]).await.unwrap();
             let payload = recorded.lock().unwrap().clone().unwrap();

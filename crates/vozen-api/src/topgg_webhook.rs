@@ -25,7 +25,7 @@ pub struct TopggWebhookConfig {
     pub webhook_secret: String,
     pub redemption_secret: String,
     pub expected_bot_id: String,
-    pub giveaway_webhook_secrets: [Option<String>; 2],
+    pub music_webhook_secret: Option<String>,
     pub store: Arc<Mutex<SqliteStore>>,
     /// Optional process-local observability. The route remains usable by API-only callers that
     /// do not expose `/stats`; when present, only authenticated, non-duplicate upvotes count.
@@ -93,26 +93,20 @@ pub fn topgg_webhook_router(config: TopggWebhookConfig) -> Result<Router, TopggW
     let mut router = Router::new()
         .route("/webhook/topgg", any(topgg_webhook))
         .with_state(state.clone());
-    for ((path, bot_id), secret) in [
-        ("/webhook/topgg/helper", vozen_core::GIVEAWAY_VOTE_BOTS[1].1),
-        ("/webhook/topgg/music", vozen_core::GIVEAWAY_VOTE_BOTS[2].1),
-    ]
-    .into_iter()
-    .zip(config.giveaway_webhook_secrets)
-    {
-        if let Some(secret) = secret {
-            if secret.trim().is_empty() {
-                return Err(TopggWebhookConfigError::WebhookSecret);
-            }
-            router = router.merge(Router::new().route(path, any(topgg_webhook)).with_state(
-                TopggWebhookState {
-                    webhook_secret: Arc::from(secret),
-                    expected_bot_id: Arc::from(bot_id),
-                    giveaway_only: true,
-                    ..state.clone()
-                },
-            ));
+    if let Some(secret) = config.music_webhook_secret {
+        if secret.trim().is_empty() {
+            return Err(TopggWebhookConfigError::WebhookSecret);
         }
+        router = router.merge(
+            Router::new()
+                .route("/webhook/topgg/music", any(topgg_webhook))
+                .with_state(TopggWebhookState {
+                    webhook_secret: Arc::from(secret),
+                    expected_bot_id: Arc::from(vozen_core::GIVEAWAY_VOTE_BOTS[1].1),
+                    giveaway_only: true,
+                    ..state
+                }),
+        );
     }
     Ok(router.layer(DefaultBodyLimit::max(BODY_MAX_BYTES)))
 }
@@ -241,7 +235,7 @@ mod tests {
             webhook_secret: SECRET.into(),
             redemption_secret: REDEMPTION_SECRET.into(),
             expected_bot_id: BOT.into(),
-            giveaway_webhook_secrets: [None, None],
+            music_webhook_secret: None,
             store,
             metrics,
             now: Arc::new(|| NOW),
@@ -350,7 +344,7 @@ mod tests {
             webhook_secret: String::new(),
             redemption_secret: REDEMPTION_SECRET.into(),
             expected_bot_id: BOT.into(),
-            giveaway_webhook_secrets: [None, None],
+            music_webhook_secret: None,
             store: store.clone(),
             metrics: None,
             now: Arc::new(|| NOW),
@@ -423,7 +417,7 @@ mod tests {
                 webhook_secret: SECRET.into(),
                 redemption_secret: REDEMPTION_SECRET.into(),
                 expected_bot_id: BOT.into(),
-                giveaway_webhook_secrets: [None, None],
+                music_webhook_secret: None,
                 store: store.clone(),
                 metrics: None,
                 now: Arc::new(move || now),
@@ -459,7 +453,7 @@ mod tests {
         assert_eq!(guard.giveaway_candidates(id, true).unwrap().len(), 1);
     }
     #[tokio::test]
-    async fn three_project_votes_are_authenticated_capped_and_do_not_share_plus_rewards() {
+    async fn tts_and_music_votes_are_authenticated_capped_and_do_not_share_plus_rewards() {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
         let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
@@ -484,13 +478,12 @@ mod tests {
                 .unwrap();
             guard.giveaway_published(id, "300").unwrap();
         }
-        let helper_secret = "whs_helper_project_secret";
         let music_secret = "whs_music_project_secret";
         let app = topgg_webhook_router(TopggWebhookConfig {
             expected_bot_id: vozen_core::GIVEAWAY_VOTE_BOTS[0].1.into(),
             webhook_secret: SECRET.into(),
             redemption_secret: REDEMPTION_SECRET.into(),
-            giveaway_webhook_secrets: [Some(helper_secret.into()), Some(music_secret.into())],
+            music_webhook_secret: Some(music_secret.into()),
             store: store.clone(),
             metrics: None,
             now: Arc::new(|| NOW),
@@ -520,27 +513,35 @@ mod tests {
                 .body(Body::from(body))
                 .unwrap()
         };
-        for (index, path, secret) in [
-            (1, "/webhook/topgg/helper", helper_secret),
-            (2, "/webhook/topgg/music", music_secret),
-        ] {
-            let bot = vozen_core::GIVEAWAY_VOTE_BOTS[index].1;
-            for event in ["first", "first", "later"] {
-                let req = signed(path, bot, &format!("{index}-{event}"), secret);
-                assert_eq!(
-                    app.clone().oneshot(req).await.unwrap().status(),
-                    StatusCode::OK
-                );
-            }
-            assert!(
-                store
-                    .lock()
-                    .unwrap()
-                    .vote_reward_at(USER)
-                    .unwrap()
-                    .is_none()
+        let music = vozen_core::GIVEAWAY_VOTE_BOTS[1].1;
+        for event in ["first", "first", "later"] {
+            let req = signed("/webhook/topgg/music", music, event, music_secret);
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
             );
         }
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .vote_reward_at(USER)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(signed(
+                    "/webhook/topgg/helper",
+                    "1526211106081734666",
+                    "helper",
+                    music_secret
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         let tts = vozen_core::GIVEAWAY_VOTE_BOTS[0].1;
         for event in ["tts-first", "tts-first"] {
             assert_eq!(
@@ -552,15 +553,9 @@ mod tests {
                 StatusCode::OK
             );
         }
-        let helper = vozen_core::GIVEAWAY_VOTE_BOTS[1].1;
         assert_eq!(
             app.clone()
-                .oneshot(signed(
-                    "/webhook/topgg/helper",
-                    helper,
-                    "bad-secret",
-                    music_secret
-                ))
+                .oneshot(signed("/webhook/topgg/music", music, "bad-secret", SECRET))
                 .await
                 .unwrap()
                 .status(),
@@ -568,10 +563,10 @@ mod tests {
         );
         assert_eq!(
             app.oneshot(signed(
-                "/webhook/topgg/helper",
+                "/webhook/topgg/music",
                 tts,
                 "wrong-project",
-                helper_secret
+                music_secret
             ))
             .await
             .unwrap()
@@ -579,7 +574,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         let guard = store.lock().unwrap();
-        assert_eq!(guard.giveaways("100").unwrap()[0].entries, 3);
+        assert_eq!(guard.giveaways("100").unwrap()[0].entries, 2);
         assert!(guard.vote_reward_at(USER).unwrap().is_some());
     }
 }

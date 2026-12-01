@@ -214,7 +214,7 @@ impl SqliteStore {
         Ok(result)
     }
 
-    /// Helper and Music votes enter giveaways without granting the TTS Plus promotion.
+    /// Music votes enter giveaways without granting the TTS Plus promotion.
     pub fn record_giveaway_vote(
         &self,
         bot_id: &str,
