@@ -341,17 +341,17 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Shuffled tickets for a draw. Helper and Music votes only count while the three-bot card
+    /// Shuffled tickets for a draw. Music votes only count while the two-bot card
     /// is live; otherwise the announcement promises one entry per person via the TTS vote.
     pub fn giveaway_candidates(
         &self,
         id: i64,
-        include_partner_votes: bool,
+        include_music_votes: bool,
     ) -> Result<Vec<String>, StoreError> {
         // Shuffle tickets, then the runtime skips users already selected for this draw.
         let mut stmt = self.connection().prepare("SELECT user_id FROM (
             SELECT user_id,giveaway_id FROM giveaway_entry
-            UNION ALL SELECT user_id,giveaway_id FROM giveaway_vote WHERE ?2 OR bot_id=?3
+            UNION ALL SELECT user_id,giveaway_id FROM giveaway_vote WHERE bot_id=?3 OR (?2 AND bot_id=?4)
         ) e WHERE giveaway_id=?1
         AND NOT EXISTS(SELECT 1 FROM giveaway_award a WHERE a.giveaway_id=e.giveaway_id AND a.user_id=e.user_id)
         ORDER BY random()")?;
@@ -359,8 +359,9 @@ impl SqliteStore {
             .query_map(
                 params![
                     id,
-                    include_partner_votes,
-                    vozen_core::GIVEAWAY_VOTE_BOTS[0].1
+                    include_music_votes,
+                    vozen_core::GIVEAWAY_VOTE_BOTS[0].1,
+                    vozen_core::GIVEAWAY_VOTE_BOTS[1].1
                 ],
                 |r| r.get(0),
             )?
@@ -854,7 +855,7 @@ mod tests {
         assert_eq!(db.giveaways("100").unwrap()[0].entries, 4);
     }
     #[test]
-    fn three_bot_entry_cap_survives_legacy_schema_upgrade() {
+    fn two_bot_entry_cap_survives_legacy_schema_upgrade() {
         let (db, id) = setup("plus");
         db.connection()
             .execute(
@@ -882,20 +883,20 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 3);
-        let helper = vozen_core::GIVEAWAY_VOTE_BOTS[1].1;
+        assert_eq!(count, 2);
+        let music = vozen_core::GIVEAWAY_VOTE_BOTS[1].1;
         assert_eq!(
-            db.record_giveaway_vote(helper, "old", "502", NOW - 1, NOW + 1)
+            db.record_giveaway_vote(music, "old", "502", NOW - 1, NOW + 1)
                 .unwrap(),
             0
         );
         assert_eq!(
-            db.record_giveaway_vote(helper, "late", "502", NOW + HOUR, NOW + HOUR)
+            db.record_giveaway_vote(music, "late", "502", NOW + HOUR, NOW + HOUR)
                 .unwrap(),
             0
         );
         assert_eq!(
-            db.record_giveaway_vote("unknown", "x", "502", NOW, NOW)
+            db.record_giveaway_vote("1526211106081734666", "x", "502", NOW, NOW)
                 .unwrap(),
             0
         );
@@ -912,7 +913,7 @@ mod tests {
         );
     }
     #[test]
-    fn partner_votes_only_become_tickets_while_the_three_bot_card_is_live() {
+    fn music_votes_only_become_tickets_while_the_music_button_is_live() {
         let (db, id) = setup("plus");
         db.connection()
             .execute(
@@ -920,14 +921,14 @@ mod tests {
                 params![id, NOW],
             )
             .unwrap();
-        let [(_, tts), (_, helper), _] = vozen_core::GIVEAWAY_VOTE_BOTS;
+        let [(_, tts), (_, music)] = vozen_core::GIVEAWAY_VOTE_BOTS;
         assert_eq!(
             db.record_giveaway_vote(tts, "tts-1", "601", NOW + 1, NOW + 1)
                 .unwrap(),
             1
         );
         assert_eq!(
-            db.record_giveaway_vote(helper, "helper-1", "602", NOW + 1, NOW + 1)
+            db.record_giveaway_vote(music, "music-1", "602", NOW + 1, NOW + 1)
                 .unwrap(),
             1
         );
@@ -947,27 +948,27 @@ mod tests {
                 params![id, NOW],
             )
             .unwrap();
-        let helper = vozen_core::GIVEAWAY_VOTE_BOTS[1].1;
+        let music = vozen_core::GIVEAWAY_VOTE_BOTS[1].1;
         // Top.gg's clock a few seconds ahead of ours: the vote still counts.
         assert_eq!(
-            db.record_giveaway_vote(helper, "skew", "601", NOW + 3_000, NOW + 1)
+            db.record_giveaway_vote(music, "skew", "601", NOW + 3_000, NOW + 1)
                 .unwrap(),
             1
         );
         // Far beyond the signature tolerance: ignored.
         assert_eq!(
-            db.record_giveaway_vote(helper, "future", "602", NOW + 10 * 60_000, NOW + 1)
+            db.record_giveaway_vote(music, "future", "602", NOW + 10 * 60_000, NOW + 1)
                 .unwrap(),
             0
         );
         // Zero is not a Discord user and would panic the draw.
         assert_eq!(
-            db.record_giveaway_vote(helper, "zero", "0", NOW + 1, NOW + 1)
+            db.record_giveaway_vote(music, "zero", "0", NOW + 1, NOW + 1)
                 .unwrap(),
             0
         );
         assert_eq!(
-            db.record_giveaway_vote(helper, "zeros", "0000", NOW + 1, NOW + 1)
+            db.record_giveaway_vote(music, "zeros", "0000", NOW + 1, NOW + 1)
                 .unwrap(),
             0
         );

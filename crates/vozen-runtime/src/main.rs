@@ -224,7 +224,7 @@ struct PremiumHttpConfig {
 }
 
 struct TopggWebhookRuntimeConfig {
-    giveaway_webhook_secrets: [Option<String>; 2],
+    music_webhook_secret: Option<String>,
     client_id: String,
     webhook_secret: String,
     redemption_secret: String,
@@ -2125,10 +2125,7 @@ fn topgg_webhook_from_environment() -> Result<Option<TopggWebhookRuntimeConfig>,
     let redemption_secret =
         nonempty_env("VOTE_REDEMPTION_SECRET").ok_or(RuntimeError::MissingVoteRedemptionSecret)?;
     Ok(Some(TopggWebhookRuntimeConfig {
-        giveaway_webhook_secrets: [
-            nonempty_env("TOPGG_HELPER_WEBHOOK_SECRET"),
-            nonempty_env("TOPGG_MUSIC_WEBHOOK_SECRET"),
-        ],
+        music_webhook_secret: nonempty_env("TOPGG_MUSIC_WEBHOOK_SECRET"),
         client_id,
         webhook_secret,
         redemption_secret,
@@ -3069,7 +3066,7 @@ fn build_http_router(
             admin: None,
             topgg_webhook: topgg_webhook.map(|config| TopggWebhookConfig {
                 webhook_secret: config.webhook_secret,
-                giveaway_webhook_secrets: config.giveaway_webhook_secrets,
+                music_webhook_secret: config.music_webhook_secret,
                 redemption_secret: config.redemption_secret,
                 expected_bot_id: config.client_id,
                 store,
@@ -3278,7 +3275,7 @@ fn build_http_router(
         admin,
         topgg_webhook: topgg_webhook.map(|config| TopggWebhookConfig {
             webhook_secret: config.webhook_secret,
-            giveaway_webhook_secrets: config.giveaway_webhook_secrets,
+            music_webhook_secret: config.music_webhook_secret,
             redemption_secret: config.redemption_secret,
             expected_bot_id: config.client_id,
             store: store.clone(),
