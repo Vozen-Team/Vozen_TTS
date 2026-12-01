@@ -2,7 +2,7 @@
 
 > Historical plan: the scp example uses a fictional VPS hostname; replace it with your own host.
 
-> Contexto: o bot migrou do PC (Windows) para o VPS Hetzner (`vozen@91.98.128.192`,
+> Contexto: o bot migrou do PC (Windows) para o VPS Hetzner (`vozen@<VPS_HOST>`,
 > Ubuntu 24.04, repo em `/home/vozen/discord-bot-Vozen`, serviço `vozen.service`).
 > A pasta `models/` é gitignored → o VPS ficou SEM os 38 `.onnx` do Piper, e o
 > catálogo de línguas/vozes do bot (availableModels, src/index.ts:59) é construído

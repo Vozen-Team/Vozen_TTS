@@ -59,6 +59,7 @@ mod postgres_shadow;
 mod postgres_voice_cache;
 mod premium_sink;
 mod privacy_sink;
+mod processing_block_filter;
 mod pronunciation_sink;
 mod redeem_sink;
 mod runtime_mode;
@@ -1480,6 +1481,7 @@ fn transcription_live_event_sink(
     store: Arc<Mutex<SqliteStore>>,
     gateway_state: GatewayState,
     consent_registry: SttConsentRegistry,
+    voice_sink: Option<Arc<core_voice_sink::CoreVoiceGatewaySink>>,
 ) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
     if !enabled {
         return Ok(None);
@@ -1496,7 +1498,8 @@ fn transcription_live_event_sink(
             max_concurrency,
             consent_registry,
         )
-        .map_err(|_| RuntimeError::TranscriptionGateway)?,
+        .map_err(|_| RuntimeError::TranscriptionGateway)?
+        .with_voice_sink(voice_sink),
     )))
 }
 
@@ -2665,6 +2668,8 @@ async fn run() -> Result<(), RuntimeError> {
     if let Some(sink) = owner_command_event_sink(config.owner_commands, store.clone())? {
         event_sinks.push(sink);
     }
+    #[cfg(feature = "voice-driver")]
+    let live_transcription_voice = voice_sink.clone();
     if let Some(sink) = voice_sink {
         event_sinks.push(sink);
     }
@@ -2681,6 +2686,7 @@ async fn run() -> Result<(), RuntimeError> {
         store.clone(),
         gateway_state.clone(),
         consent_registry.clone(),
+        live_transcription_voice,
     )? {
         event_sinks.push(sink);
     }
@@ -2824,6 +2830,13 @@ async fn run() -> Result<(), RuntimeError> {
             Some(Arc::new(CompositeGatewayEventSink::new(event_sinks)) as Arc<dyn GatewayEventSink>)
         }
     };
+    // Accounts blocked after an under-13 report never reach any feature.
+    let event_sink = event_sink.map(|inner| {
+        Arc::new(processing_block_filter::ProcessingBlockGatewayFilter::new(
+            store.clone(),
+            inner,
+        )) as Arc<dyn GatewayEventSink>
+    });
     let bot_token = config.discord_token.clone();
     let gateway_config = DiscordRuntimeConfig::from_token(config.discord_token)?;
     let gateway = async {
@@ -3204,8 +3217,17 @@ fn build_http_router(
             })
         })
         .transpose()?;
+    // Accounts blocked after an under-13 report cannot sign in to the account or billing APIs.
+    let web_identity = verifier.clone().map(|verifier| {
+        Arc::new(
+            vozen_api::identity_block::ProcessingBlockIdentityVerifier::new(
+                verifier,
+                store.clone(),
+            ),
+        ) as Arc<dyn vozen_api::premium_api::DiscordIdentityVerifier>
+    });
     let account = if config.browser_api_enabled {
-        let verifier = verifier.clone().ok_or(RuntimeError::MissingClientId)?;
+        let verifier = web_identity.clone().ok_or(RuntimeError::MissingClientId)?;
         Some(AccountApiConfig {
             origin: config.origin.clone(),
             store: store.clone(),
@@ -3227,7 +3249,7 @@ fn build_http_router(
             config.stripe_publishable_key.clone(),
             config.stripe_webhook_secret.clone(),
             config.stripe_prices.clone(),
-            verifier.clone(),
+            web_identity.clone(),
         ) {
             (
                 Some(secret_key),
@@ -3495,7 +3517,12 @@ fn spawn_vote_retention(store: Arc<Mutex<SqliteStore>>) {
         loop {
             interval.tick().await;
             if let Ok(store) = store.lock() {
-                let _ = purge_vote_retention(&store, system_now_ms());
+                let now = system_now_ms();
+                let _ = purge_vote_retention(&store, now);
+                // Giveaway entries, votes, awards and winner DMs: 90 days after the end.
+                if let Err(error) = store.purge_finished_giveaway_participants(now) {
+                    eprintln!("[retention] giveaway participant purge failed: {error}");
+                }
             }
         }
     });

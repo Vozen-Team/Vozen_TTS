@@ -2107,6 +2107,10 @@ impl CoreVoiceGatewaySink {
             let Ok(config) = store.guild_config(&guild_id) else {
                 return;
             };
+            // Never speak the name of an account blocked after an under-13 report.
+            if store.is_processing_blocked(&user_id).unwrap_or(true) {
+                return;
+            }
             let birthday = store.birthday(&guild_id, &user_id).ok().flatten();
             let nickname = store.nickname(&guild_id, &user_id).ok().flatten();
             (config, birthday, nickname)
@@ -2159,6 +2163,55 @@ impl CoreVoiceGatewaySink {
                 false,
             )
             .await;
+    }
+
+    /// Speaks a service notice (the live transcription notice) in the call Vozen is in, as
+    /// Vozen itself, using an installed voice for `locale` when there is one. Returns whether the
+    /// notice was queued. Rate limits do not apply: the notice is required, not user speech.
+    pub(crate) async fn speak_system_notice(
+        &self,
+        context: &Context,
+        guild_id: &str,
+        locale: &str,
+        text: &str,
+    ) -> bool {
+        let (Some(channel_id), Some(bot_id)) = (
+            self.gateway_state.bot_voice_channel_id(guild_id),
+            self.gateway_state.bot_user_id(),
+        ) else {
+            return false;
+        };
+        let Ok(executor) = self.executor(context) else {
+            return false;
+        };
+        // Reuse the greeting's language-to-voice choice; only its model is used here.
+        let voice = build_greeting(
+            locale,
+            "",
+            &self.options.settings.available_models,
+            &self.options.settings.default_voice,
+            self.options.settings.default_speed,
+            false,
+        );
+        let facts = CoreVoiceInteractionFacts {
+            guild_id: guild_id.to_owned(),
+            channel_id,
+            user_id: bot_id,
+            member_role_ids: None,
+        };
+        matches!(
+            executor
+                .speak_text_with_voice(
+                    &facts,
+                    text,
+                    &voice.model,
+                    voice.speed,
+                    self.options.settings.default_engine,
+                    false,
+                )
+                .await,
+            CoreVoiceOutcome::Tts(CoreTtsOutcome::Queued)
+        )
     }
 
     async fn leave_if_alone(&self, context: &Context, guild_id: &str, bot_channel_id: &str) {
@@ -4368,16 +4421,29 @@ impl CoreVoiceGatewaySink {
             .await
             .map_err(|_| GatewayEventDispatchError)?;
         let raw = parsed.message.content.trim();
-        let content = if raw.is_empty() {
-            executor
-                .render_key("speak.emptyMessage", &facts, Some(&command.locale))
-                .map_err(|_| GatewayEventDispatchError)?
-        } else {
-            let outcome = executor.speak_text(&facts, raw).await;
-            executor
-                .render_speak_outcome(outcome, &facts, Some(&command.locale))
-                .map_err(|_| GatewayEventDispatchError)?
-        };
+        let author_id = parsed.message.author.id.get().to_string();
+        // Fail closed: if the opt-out cannot be read, treat the author as opted out.
+        let author_opted_out = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.is_opted_out(&facts.guild_id, &author_id).ok())
+            .unwrap_or(true);
+        let content =
+            if !vozen_discord::speak_target_allowed(&facts.user_id, &author_id, author_opted_out) {
+                executor
+                    .render_key("speak.authorOptedOut", &facts, Some(&command.locale))
+                    .map_err(|_| GatewayEventDispatchError)?
+            } else if raw.is_empty() {
+                executor
+                    .render_key("speak.emptyMessage", &facts, Some(&command.locale))
+                    .map_err(|_| GatewayEventDispatchError)?
+            } else {
+                let outcome = executor.speak_text(&facts, raw).await;
+                executor
+                    .render_speak_outcome(outcome, &facts, Some(&command.locale))
+                    .map_err(|_| GatewayEventDispatchError)?
+            };
         command
             .edit_response(
                 context,

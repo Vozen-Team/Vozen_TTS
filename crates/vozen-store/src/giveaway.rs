@@ -112,9 +112,15 @@ pub struct GiveawayAward {
     pub dm_blocked: bool,
 }
 
+/// How long giveaway participant data is kept after the giveaway ends (90 days).
+pub const GIVEAWAY_PARTICIPANT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GiveawayClick {
-    VoteRequired,
+    /// The free entry was recorded: one entry, the same weight as a TTS vote.
+    Joined,
+    /// This user already has a free entry in this giveaway.
+    AlreadyJoined,
     Left,
     Closed,
     NotWinner,
@@ -149,19 +155,25 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Giveaway> {
     })
 }
 
+/// One ticket per (user, source). A free entry counts as the TTS source, so a free entry and a
+/// TTS vote by the same person are one ticket, never two. A Music vote is its own source.
+/// `?1` is the TTS bot id.
+const TICKETS: &str = "SELECT giveaway_id,user_id,?1 AS source FROM giveaway_entry
+    UNION SELECT giveaway_id,user_id,bot_id AS source FROM giveaway_vote";
+
 fn details(db: &Connection, g: &mut Giveaway) -> Result<(), StoreError> {
+    let tts = vozen_core::GIVEAWAY_VOTE_BOTS[0].1;
     g.entries = db.query_row(
-        "SELECT (SELECT COUNT(*) FROM giveaway_entry WHERE giveaway_id=?1) + (SELECT COUNT(*) FROM giveaway_vote WHERE giveaway_id=?1)",
-        [g.id],
+        &format!("SELECT COUNT(*) FROM ({TICKETS}) WHERE giveaway_id=?2"),
+        params![tts, g.id],
         |r| r.get(0),
     )?;
-    let mut stmt = db.prepare("SELECT a.id,a.user_id,a.deadline,a.accepted_at,a.expires_at,a.replaced,a.replace_requested,a.delivery_error,
-        (SELECT COUNT(*) FROM giveaway_entry e WHERE e.giveaway_id=a.giveaway_id AND e.user_id=a.user_id)
-        + (SELECT COUNT(*) FROM giveaway_vote v WHERE v.giveaway_id=a.giveaway_id AND v.user_id=a.user_id),
+    let mut stmt = db.prepare(&format!("SELECT a.id,a.user_id,a.deadline,a.accepted_at,a.expires_at,a.replaced,a.replace_requested,a.delivery_error,
+        (SELECT COUNT(*) FROM ({TICKETS}) t WHERE t.giveaway_id=a.giveaway_id AND t.user_id=a.user_id),
         d.channel_id,d.message_id,d.last_attempt,COALESCE(d.blocked,0)
-        FROM giveaway_award a LEFT JOIN giveaway_dm d ON d.award_id=a.id WHERE a.giveaway_id=?1 ORDER BY a.id")?;
+        FROM giveaway_award a LEFT JOIN giveaway_dm d ON d.award_id=a.id WHERE a.giveaway_id=?2 ORDER BY a.id"))?;
     g.awards = stmt
-        .query_map([g.id], |r| {
+        .query_map(params![tts, g.id], |r| {
             Ok(GiveawayAward {
                 id: r.get(0)?,
                 user_id: r.get(1)?,
@@ -341,8 +353,36 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Shuffled tickets for a draw. Music votes only count while the two-bot card
-    /// is live; otherwise the announcement promises one entry per person via the TTS vote.
+    /// Deletes participant data (free entries, votes, awards and winner-DM records) of giveaways
+    /// that ended more than [`GIVEAWAY_PARTICIPANT_RETENTION_MS`] ago. The campaign row (prize,
+    /// dates, no personal data) is kept. A giveaway with an accepted prize that is still waiting
+    /// for delivery keeps its rows until the prize is delivered. Returns the rows removed.
+    pub fn purge_finished_giveaway_participants(&self, now: i64) -> Result<usize, StoreError> {
+        let cutoff = now.saturating_sub(GIVEAWAY_PARTICIPANT_RETENTION_MS);
+        let finished = "SELECT g.id FROM giveaway g
+            WHERE g.status IN ('closed','cancelled') AND g.ends_at < ?1
+            AND NOT EXISTS (SELECT 1 FROM giveaway_award a WHERE a.giveaway_id=g.id
+                AND a.accepted_at IS NOT NULL AND a.expires_at IS NULL)";
+        let tx = self.connection().unchecked_transaction()?;
+        let mut removed = tx.execute(
+            &format!(
+                "DELETE FROM giveaway_dm WHERE award_id IN
+                 (SELECT id FROM giveaway_award WHERE giveaway_id IN ({finished}))"
+            ),
+            [cutoff],
+        )?;
+        for table in ["giveaway_award", "giveaway_vote", "giveaway_entry"] {
+            removed += tx.execute(
+                &format!("DELETE FROM {table} WHERE giveaway_id IN ({finished})"),
+                [cutoff],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Shuffled tickets for a draw. The free entry and the TTS vote are the same ticket (one per
+    /// person). Music votes only count while the two-bot card is live.
     pub fn giveaway_candidates(
         &self,
         id: i64,
@@ -350,8 +390,8 @@ impl SqliteStore {
     ) -> Result<Vec<String>, StoreError> {
         // Shuffle tickets, then the runtime skips users already selected for this draw.
         let mut stmt = self.connection().prepare("SELECT user_id FROM (
-            SELECT user_id,giveaway_id FROM giveaway_entry
-            UNION ALL SELECT user_id,giveaway_id FROM giveaway_vote WHERE bot_id=?3 OR (?2 AND bot_id=?4)
+            SELECT user_id,giveaway_id,?3 AS source FROM giveaway_entry
+            UNION SELECT user_id,giveaway_id,bot_id AS source FROM giveaway_vote WHERE bot_id=?3 OR (?2 AND bot_id=?4)
         ) e WHERE giveaway_id=?1
         AND NOT EXISTS(SELECT 1 FROM giveaway_award a WHERE a.giveaway_id=e.giveaway_id AND a.user_id=e.user_id)
         ORDER BY random()")?;
@@ -478,7 +518,21 @@ impl SqliteStore {
             return Ok(GiveawayClick::Closed);
         }
         match action {
-            "join" => Ok(GiveawayClick::VoteRequired),
+            "join" => {
+                // The free way in: no top.gg account needed, one entry per person.
+                if crate::processing_block::is_blocked_on(db, user)? {
+                    return Ok(GiveawayClick::Closed);
+                }
+                let inserted = db.execute(
+                    "INSERT OR IGNORE INTO giveaway_entry (giveaway_id,user_id) VALUES (?1,?2)",
+                    params![id, user],
+                )?;
+                Ok(if inserted == 1 {
+                    GiveawayClick::Joined
+                } else {
+                    GiveawayClick::AlreadyJoined
+                })
+            }
             "leave" => {
                 db.execute(
                     "DELETE FROM giveaway_vote WHERE giveaway_id=?1 AND user_id=?2",
@@ -621,9 +675,14 @@ mod tests {
         assert_eq!(
             db.giveaway_click("100", "300", id, "501", "join", NOW)
                 .unwrap(),
-            GiveawayClick::VoteRequired
+            GiveawayClick::Joined
         );
-        for user in ["501", "502", "503"] {
+        assert_eq!(
+            db.giveaway_click("100", "300", id, "501", "join", NOW)
+                .unwrap(),
+            GiveawayClick::AlreadyJoined
+        );
+        for user in ["502", "503"] {
             db.connection()
                 .execute(
                     "INSERT INTO giveaway_entry VALUES (?1,?2)",
@@ -992,5 +1051,159 @@ mod tests {
         assert_eq!(db.giveaway_refresh_open("other").unwrap(), 0);
         assert_eq!(db.giveaway_refresh_open("100").unwrap(), 1);
         assert_eq!(db.giveaways("100").unwrap()[0].revision, before + 1);
+    }
+}
+
+#[cfg(test)]
+mod free_entry_tests {
+    use super::*;
+
+    const NOW: i64 = 1_000_000;
+    const HOUR: i64 = 3_600_000;
+
+    fn open_giveaway(db: &SqliteStore) -> i64 {
+        let draft = serde_json::from_value(serde_json::json!({
+            "action": "save", "request_id": "ea01298f-a728-489a-9639-856befd711cc",
+            "channel_id": "200", "title": "Test", "description": "", "plan": "plus",
+            "days": 30, "seats": 0, "winner_count": 1, "starts_at": 0, "ends_at": NOW+HOUR,
+            "claim_hours": 48
+        }))
+        .unwrap();
+        let id = db.giveaway_admin("100", draft, NOW).unwrap().unwrap();
+        db.giveaway_admin("100", GiveawayAction::Schedule { id }, NOW)
+            .unwrap()
+            .unwrap();
+        db.giveaway_jobs("100", NOW).unwrap();
+        db.giveaway_publish_attempt(id, NOW).unwrap();
+        db.giveaway_published(id, "300").unwrap();
+        id
+    }
+
+    fn vote(db: &SqliteStore, id: i64, user: &str, bot: usize, event: &str) {
+        db.connection()
+            .execute(
+                "INSERT INTO giveaway_vote (giveaway_id,event_id,user_id,voted_at,bot_id)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![id, event, user, NOW, vozen_core::GIVEAWAY_VOTE_BOTS[bot].1],
+            )
+            .unwrap();
+    }
+
+    fn tickets(db: &SqliteStore, id: i64, music_votes: bool) -> Vec<String> {
+        let mut tickets = db.giveaway_candidates(id, music_votes).unwrap();
+        tickets.sort();
+        tickets
+    }
+
+    #[test]
+    fn free_entry_weighs_the_same_as_a_tts_vote_and_never_stacks_with_it() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        assert_eq!(
+            db.giveaway_click("100", "300", id, "601", "join", NOW)
+                .unwrap(),
+            GiveawayClick::Joined
+        );
+        vote(&db, id, "602", 0, "evt-602");
+        assert_eq!(
+            db.giveaway_click("100", "300", id, "603", "join", NOW)
+                .unwrap(),
+            GiveawayClick::Joined
+        );
+        vote(&db, id, "603", 0, "evt-603");
+        assert_eq!(tickets(&db, id, false), vec!["601", "602", "603"]);
+        let giveaway = db.giveaways("100").unwrap().remove(0);
+        assert_eq!(giveaway.entries, 3);
+    }
+
+    #[test]
+    fn free_entry_needs_an_open_giveaway_and_an_unblocked_account() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        assert_eq!(
+            db.giveaway_click("100", "300", id, "601", "join", NOW + HOUR)
+                .unwrap(),
+            GiveawayClick::Closed
+        );
+        db.erase_and_block_user(
+            "123456789012345678",
+            crate::ProcessingBlockReason::UnderAge,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            db.giveaway_click("100", "300", id, "123456789012345678", "join", NOW)
+                .unwrap(),
+            GiveawayClick::Closed
+        );
+        assert!(tickets(&db, id, false).is_empty());
+    }
+
+    fn participant_rows(db: &SqliteStore, id: i64) -> i64 {
+        db.connection()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM giveaway_entry WHERE giveaway_id=?1)
+                 + (SELECT COUNT(*) FROM giveaway_vote WHERE giveaway_id=?1)
+                 + (SELECT COUNT(*) FROM giveaway_award WHERE giveaway_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn participant_data_is_deleted_90_days_after_the_giveaway_ends() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        db.giveaway_click("100", "300", id, "601", "join", NOW)
+            .unwrap();
+        vote(&db, id, "602", 0, "evt-602");
+        db.giveaway_draw(id, None, &["601".into()], NOW + HOUR)
+            .unwrap();
+        assert_eq!(participant_rows(&db, id), 3);
+        let ended = NOW + HOUR;
+        assert_eq!(
+            db.purge_finished_giveaway_participants(ended + GIVEAWAY_PARTICIPANT_RETENTION_MS)
+                .unwrap(),
+            0,
+            "kept until the 90 days have passed"
+        );
+        assert!(
+            db.purge_finished_giveaway_participants(ended + GIVEAWAY_PARTICIPANT_RETENTION_MS + 1)
+                .unwrap()
+                >= 3
+        );
+        assert_eq!(participant_rows(&db, id), 0);
+        assert_eq!(db.giveaways("100").unwrap().len(), 1, "campaign row kept");
+    }
+
+    #[test]
+    fn a_prize_waiting_for_delivery_keeps_its_giveaway_rows() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        db.giveaway_click("100", "300", id, "601", "join", NOW)
+            .unwrap();
+        db.giveaway_draw(id, None, &["601".into()], NOW + HOUR)
+            .unwrap();
+        db.connection()
+            .execute(
+                "UPDATE giveaway_award SET accepted_at=?2 WHERE giveaway_id=?1",
+                params![id, NOW + HOUR],
+            )
+            .unwrap();
+        let later = NOW + HOUR + GIVEAWAY_PARTICIPANT_RETENTION_MS + 1;
+        assert_eq!(db.purge_finished_giveaway_participants(later).unwrap(), 0);
+        assert_eq!(participant_rows(&db, id), 2);
+    }
+
+    #[test]
+    fn music_votes_add_a_ticket_only_while_the_music_button_is_live() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = open_giveaway(&db);
+        db.giveaway_click("100", "300", id, "601", "join", NOW)
+            .unwrap();
+        vote(&db, id, "601", 1, "evt-music");
+        assert_eq!(tickets(&db, id, false), vec!["601"]);
+        assert_eq!(tickets(&db, id, true), vec!["601", "601"]);
     }
 }

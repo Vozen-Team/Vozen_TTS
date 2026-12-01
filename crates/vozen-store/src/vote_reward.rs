@@ -37,9 +37,13 @@ pub struct VoteRewardStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopggVoteRewardResult {
-    Granted { expires_at: i64 },
+    Granted {
+        expires_at: i64,
+    },
     RateLimited,
     DuplicateEvent,
+    /// The operator blocked this account (reported under 13): no reward, no giveaway entry.
+    Blocked,
 }
 
 impl SqliteStore {
@@ -126,6 +130,11 @@ impl SqliteStore {
                 expires_at: None,
                 rate_limited: true,
             }),
+            TopggVoteRewardResult::Blocked => Ok(VoteRewardResult {
+                granted: false,
+                expires_at: None,
+                rate_limited: false,
+            }),
             TopggVoteRewardResult::DuplicateEvent => unreachable!("legacy claims have no event id"),
         }
     }
@@ -180,6 +189,10 @@ impl SqliteStore {
             }
         }
 
+        if crate::processing_block::is_blocked_on(&transaction, user_id)? {
+            transaction.commit()?;
+            return Ok(TopggVoteRewardResult::Blocked);
+        }
         let grants_in_window: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM vote_reward_ledger WHERE user_hash = ?1 AND granted_at > ?2",
             params![user_hash, now - TOPGG_EVENT_RETENTION_MS],
@@ -284,7 +297,8 @@ fn insert_giveaway_vote(
     voted_at: i64,
     now: i64,
 ) -> Result<usize, StoreError> {
-    if !is_giveaway_user_id(user_id) {
+    if !is_giveaway_user_id(user_id) || crate::processing_block::is_blocked_on(connection, user_id)?
+    {
         return Ok(0);
     }
     Ok(connection.execute(

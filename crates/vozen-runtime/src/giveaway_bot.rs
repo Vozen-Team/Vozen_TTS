@@ -307,7 +307,8 @@ fn button(g: i64, action: &str, label: &str, style: ButtonStyle) -> CreateButton
         .style(style)
 }
 
-const VOTE_RULE: &str = "Up to 2 entries: one vote per bot";
+const VOTE_RULE: &str = "Free entry or TTS vote = 1 entry per person · A Music vote adds 1";
+const ONE_ENTRY_RULE: &str = "1 entry per person: press Enter for free or vote for TTS";
 
 fn music_votes_enabled(flag: Option<&str>, secret: Option<&str>) -> bool {
     flag == Some("true") && secret.is_some_and(|value| !value.trim().is_empty())
@@ -354,17 +355,22 @@ fn announcement(
             .footer(CreateEmbedFooter::new(if music_votes {
                 VOTE_RULE
             } else {
-                "One entry per person: vote for TTS"
+                ONE_ENTRY_RULE
             }));
+        // The free entry needs no top.gg account and weighs the same as a TTS vote.
+        let free_entry = button(g.id, "join", "Enter for free", ButtonStyle::Success);
         return (
             embed,
             vec![CreateActionRow::Buttons(
-                vozen_core::GIVEAWAY_VOTE_BOTS[..if music_votes { 2 } else { 1 }]
-                    .iter()
-                    .map(|(name, id)| {
-                        CreateButton::new_link(format!("https://top.gg/bot/{id}/vote"))
-                            .label(format!("Vote for {name}"))
-                    })
+                std::iter::once(free_entry)
+                    .chain(
+                        vozen_core::GIVEAWAY_VOTE_BOTS[..if music_votes { 2 } else { 1 }]
+                            .iter()
+                            .map(|(name, id)| {
+                                CreateButton::new_link(format!("https://top.gg/bot/{id}/vote"))
+                                    .label(format!("Vote for {name}"))
+                            }),
+                    )
                     .collect(),
             )],
         );
@@ -473,8 +479,8 @@ impl EventHandler for GiveawayBot {
                         )
                     });
                     match result {
-                        Ok(GiveawayClick::VoteRequired) if self.music_votes => "Vote using the TTS or Music buttons on the giveaway message. Each bot gives one entry, up to 2 entries per person for this giveaway.".into(),
-                        Ok(GiveawayClick::VoteRequired) => "Vote using the TTS button on the giveaway message. One entry per person for this giveaway.".into(),
+                        Ok(GiveawayClick::Joined) => "You're in: 1 entry for this giveaway. A TTS vote counts as the same entry, not an extra one.".to_owned(),
+                        Ok(GiveawayClick::AlreadyJoined) => "You're already entered in this giveaway.".to_owned(),
                         Ok(GiveawayClick::Left) => "Your entries have been removed.".to_owned(),
                         Ok(GiveawayClick::Closed) => "This giveaway is closed.".to_owned(),
                         Ok(GiveawayClick::NotWinner) => "This prize belongs to another participant.".to_owned(),
@@ -524,28 +530,37 @@ mod tests {
         assert_eq!(card["title"], "🎉 Giveaway for Vozen Plus (1 Month)");
         assert_eq!(card["footer"]["text"], VOTE_RULE);
         let buttons = serde_json::to_value(buttons).unwrap();
-        assert_eq!(buttons[0]["components"].as_array().unwrap().len(), 2);
+        assert_eq!(buttons[0]["components"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            buttons[0]["components"][0]["custom_id"],
+            format!("giveaway:{}:join", g.id)
+        );
+        assert_eq!(buttons[0]["components"][0]["label"], "Enter for free");
         for (index, (name, id)) in vozen_core::GIVEAWAY_VOTE_BOTS.iter().enumerate() {
             assert_eq!(
-                buttons[0]["components"][index]["url"],
+                buttons[0]["components"][index + 1]["url"],
                 format!("https://top.gg/bot/{id}/vote")
             );
             assert_eq!(
-                buttons[0]["components"][index]["label"],
+                buttons[0]["components"][index + 1]["label"],
                 format!("Vote for {name}")
             );
         }
         let (pending_card, pending_buttons) = announcement(&g, true, false);
         assert_eq!(
             serde_json::to_value(pending_card).unwrap()["footer"]["text"],
-            "One entry per person: vote for TTS"
+            ONE_ENTRY_RULE
         );
         let pending_buttons = serde_json::to_value(pending_buttons).unwrap();
         assert_eq!(
             pending_buttons[0]["components"].as_array().unwrap().len(),
-            1
+            2
         );
-        assert_eq!(pending_buttons[0]["components"][0]["label"], "Vote for TTS");
+        assert_eq!(
+            pending_buttons[0]["components"][0]["label"],
+            "Enter for free"
+        );
+        assert_eq!(pending_buttons[0]["components"][1]["label"], "Vote for TTS");
         g.status = "closed".into();
         g.awards.push(GiveawayAward {
             id: 1,

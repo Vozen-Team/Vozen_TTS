@@ -31,9 +31,14 @@ envelopes). São obra própria → **sem direitos de terceiros / CC0**. Reproduz
 
 ## Outros
 
-| Ficheiro   | Uso               | Origem          | Licença |
-| ---------- | ----------------- | --------------- | ------- |
-| `rizz.wav` | Efeito do `/rizz` | (pré-existente) | —       |
+| Ficheiro   | Uso               | Origem                                                  | Licença                   |
+| ---------- | ----------------- | ------------------------------------------------------- | ------------------------- |
+| `rizz.wav` | Efeito do `/rizz` | **DESCONHECIDA** (no repo desde o 1.º commit `86003d2`) | **Sem licença conhecida** |
+
+> ⚠️ `rizz.wav` (1,05 s, 22,05 kHz mono, codificado pelo FFmpeg `Lavf60.16.100`) não tem
+> origem registada nem licença. Até se saber de onde veio, tratar como **não licenciado**:
+> substituir por um clip gerado/CC0 ou registar aqui a fonte e a licença. Ver
+> `THIRD-PARTY-NOTICES.md`.
 
 > Ao adicionar um clip CC0 de terceiros (ex. freesound.org CC0): dropar o `.wav` aqui,
 > registá-lo nesta tabela com a URL da fonte, e adicionar a entrada em

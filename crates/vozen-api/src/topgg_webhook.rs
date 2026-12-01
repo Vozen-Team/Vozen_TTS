@@ -173,6 +173,8 @@ async fn topgg_webhook(
                 parse_vote_time(vote.voted_at.as_deref()),
             ) {
                 Ok(TopggVoteRewardResult::DuplicateEvent) => status(StatusCode::OK, "duplicate"),
+                // Acknowledge so top.gg does not retry; nothing was recorded for the account.
+                Ok(TopggVoteRewardResult::Blocked) => status(StatusCode::OK, "ok"),
                 Ok(TopggVoteRewardResult::Granted { .. } | TopggVoteRewardResult::RateLimited) => {
                     if let Some(metrics) = &state.metrics {
                         metrics.record_vote();

@@ -48,7 +48,7 @@ impl PendingUserData {
             .retain(|_, token| token.strong_count() != 0);
     }
 
-    fn invalidate(&self, user_id: &str) {
+    pub(crate) fn invalidate(&self, user_id: &str) {
         if let Some(token) = self
             .users
             .lock()
@@ -214,6 +214,19 @@ impl SqliteStore {
     /// included despite being aggregate because it is scoped to a user and a guild.
     pub fn erase_user_data(&self, user_id: &str) -> Result<(), StoreError> {
         let transaction = self.connection().unchecked_transaction()?;
+        self.erase_user_rows(&transaction, user_id)?;
+        transaction.commit()?;
+        self.pending_user_data.invalidate(user_id);
+        Ok(())
+    }
+
+    /// The erase body shared by `/privacy erase` and the operator's under-13 erase-and-block.
+    /// The caller owns the transaction and must invalidate pending user data after commit.
+    pub(crate) fn erase_user_rows(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        user_id: &str,
+    ) -> Result<(), StoreError> {
         for spec in USER_ERASE_SPECS {
             match spec.key {
                 PrivacyPurgeKey::UserId => {
@@ -230,7 +243,7 @@ impl SqliteStore {
                 }
                 PrivacyPurgeKey::GcloudPersonalKey => {
                     self.erase_personal_gcloud_on(
-                        &transaction,
+                        transaction,
                         user_id,
                         &crate::month_key_utc(crate::gcloud_usage::current_time_ms()),
                     )?;
@@ -248,12 +261,10 @@ impl SqliteStore {
         transaction.execute("DELETE FROM giveaway_vote WHERE user_id=?1", [user_id])?;
         transaction.execute("DELETE FROM giveaway_award WHERE user_id=?1", [user_id])?;
         transaction.execute("DELETE FROM giveaway_entry WHERE user_id=?1", [user_id])?;
-        if legacy_persona_exists(&transaction)? {
+        if legacy_persona_exists(transaction)? {
             transaction.execute("DELETE FROM user_persona WHERE user_id = ?1", [user_id])?;
         }
-        enqueue_privacy_tombstone(&transaction, "user", user_id)?;
-        transaction.commit()?;
-        self.pending_user_data.invalidate(user_id);
+        enqueue_privacy_tombstone(transaction, "user", user_id)?;
         Ok(())
     }
 }
