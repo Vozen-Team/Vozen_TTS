@@ -36,6 +36,7 @@ mod migration;
 mod optout;
 mod premium;
 mod premium_code;
+mod processing_block;
 pub use giveaway::{Giveaway, GiveawayAction, GiveawayAward, GiveawayClick};
 mod pronunciation;
 mod runtime_batch;
@@ -77,6 +78,7 @@ pub use premium::{
 pub use premium_code::{
     PremiumCode, PremiumCodeInput, PremiumCodePlan, RedeemCodeResult, RedeemCodeStatus,
 };
+pub use processing_block::ProcessingBlockReason;
 pub use pronunciation::{
     AddPronunciationResult, SERVER_PRON_LIMIT, SERVER_PRON_LIMIT_PREMIUM, USER_PRON_LIMIT_FREE,
     USER_PRON_LIMIT_PREMIUM,
@@ -380,6 +382,7 @@ impl SqliteStore {
         }
         migration::migrate_legacy_schema(&transaction)?;
         runtime_outbox::install_runtime_outbox_schema(&transaction)?;
+        processing_block::install_processing_block_schema(&transaction)?;
         verify_connection_integrity(&transaction)?;
         transaction.commit()?;
         Ok(Self {

@@ -59,6 +59,7 @@ mod postgres_shadow;
 mod postgres_voice_cache;
 mod premium_sink;
 mod privacy_sink;
+mod processing_block_filter;
 mod pronunciation_sink;
 mod redeem_sink;
 mod runtime_mode;
@@ -2824,6 +2825,13 @@ async fn run() -> Result<(), RuntimeError> {
             Some(Arc::new(CompositeGatewayEventSink::new(event_sinks)) as Arc<dyn GatewayEventSink>)
         }
     };
+    // Accounts blocked after an under-13 report never reach any feature.
+    let event_sink = event_sink.map(|inner| {
+        Arc::new(processing_block_filter::ProcessingBlockGatewayFilter::new(
+            store.clone(),
+            inner,
+        )) as Arc<dyn GatewayEventSink>
+    });
     let bot_token = config.discord_token.clone();
     let gateway_config = DiscordRuntimeConfig::from_token(config.discord_token)?;
     let gateway = async {

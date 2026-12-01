@@ -475,6 +475,11 @@ impl LiveTranscriptionGatewaySink {
                     let Ok(store) = store.lock() else {
                         continue;
                     };
+                    // An account blocked after an under-13 report is never transcribed, even if
+                    // its consent is still cached for this session. Fail closed.
+                    if store.is_processing_blocked(&user_id).unwrap_or(true) {
+                        continue;
+                    }
                     let now = system_now_ms();
                     store
                         .stt_daily_limit_ms(&user_id, &guild_key, now)

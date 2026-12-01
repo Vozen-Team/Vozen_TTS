@@ -789,6 +789,42 @@ impl AdminApi {
         Ok(expires_at)
     }
 
+    /// Under-13 report: erases everything `/privacy erase` erases for this Discord user and
+    /// blocks the account from further processing (messages, commands, transcription, votes and
+    /// giveaway entries). The log line deliberately omits the ID.
+    pub fn erase_and_block_minor(&self, id: &str) -> Result<bool, AdminGrantError> {
+        if !valid_snowflake(id) {
+            return Err(AdminGrantError::BadId);
+        }
+        let blocked = self
+            .store
+            .lock()
+            .map_err(|_| AdminGrantError::Store)?
+            .erase_and_block_user(
+                id,
+                vozen_store::ProcessingBlockReason::UnderAge,
+                (self.now)(),
+            )
+            .map_err(|_| AdminGrantError::Store)?;
+        (self.log)(&format!("[admin] under-13 erase and block -> {blocked}"));
+        Ok(blocked)
+    }
+
+    /// Lifts a processing block created by mistake. The erased data is not restored.
+    pub fn unblock_processing(&self, id: &str) -> Result<bool, AdminGrantError> {
+        if !valid_snowflake(id) {
+            return Err(AdminGrantError::BadId);
+        }
+        let lifted = self
+            .store
+            .lock()
+            .map_err(|_| AdminGrantError::Store)?
+            .unblock_processing(id)
+            .map_err(|_| AdminGrantError::Store)?;
+        (self.log)(&format!("[admin] processing unblock -> {lifted}"));
+        Ok(lifted)
+    }
+
     pub fn revoke(&self, revoke: AdminRevoke) -> Result<bool, AdminGrantError> {
         let (kind, id) = match revoke {
             AdminRevoke::Plus { id } => ("plus", id),

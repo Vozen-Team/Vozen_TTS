@@ -1,0 +1,51 @@
+# Privacy operations (Vozen TTS)
+
+Operator procedures that the privacy policy and terms rely on. Keep this file in step with the
+code; it describes what the bot actually does.
+
+## Report that a user is under 13
+
+Vozen TTS is for people aged 13 or older, and at least the age of digital consent in their
+country (13 to 16 in the EU). When someone reports a younger user:
+
+1. Get the user's Discord ID (17 to 20 digits). Do not store the report anywhere else.
+2. Sign in to the owner panel and call the owner-only endpoint:
+
+   ```sh
+   curl -X POST https://<api-host>/api/admin/privacy/block \
+     -H "Authorization: Bearer <owner session token>" \
+     -H "Content-Type: application/json" \
+     -d '{"id":"<discord user id>","action":"erase_and_block"}'
+   ```
+
+   The reply is `{"ok":true}`. In one transaction this:
+   - erases everything `/privacy erase` erases (voice settings, nickname, abbreviations,
+     pronunciations, birthday, game scores, voice effects, statistics, opt-outs, transcription
+     consent, vote rewards, giveaway entries, awards and DMs, translation preferences and usage
+     counters);
+   - adds the account to the processing block list.
+3. Paid entitlements and payment records are kept, as with `/privacy erase`, because they are
+   financial records. Refunds and cancellations for a minor are handled by hand in Stripe.
+
+While the account is blocked, Vozen TTS:
+- ignores its messages, reactions, slash commands, buttons and modals;
+- refuses message commands (Speak, Translate, Transcribe) on its messages;
+- does not greet it by name in voice;
+- does not transcribe its speech, even inside a running `/transcribe` session;
+- gives no vote reward and no giveaway entry for its top.gg votes.
+
+The block list stores only a SHA-256 of the Discord ID with a fixed prefix, never the raw ID. It
+is not removed by `/privacy erase`.
+
+To lift a block created by mistake (the erased data is not restored):
+
+```sh
+curl -X POST https://<api-host>/api/admin/privacy/block \
+  -H "Authorization: Bearer <owner session token>" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"<discord user id>","action":"unblock"}'
+```
+
+Not covered here: the website session and dashboard (they still accept a Discord login from the
+account), and the Vozen Helper and Vozen Music bots, which keep their own data. Repeat the
+procedure there.

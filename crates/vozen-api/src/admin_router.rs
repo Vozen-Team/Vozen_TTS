@@ -82,6 +82,7 @@ pub fn admin_router(config: AdminRouterConfig) -> Result<Router, AdminRouterConf
         .route("/api/admin/web-analytics", any(admin_request))
         .route("/api/admin/grant", any(admin_request))
         .route("/api/admin/revoke", any(admin_request))
+        .route("/api/admin/privacy/block", any(admin_request))
         .layer(DefaultBodyLimit::max(BODY_MAX_BYTES))
         .with_state(AdminState {
             origin,
@@ -291,6 +292,7 @@ async fn admin_request(
         }
         ("/api/admin/grant", Method::POST) => grant(body, &state),
         ("/api/admin/revoke", Method::POST) => revoke(body, &state),
+        ("/api/admin/privacy/block", Method::POST) => privacy_block(body, &state),
         (
             "/api/admin/passes"
             | "/api/admin/guilds"
@@ -299,7 +301,8 @@ async fn admin_request(
             | "/api/admin/growth"
             | "/api/admin/web-analytics"
             | "/api/admin/grant"
-            | "/api/admin/revoke",
+            | "/api/admin/revoke"
+            | "/api/admin/privacy/block",
             _,
         ) => response(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -355,6 +358,49 @@ fn grant(body: Bytes, state: &AdminState) -> Response {
         Err(error) => response(
             StatusCode::BAD_REQUEST,
             json!({"error":grant_error(error)}),
+            state,
+        ),
+    }
+}
+
+/// Owner-only under-13 procedure: `{"id":"<discord user id>","action":"erase_and_block"}` erases
+/// the user's data and blocks the account; `"action":"unblock"` lifts a mistaken block.
+fn privacy_block(body: Bytes, state: &AdminState) -> Response {
+    #[derive(Deserialize)]
+    struct BlockBody {
+        id: Option<String>,
+        action: Option<String>,
+    }
+    let Ok(BlockBody {
+        id: Some(id),
+        action: Some(action),
+    }) = serde_json::from_slice::<BlockBody>(&body)
+    else {
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"bad_request"}),
+            state,
+        );
+    };
+    let result = match action.as_str() {
+        "erase_and_block" => state.api.erase_and_block_minor(&id),
+        "unblock" => state.api.unblock_processing(&id),
+        _ => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"bad_action"}),
+                state,
+            );
+        }
+    };
+    match result {
+        Ok(ok) => response(StatusCode::OK, json!({"ok":ok}), state),
+        Err(AdminGrantError::BadId) => {
+            response(StatusCode::BAD_REQUEST, json!({"error":"bad_id"}), state)
+        }
+        Err(_) => response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"internal"}),
             state,
         ),
     }
@@ -575,8 +621,15 @@ mod tests {
     }
 
     fn router_with_giveaways(giveaway_guild: Option<String>) -> Router {
+        router_with_store(
+            giveaway_guild,
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+        )
+    }
+
+    fn router_with_store(giveaway_guild: Option<String>, store: Arc<Mutex<SqliteStore>>) -> Router {
         let api = Arc::new(AdminApi::new(AdminApiConfig {
-            store: Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            store,
             resolver: Arc::new(Resolver),
             now: Arc::new(|| NOW),
             admin_session_secret: Some(SECRET.into()),
@@ -897,5 +950,79 @@ mod tests {
             serde_json::from_slice(&to_bytes(bad.into_body(), BODY_MAX_BYTES).await.unwrap())
                 .unwrap();
         assert_eq!(bad_body, json!({"ok":false}));
+    }
+    #[tokio::test]
+    async fn privacy_block_is_owner_only_erases_and_blocks_and_can_be_lifted() {
+        const CHILD: &str = "123456789012345678";
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        store
+            .lock()
+            .unwrap()
+            .set_opt_out("guild", CHILD)
+            .expect("seed personal row");
+        let app = router_with_store(None, store.clone());
+        let post = |bearer: String, body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/privacy/block")
+                .header("authorization", bearer)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let body = r#"{"id":"123456789012345678","action":"erase_and_block"}"#;
+        let anonymous = app
+            .clone()
+            .oneshot(post("Bearer nobody".into(), body))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+        assert!(!store.lock().unwrap().is_processing_blocked(CHILD).unwrap());
+
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/login")
+                    .header("authorization", "Bearer owner-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login: serde_json::Value =
+            serde_json::from_slice(&to_bytes(login.into_body(), BODY_MAX_BYTES).await.unwrap())
+                .unwrap();
+        let bearer = format!("Bearer {}", login["token"].as_str().unwrap());
+
+        let blocked = app
+            .clone()
+            .oneshot(post(bearer.clone(), body))
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::OK);
+        assert!(store.lock().unwrap().is_processing_blocked(CHILD).unwrap());
+        assert!(!store.lock().unwrap().is_opted_out("guild", CHILD).unwrap());
+
+        let bad = app
+            .clone()
+            .oneshot(post(
+                bearer.clone(),
+                r#"{"id":"x","action":"erase_and_block"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let lifted = app
+            .oneshot(post(
+                bearer,
+                r#"{"id":"123456789012345678","action":"unblock"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lifted.status(), StatusCode::OK);
+        assert!(!store.lock().unwrap().is_processing_blocked(CHILD).unwrap());
     }
 }

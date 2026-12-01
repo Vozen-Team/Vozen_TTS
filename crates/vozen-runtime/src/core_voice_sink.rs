@@ -2107,6 +2107,10 @@ impl CoreVoiceGatewaySink {
             let Ok(config) = store.guild_config(&guild_id) else {
                 return;
             };
+            // Never speak the name of an account blocked after an under-13 report.
+            if store.is_processing_blocked(&user_id).unwrap_or(true) {
+                return;
+            }
             let birthday = store.birthday(&guild_id, &user_id).ok().flatten();
             let nickname = store.nickname(&guild_id, &user_id).ok().flatten();
             (config, birthday, nickname)

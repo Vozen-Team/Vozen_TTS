@@ -239,6 +239,12 @@ mod tests {
                 opted_out.contains("/voice opt-out"),
                 "{locale}: {opted_out}"
             );
+            let announcement = message("stt.announceStart");
+            assert!(
+                announcement.contains("13") && announcement.contains("16"),
+                "{locale} consent lacks the age statement: {announcement}"
+            );
+            assert!(chars(&announcement) <= 2_000, "{locale} announcement");
         }
     }
 
