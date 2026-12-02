@@ -682,6 +682,52 @@ impl SetupGatewaySink {
         Ok((nonce, session))
     }
 
+    /// R7: the "Check reading" button from `/help`, answered only to the member who pressed it,
+    /// in their own language.
+    fn reading_check_reply(
+        &self,
+        component: &serenity::model::application::ComponentInteraction,
+    ) -> String {
+        let generic = || self.text(&component.locale, "error.generic");
+        let Some(guild_id) = component.guild_id else {
+            return generic();
+        };
+        let guild = guild_id.get().to_string();
+        let user = component.user.id.get().to_string();
+        let user_voice = self.gateway.voice_channel_id(&guild, &user);
+        let bot_voice = self.gateway.bot_voice_channel_id(&guild);
+        let roles = component.member.as_ref().map(|member| {
+            member
+                .roles
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        });
+        let checked = self.store.lock().ok().and_then(|store| {
+            crate::reading_check::check_reading(
+                &store,
+                crate::reading_check::ReadingCheckFacts {
+                    guild_id: &guild,
+                    user_id: &user,
+                    user_voice_channel_id: user_voice.as_deref(),
+                    bot_voice_channel_id: bot_voice.as_deref(),
+                    member_role_ids: roles.as_deref(),
+                },
+            )
+            .map_err(|error| eprintln!("[help] reading check failed: {error}"))
+            .ok()
+        });
+        checked
+            .and_then(|check| {
+                crate::reading_check::render_reading_check(
+                    &self.localizer,
+                    &check,
+                    &component.locale,
+                )
+            })
+            .unwrap_or_else(generic)
+    }
+
     fn guild_action_lock(&self, guild_id: u64) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self
             .actions
@@ -1131,6 +1177,24 @@ impl GatewayEventSink for SetupGatewaySink {
                 .await
                 .map_err(|_| GatewayEventDispatchError)?;
                 (c.guild_id, c.user.id, c.locale.as_str())
+            }
+            Interaction::Component(c)
+                if c.data.custom_id == crate::reading_check::CHECK_READING_ID
+                    && self.retention.check_reading =>
+            {
+                let content = self.reading_check_reply(c);
+                c.create_response(
+                    &context,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(content)
+                            .ephemeral(true)
+                            .allowed_mentions(no_mentions()),
+                    ),
+                )
+                .await
+                .map_err(|_| GatewayEventDispatchError)?;
+                return Ok(());
             }
             Interaction::Component(c) if c.data.custom_id.starts_with(PREFIX) => {
                 c.create_response(&context, setup_component_response(&c.data.custom_id))
