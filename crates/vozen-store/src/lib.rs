@@ -68,7 +68,9 @@ pub use data_lifecycle::{
 };
 pub use gcloud_usage::{GcloudUsageScope, day_key_utc, month_key_utc};
 pub use giveaway::GIVEAWAY_PARTICIPANT_RETENTION_MS;
-pub use growth_lifecycle::{GrowthDailyMetric, GrowthOverview, GrowthRetentionWindow};
+pub use growth_lifecycle::{
+    GrowthDailyMetric, GrowthOverview, GrowthRetentionWindow, QuickDepartures,
+};
 pub use guild_config::{GuildConfig, GuildConfigPatch};
 pub use guild_departed::DEPARTURE_GRACE_MS;
 pub use kofi_pending::{KofiPendingGrant, KofiPendingGrantInput, KofiPendingPlan};

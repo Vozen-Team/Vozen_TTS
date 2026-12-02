@@ -24,11 +24,17 @@ enum GrowthEvent {
     Vote,
     RetainedW7,
     RetainedW30,
+    /// A departure less than 24 hours after the (re)install, after at least one read.
+    LeftWithin24hAfterRead,
+    /// A departure less than 24 hours after the (re)install, without any read.
+    LeftWithin24hWithoutRead,
 }
 
 impl GrowthEvent {
     const fn as_database(self) -> &'static str {
         match self {
+            Self::LeftWithin24hAfterRead => "left_24h_after_read",
+            Self::LeftWithin24hWithoutRead => "left_24h_without_read",
             Self::Joined => "joined",
             Self::Left => "left",
             Self::SetupCompleted => "setup_completed",
@@ -69,6 +75,14 @@ pub struct GrowthDailyMetric {
     pub first_value: i64,
     pub active: i64,
     pub votes: i64,
+}
+
+/// Departures less than 24 hours after a (re)installation. Daily totals only, no identities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickDepartures {
+    pub after_read: i64,
+    pub without_read: i64,
 }
 
 /// Fixed UTC-calendar windows, distinct from the legacy unbounded return counters.
@@ -227,6 +241,7 @@ impl SqliteStore {
         if changed != 0 {
             let source = lifecycle_source(&transaction, guild_id)?;
             add_daily(&transaction, now, &source, GrowthEvent::Left)?;
+            record_quick_departure(&transaction, guild_id, now, &source)?;
         }
         transaction.commit()?;
         Ok(changed != 0)
@@ -426,6 +441,38 @@ impl SqliteStore {
             .collect()
     }
 
+    /// Identity-free totals of departures less than 24 hours after a (re)installation, by the
+    /// UTC day of the departure.
+    pub fn growth_quick_departures(
+        &self,
+        from_day: &str,
+        to_day: &str,
+    ) -> Result<QuickDepartures, StoreError> {
+        validate_day(from_day)?;
+        validate_day(to_day)?;
+        if from_day > to_day {
+            return Err(StoreError::InvalidOperationalMetricDay(from_day.to_owned()));
+        }
+        let (after_read, without_read) = self.connection().query_row(
+            "SELECT COALESCE(SUM(CASE WHEN event = ?4 THEN value END), 0),
+                    COALESCE(SUM(CASE WHEN event = ?5 THEN value END), 0)
+             FROM growth_daily_metric
+             WHERE product = ?1 AND day >= ?2 AND day <= ?3",
+            params![
+                PRODUCT,
+                from_day,
+                to_day,
+                GrowthEvent::LeftWithin24hAfterRead.as_database(),
+                GrowthEvent::LeftWithin24hWithoutRead.as_database(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(QuickDepartures {
+            after_read,
+            without_read,
+        })
+    }
+
     pub fn list_growth_daily_metrics(
         &self,
         from_day: &str,
@@ -552,6 +599,38 @@ fn record_fixed_window_return(
         }
     }
     Ok(())
+}
+
+/// Counts a departure less than 24 hours after the latest (re)installation, split by whether the
+/// server heard at least one read during that installation. Only the identity-free daily total
+/// is written; nothing about the server is kept beyond the existing lifecycle row.
+fn record_quick_departure(
+    transaction: &rusqlite::Transaction<'_>,
+    guild_id: &str,
+    now: i64,
+    source: &str,
+) -> Result<(), StoreError> {
+    let (joined_at, last_active_at): (i64, Option<i64>) = transaction.query_row(
+        "SELECT last_joined_at, last_active_at FROM guild_growth_lifecycle WHERE guild_id = ?1",
+        [guild_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let elapsed = now.saturating_sub(joined_at);
+    if !(0..DAY_MS).contains(&elapsed) {
+        return Ok(());
+    }
+    // Activity from an earlier installation does not count as having heard Vozen this time.
+    let heard_read = last_active_at.is_some_and(|active| active >= joined_at);
+    add_daily(
+        transaction,
+        now,
+        source,
+        if heard_read {
+            GrowthEvent::LeftWithin24hAfterRead
+        } else {
+            GrowthEvent::LeftWithin24hWithoutRead
+        },
+    )
 }
 
 /// Records an authenticated, provider-idempotent Top.gg delivery without retaining a user or
@@ -707,6 +786,83 @@ fn validate_day(day: &str) -> Result<(), StoreError> {
 
 #[cfg(test)]
 mod tests {
+
+    const HOUR_MS: i64 = 60 * 60 * 1_000;
+
+    fn quick(store: &SqliteStore) -> QuickDepartures {
+        store
+            .growth_quick_departures("1970-01-01", "1970-12-31")
+            .unwrap()
+    }
+
+    #[test]
+    fn departures_within_24_hours_are_split_by_whether_a_read_happened() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // Joined, heard a read, removed two hours later.
+        store.record_guild_join("read", None, 0).unwrap();
+        store.record_guild_first_value("read", HOUR_MS).unwrap();
+        assert!(store.record_guild_departure("read", 2 * HOUR_MS).unwrap());
+        // Joined and removed one hour later without any read.
+        store.record_guild_join("silent", None, 0).unwrap();
+        assert!(store.record_guild_departure("silent", HOUR_MS).unwrap());
+        assert_eq!(
+            quick(&store),
+            QuickDepartures {
+                after_read: 1,
+                without_read: 1,
+            }
+        );
+        // A repeated departure event is not a second departure.
+        assert!(!store.record_guild_departure("silent", 2 * HOUR_MS).unwrap());
+        assert_eq!(quick(&store).without_read, 1);
+        // The ordinary departure total is unchanged by the split.
+        assert_eq!(store.growth_overview(3 * HOUR_MS).unwrap().leaves, 2);
+    }
+
+    #[test]
+    fn departures_after_24_hours_are_not_quick_departures() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.record_guild_join("late", None, 0).unwrap();
+        store.record_guild_first_value("late", HOUR_MS).unwrap();
+        assert!(store.record_guild_departure("late", 25 * HOUR_MS).unwrap());
+        // Exactly 24 hours is already outside the window.
+        store.record_guild_join("boundary", None, 0).unwrap();
+        assert!(store.record_guild_departure("boundary", DAY_MS).unwrap());
+        store.record_guild_join("inside", None, 0).unwrap();
+        assert!(store.record_guild_departure("inside", DAY_MS - 1).unwrap());
+        assert_eq!(
+            quick(&store),
+            QuickDepartures {
+                after_read: 0,
+                without_read: 1,
+            }
+        );
+        assert_eq!(store.growth_overview(2 * DAY_MS).unwrap().leaves, 3);
+    }
+
+    #[test]
+    fn a_read_from_an_earlier_installation_does_not_count_after_a_reinvite() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.record_guild_join("again", None, 0).unwrap();
+        store.record_guild_first_value("again", HOUR_MS).unwrap();
+        assert!(store.record_guild_departure("again", 3 * DAY_MS).unwrap());
+        store.record_guild_join("again", None, 10 * DAY_MS).unwrap();
+        assert!(
+            store
+                .record_guild_departure("again", 10 * DAY_MS + HOUR_MS)
+                .unwrap()
+        );
+        assert_eq!(
+            quick(&store),
+            QuickDepartures {
+                after_read: 0,
+                without_read: 1,
+            }
+        );
+        // Totals survive the normal purge of the departed server's rows.
+        store.purge_guild_data("again").unwrap();
+        assert_eq!(quick(&store).without_read, 1);
+    }
 
     #[test]
     fn fixed_windows_exclude_late_returns_and_incomplete_days() {
