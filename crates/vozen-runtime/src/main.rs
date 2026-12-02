@@ -62,6 +62,7 @@ mod privacy_sink;
 mod processing_block_filter;
 mod pronunciation_sink;
 mod redeem_sink;
+mod retention_settings;
 mod runtime_mode;
 mod server_stats_sink;
 mod setup_wizard;
@@ -2467,6 +2468,8 @@ async fn run() -> Result<(), RuntimeError> {
         return run_image_smoke().await;
     }
     let config = RuntimeConfig::from_environment()?;
+    let retention = retention_settings::init_from_env();
+    eprintln!("[retention] switches: {retention:?}");
     // Share the same loopback guard as the Node supervisor. A Rust cutover must never silently
     // create a second gateway session with the same Discord token while Node is still alive.
     let _instance_guard = acquire_single_instance_lock()?;

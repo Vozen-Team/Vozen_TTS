@@ -268,6 +268,18 @@ impl SqliteStore {
         self.record_guild_activity(guild_id, now)
     }
 
+    /// Whether the server ever completed setup or heard a first read.
+    pub fn guild_ever_activated(&self, guild_id: &str) -> Result<bool, StoreError> {
+        self.connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM guild_growth_lifecycle WHERE guild_id = ?1
+                   AND (setup_completed_at IS NOT NULL OR first_value_at IS NOT NULL))",
+                [guild_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
+
     /// Records activity at most once per server per UTC day.
     pub fn record_guild_activity(&self, guild_id: &str, now: i64) -> Result<(), StoreError> {
         validate_guild_id(guild_id)?;

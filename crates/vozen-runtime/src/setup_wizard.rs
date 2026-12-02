@@ -22,7 +22,12 @@ use std::{
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, GatewayState, VoiceResponseLocalizer,
 };
-use vozen_store::{GuildConfigPatch, SqliteStore};
+use vozen_store::{
+    ExperimentVariant, GuildConfig, GuildConfigPatch, SETUP_AUTOJOIN_EXPERIMENT, SqliteStore,
+    StoreError,
+};
+
+use crate::retention_settings::RetentionSettings;
 
 pub const OPEN_ID: &str = "vozen:setup:open";
 const PREFIX: &str = "vozen:setup:";
@@ -75,6 +80,8 @@ struct PendingSetup {
     confirmed: bool,
     page: SetupPage,
     options_open: bool,
+    /// R5 test variant: the autojoin toggle sits on the chat screen, already on.
+    autojoin_on_main: bool,
 }
 
 impl PendingSetup {
@@ -92,6 +99,7 @@ impl PendingSetup {
             confirmed: false,
             page: SetupPage::Start,
             options_open: false,
+            autojoin_on_main: false,
         }
     }
     fn permits(&self, guild: u64, user: u64, now: i64) -> bool {
@@ -112,7 +120,10 @@ impl PendingSetup {
             "cancel" => true,
             "existing" | "new" => self.page == SetupPage::Start && !self.options_open,
             "back" | "options" => self.page != SetupPage::Start,
-            "autojoin" | "quiet" => self.page != SetupPage::Start && self.options_open,
+            "autojoin" => {
+                self.page != SetupPage::Start && (self.options_open || self.autojoin_on_main)
+            }
+            "quiet" => self.page != SetupPage::Start && self.options_open,
             "channel" | "confirm" => self.page == SetupPage::Existing && !self.options_open,
             "category" | "create" => self.page == SetupPage::Create && !self.options_open,
             _ => false,
@@ -130,6 +141,34 @@ impl PendingSetup {
             vote_promos: self.quiet.then_some(false),
             ..Default::default()
         }
+    }
+}
+
+/// Experiment variant for a setup screen. Only a server that was never set up and never heard a
+/// read can be enrolled; reopening `/setup` on any other server keeps today's screen and its saved
+/// autojoin.
+fn setup_variants(
+    store: &SqliteStore,
+    guild_id: &str,
+    config: &GuildConfig,
+    settings: RetentionSettings,
+    now: i64,
+) -> Result<Option<ExperimentVariant>, StoreError> {
+    if config.tts_channel_id.is_some() || store.guild_ever_activated(guild_id)? {
+        return Ok(None);
+    }
+    store.enroll_guild_experiment(
+        guild_id,
+        SETUP_AUTOJOIN_EXPERIMENT,
+        settings.setup_autojoin,
+        now,
+    )
+}
+
+fn apply_setup_variants(session: &mut PendingSetup, autojoin: Option<ExperimentVariant>) {
+    if autojoin == Some(ExperimentVariant::Test) {
+        session.autojoin = true;
+        session.autojoin_on_main = true;
     }
 }
 
@@ -303,23 +342,26 @@ fn wizard_components(
                 .label(session.text(localizer, "premium.confirmNo")),
         ])];
     }
+    let autojoin = || {
+        CreateButton::new(id("autojoin"))
+            .style(if session.autojoin {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            })
+            .label(session.text(
+                localizer,
+                if session.autojoin {
+                    "wizard.autojoinOn"
+                } else {
+                    "wizard.autojoinOff"
+                },
+            ))
+    };
     if session.options_open {
         return vec![
             CreateActionRow::Buttons(vec![
-                CreateButton::new(id("autojoin"))
-                    .style(if session.autojoin {
-                        ButtonStyle::Primary
-                    } else {
-                        ButtonStyle::Secondary
-                    })
-                    .label(session.text(
-                        localizer,
-                        if session.autojoin {
-                            "wizard.autojoinOn"
-                        } else {
-                            "wizard.autojoinOff"
-                        },
-                    )),
+                autojoin(),
                 CreateButton::new(id("quiet"))
                     .style(if session.quiet {
                         ButtonStyle::Primary
@@ -373,6 +415,9 @@ fn wizard_components(
             .max_values(1),
         ));
     }
+    if session.autojoin_on_main {
+        rows.push(CreateActionRow::Buttons(vec![autojoin()]));
+    }
     let primary = if session.page == SetupPage::Existing {
         CreateButton::new(id("confirm"))
             .label(session.text(localizer, "wizard.useChannel"))
@@ -407,10 +452,17 @@ fn wizard_embed(session: &PendingSetup, localizer: &VoiceResponseLocalizer) -> C
             SetupPage::Create => ("wizard.create", "wizard.createDescription"),
         }
     };
+    let mut description = session.text(localizer, description);
+    if session.autojoin_on_main && !session.options_open && session.page != SetupPage::Start {
+        description = format!(
+            "{description}\n\n{}",
+            session.text(localizer, "wizard.autojoinMainNote")
+        );
+    }
     let mut embed = CreateEmbed::new()
         .color(0x5865F2)
         .title(session.text(localizer, title))
-        .description(session.text(localizer, description));
+        .description(description);
     if session.page == SetupPage::Create && !session.options_open {
         embed = embed.footer(CreateEmbedFooter::new(
             session.text(localizer, "wizard.createImmediate"),
@@ -440,6 +492,7 @@ pub struct SetupGatewaySink {
     store: Arc<Mutex<SqliteStore>>,
     gateway: GatewayState,
     sessions: Mutex<BTreeMap<String, PendingSetup>>,
+    retention: RetentionSettings,
     // Serialize lookup/create/confirm per guild so concurrent clicks cannot create duplicate
     // channels, without one slow guild holding up every other guild's setup.
     actions: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
@@ -458,6 +511,7 @@ impl SetupGatewaySink {
             store,
             gateway,
             sessions: Mutex::new(BTreeMap::new()),
+            retention: crate::retention_settings::current(),
             actions: Mutex::new(HashMap::new()),
             #[cfg(feature = "voice-driver")]
             voice: None,
@@ -545,13 +599,28 @@ impl SetupGatewaySink {
         let categories = voice_categories(&channels);
         let mut session = PendingSetup::new(guild_id.get(), user_id.get(), crate::system_now_ms());
         session.locale = locale.into();
-        let config = self
-            .store
-            .lock()
-            .map_err(|_| text("error.generic"))?
-            .guild_config(&guild_id.get().to_string())
-            .map_err(|_| text("error.generic"))?;
+        let guild_key = guild_id.get().to_string();
+        let (config, autojoin_variant) = {
+            let store = self.store.lock().map_err(|_| text("error.generic"))?;
+            let config = store
+                .guild_config(&guild_key)
+                .map_err(|_| text("error.generic"))?;
+            // An experiment must never block setup: on a store error the server sees today's screen.
+            let variant = setup_variants(
+                &store,
+                &guild_key,
+                &config,
+                self.retention,
+                crate::system_now_ms(),
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("[setup] experiment enrollment failed: {error}");
+                None
+            });
+            (config, variant)
+        };
         session.autojoin = config.autojoin;
+        apply_setup_variants(&mut session, autojoin_variant);
         session.channel = config
             .tts_channel_id
             .and_then(|id| id.parse::<u64>().ok())
@@ -943,6 +1012,13 @@ impl SetupGatewaySink {
                         .map_err(|_| {
                             format!("{}\n{}", text("setup.done"), text("wizard.reopen"))
                         })?;
+                    if let Err(error) = store.record_experiment_setup(
+                        &guild_id.get().to_string(),
+                        saved.autojoin,
+                        crate::system_now_ms(),
+                    ) {
+                        eprintln!("[setup] experiment setup total failed: {error}");
+                    }
                     saved
                 };
                 session.confirmed = true;
@@ -1679,6 +1755,156 @@ mod tests {
         );
         assert!(french.contains("Gérer les salons"));
         assert!(!french.contains("ViewChannel") && !french.contains("SendMessages"));
+    }
+
+    fn experiment_store(guild: &str) -> SqliteStore {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.record_guild_join(guild, None, 0).unwrap();
+        store
+    }
+
+    fn settings(setup_autojoin: vozen_store::ExperimentMode) -> RetentionSettings {
+        RetentionSettings {
+            setup_autojoin,
+            ..RetentionSettings::DEFAULT
+        }
+    }
+
+    fn opened(store: &SqliteStore, guild: &str, settings: RetentionSettings) -> PendingSetup {
+        let config = store.guild_config(guild).unwrap();
+        let mut session = PendingSetup::new(guild.parse().unwrap(), 42, 100);
+        session.autojoin = config.autojoin;
+        let variant = setup_variants(store, guild, &config, settings, 100).unwrap();
+        apply_setup_variants(&mut session, variant);
+        session
+    }
+
+    #[test]
+    fn autojoin_test_variant_preselects_it_on_the_chat_screen_and_explains_it() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let store = experiment_store("7");
+        let test = vozen_store::ExperimentMode::Force(ExperimentVariant::Test);
+        let mut session = opened(&store, "7", settings(test));
+        assert!(session.autojoin && session.autojoin_on_main);
+        // The start screen is unchanged; the chat screen carries the toggle and one sentence.
+        assert!(!session.allows_action("autojoin"));
+        session.page = SetupPage::Existing;
+        assert!(session.allows_action("autojoin") && !session.allows_action("quiet"));
+        let rows = serde_json::to_value(wizard_components("nonce", &session, &localizer)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        assert!(
+            rows[1]["components"][0]["custom_id"]
+                .as_str()
+                .unwrap()
+                .ends_with(":autojoin")
+        );
+        assert_eq!(rows[1]["components"][0]["label"], "Join automatically: on");
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        let description = embed["description"].as_str().unwrap();
+        assert!(description.contains("Vozen joins your call when you write"));
+        assert!(description.contains("to turn it off"));
+        session.locale = "pt-BR".into();
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("para a desligar")
+        );
+        // The admin still confirms: the saved value is whatever the toggle shows.
+        session.autojoin = false;
+        let saved = store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(!saved.autojoin);
+        store
+            .record_experiment_setup("7", saved.autojoin, 200)
+            .unwrap();
+        let summary = store
+            .experiment_summary(SETUP_AUTOJOIN_EXPERIMENT, 200)
+            .unwrap();
+        assert_eq!(
+            (
+                summary.test.setup_autojoin_on,
+                summary.test.setup_autojoin_off
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn autojoin_control_variant_keeps_todays_screen() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let store = experiment_store("8");
+        let control = vozen_store::ExperimentMode::Force(ExperimentVariant::Control);
+        let mut session = opened(&store, "8", settings(control));
+        assert!(!session.autojoin && !session.autojoin_on_main);
+        session.page = SetupPage::Existing;
+        assert!(!session.allows_action("autojoin"));
+        let rows = serde_json::to_value(wizard_components("nonce", &session, &localizer)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        assert_eq!(embed["description"], "Select a text channel, then confirm.");
+        let saved = store
+            .update_guild_config("8", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        store
+            .record_experiment_setup("8", saved.autojoin, 200)
+            .unwrap();
+        let summary = store
+            .experiment_summary(SETUP_AUTOJOIN_EXPERIMENT, 200)
+            .unwrap();
+        assert_eq!(summary.control.setup_autojoin_off, 1);
+        assert_eq!(summary.control.enrolled, 1);
+        assert_eq!(summary.test.enrolled, 0);
+    }
+
+    #[test]
+    fn reconfiguring_an_existing_server_never_changes_its_autojoin() {
+        let test = settings(vozen_store::ExperimentMode::Force(ExperimentVariant::Test));
+        let store = SqliteStore::open_in_memory().unwrap();
+        for (guild, autojoin) in [("9", false), ("10", true)] {
+            store
+                .update_guild_config(
+                    guild,
+                    GuildConfigPatch {
+                        tts_channel_id: Some(Some("55".into())),
+                        autojoin: Some(autojoin),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut session = opened(&store, guild, test);
+            assert!(!session.autojoin_on_main, "{guild}");
+            assert_eq!(session.autojoin, autojoin);
+            session.page = SetupPage::Existing;
+            assert!(!session.allows_action("autojoin"));
+            let saved = store
+                .update_guild_config(guild, session.config_patch(ChannelId::new(66)))
+                .unwrap();
+            assert_eq!(saved.autojoin, autojoin);
+        }
+        // A server set up in the test variant is not offered the preselection a second time.
+        let fresh = experiment_store("11");
+        let first = opened(&fresh, "11", test);
+        assert!(first.autojoin_on_main);
+        let mut later = first.clone();
+        later.autojoin = false;
+        fresh
+            .update_guild_config("11", later.config_patch(ChannelId::new(66)))
+            .unwrap();
+        fresh.record_guild_setup_completed("11", 150).unwrap();
+        let again = opened(&fresh, "11", test);
+        assert!(!again.autojoin && !again.autojoin_on_main);
+        // Nothing is enrolled when the experiment is off.
+        let off = experiment_store("12");
+        let session = opened(&off, "12", settings(vozen_store::ExperimentMode::Off));
+        assert!(!session.autojoin_on_main);
+        assert_eq!(
+            off.guild_experiment_variant("12", SETUP_AUTOJOIN_EXPERIMENT)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
