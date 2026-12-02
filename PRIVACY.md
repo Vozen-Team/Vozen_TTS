@@ -278,6 +278,12 @@ provider and playback-stage counters contain no message text, audio or Discord i
 Playback readiness, track-clock progress, natural completion and manual stop are separate events;
 none establishes that a listener heard the sound. These are owner-only aggregate diagnostics,
 not public per-server behaviour profiles.
+Per-server product experiments (for example where autojoin appears in `/setup`) assign a
+server that has not been set up yet to a variant by a stable hash of the experiment name and the
+server ID. The assignment row (`guild_experiment`: server ID, experiment, variant and setup/autojoin
+timestamps) is deleted with the rest of the server's data. Results are daily totals per variant in
+`experiment_daily_metric` (day, experiment, variant, event, count) with no server, user or
+channel ID and no message text, so they survive that deletion.
 
 # Supabase mirror erasure
 

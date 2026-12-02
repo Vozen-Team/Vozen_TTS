@@ -242,6 +242,7 @@ impl SqliteStore {
             let source = lifecycle_source(&transaction, guild_id)?;
             add_daily(&transaction, now, &source, GrowthEvent::Left)?;
             record_quick_departure(&transaction, guild_id, now, &source)?;
+            crate::experiment::record_experiment_departure(&transaction, guild_id, now)?;
         }
         transaction.commit()?;
         Ok(changed != 0)
@@ -533,6 +534,7 @@ impl SqliteStore {
             let source = lifecycle_source(&transaction, guild_id)?;
             add_daily(&transaction, now, &source, event)?;
             if event == GrowthEvent::FirstValue {
+                crate::experiment::record_experiment_first_value(&transaction, guild_id, now)?;
                 // Start on the next UTC day: earlier activations on upgrade day lack coverage.
                 transaction.execute(
                     "INSERT INTO growth_daily_metric (day, product, source, event, value)
@@ -596,6 +598,14 @@ fn record_fixed_window_return(
                  ON CONFLICT(day, product, source, event) DO UPDATE SET value = value + 1",
                 params![cohort_day, source, event],
             )?;
+            if matches!(event, "retained_days7_13" | "retained_days28_34") {
+                crate::experiment::record_experiment_return(
+                    transaction,
+                    guild_id,
+                    &cohort_day,
+                    event,
+                )?;
+            }
         }
     }
     Ok(())

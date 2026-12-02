@@ -87,6 +87,7 @@ pub const GUILD_PURGE_TABLES: &[&str] = &[
     "translation_daily_usage",
     "translation_user_daily_usage",
     "channel_profile",
+    "guild_experiment",
 ];
 
 pub const USER_ERASE_TABLES: &[&str] = &[
@@ -187,6 +188,7 @@ pub const GUILD_PURGE_SPECS: &[PrivacyPurgeSpec] = &[
     purge_spec!("translation_daily_usage", PrivacyPurgeKey::GuildId),
     purge_spec!("translation_user_daily_usage", PrivacyPurgeKey::GuildId),
     purge_spec!("channel_profile", PrivacyPurgeKey::GuildId),
+    purge_spec!("guild_experiment", PrivacyPurgeKey::GuildId),
 ];
 
 impl SqliteStore {

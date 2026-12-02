@@ -23,6 +23,7 @@ mod admin_stats;
 mod blocklist;
 mod channel_profile;
 mod data_lifecycle;
+mod experiment;
 mod game_score;
 mod gcloud_usage;
 mod giveaway;
@@ -65,6 +66,10 @@ pub use channel_profile::{ChannelProfile, ChannelProfilePatch, MAX_CHANNEL_PROFI
 pub use data_lifecycle::{
     GUILD_PURGE_SPECS, GUILD_PURGE_TABLES, PendingUserData, PrivacyPurgeKey, PrivacyPurgeSpec,
     USER_ERASE_SPECS, USER_ERASE_TABLES,
+};
+pub use experiment::{
+    EXPERIMENTS, ExperimentMode, ExperimentSummary, ExperimentVariant, ExperimentVariantSummary,
+    QUIET_DEFAULT_EXPERIMENT, SETUP_AUTOJOIN_EXPERIMENT, experiment_variant,
 };
 pub use gcloud_usage::{GcloudUsageScope, day_key_utc, month_key_utc};
 pub use giveaway::GIVEAWAY_PARTICIPANT_RETENTION_MS;

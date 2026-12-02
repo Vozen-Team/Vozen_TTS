@@ -14,11 +14,23 @@ impl SqliteStore {
     }
 
     pub fn set_opt_out(&self, guild_id: &str, user_id: &str) -> Result<(), StoreError> {
-        self.connection().execute(
+        self.set_opt_out_at(guild_id, user_id, crate::guild_config::now_ms())
+    }
+
+    pub(crate) fn set_opt_out_at(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let inserted = self.connection().execute(
             "INSERT INTO tts_optout (guild_id, user_id) VALUES (?1, ?2)
              ON CONFLICT(guild_id, user_id) DO NOTHING",
             params![guild_id, user_id],
         )?;
+        if inserted != 0 {
+            crate::experiment::record_experiment_opt_out(self.connection(), guild_id, now)?;
+        }
         Ok(())
     }
 
