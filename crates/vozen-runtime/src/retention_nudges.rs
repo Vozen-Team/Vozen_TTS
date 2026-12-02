@@ -195,6 +195,14 @@ mod tests {
             claim_session_close_hint(&store, "later", true, FIRST_SESSION_WINDOW_MS).unwrap(),
             None
         );
+        // A server installed before tracking began records its next read as a first value, but
+        // that is not its first session.
+        store.record_guild_join("old", Some("baseline"), 0).unwrap();
+        server(&store, "old", GuildConfigPatch::default());
+        assert_eq!(
+            claim_session_close_hint(&store, "old", true, HOUR_MS).unwrap(),
+            None
+        );
         // A server that never heard a read is not in a first session.
         store
             .update_guild_config(

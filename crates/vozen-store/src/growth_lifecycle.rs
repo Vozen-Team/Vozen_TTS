@@ -268,11 +268,14 @@ impl SqliteStore {
         self.record_guild_activity(guild_id, now)
     }
 
-    /// When the server first heard a read, if it ever did.
+    /// When the server first heard a read, if it ever did. Servers already installed when
+    /// lifecycle tracking began (baseline inventory) have no known first read: their next read is
+    /// not a first session.
     pub fn guild_first_value_at(&self, guild_id: &str) -> Result<Option<i64>, StoreError> {
         self.connection()
             .query_row(
-                "SELECT first_value_at FROM guild_growth_lifecycle WHERE guild_id = ?1",
+                "SELECT first_value_at FROM guild_growth_lifecycle
+                 WHERE guild_id = ?1 AND install_source != 'baseline'",
                 [guild_id],
                 |row| row.get(0),
             )
