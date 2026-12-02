@@ -286,7 +286,9 @@ timestamps) is deleted with the rest of the server's data. Results are daily tot
 channel ID and no message text, so they survive that deletion.
 One-time hints (such as the line on how to bring Vozen back after a server's first session) are
 remembered in `guild_retention_nudge` (server ID, hint name, time shown) so they are never posted
-twice; the row is deleted with the rest of the server's data.
+twice; the row is deleted with the rest of the server's data. The one-time `/voice` suggestion
+after a member's first read is remembered per member in `user_retention_nudge` (user ID, hint
+name, time shown) and is removed by `/privacy erase`.
 
 # Supabase mirror erasure
 

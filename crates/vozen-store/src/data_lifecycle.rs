@@ -110,6 +110,7 @@ pub const USER_ERASE_TABLES: &[&str] = &[
     "vote_reward",
     "translation_preference",
     "translation_user_daily_usage",
+    "user_retention_nudge",
 ];
 
 /// Reviewed key semantics for the privacy tombstone shared by SQLite and the Postgres mirror.
@@ -161,6 +162,7 @@ pub const USER_ERASE_SPECS: &[PrivacyPurgeSpec] = &[
     purge_spec!("translation_user_daily_usage", PrivacyPurgeKey::UserId),
     purge_spec!("kofi_supporter", PrivacyPurgeKey::DiscordId),
     purge_spec!("gcloud_usage", PrivacyPurgeKey::GcloudPersonalKey),
+    purge_spec!("user_retention_nudge", PrivacyPurgeKey::UserId),
 ];
 
 pub const GUILD_PURGE_SPECS: &[PrivacyPurgeSpec] = &[

@@ -3927,6 +3927,8 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
             if let Ok(mut speakers) = self.last_speakers.lock() {
                 speakers.insert(facts.guild_id.clone(), facts.author_id.clone());
             }
+            self.post_voice_invite(&context, &message, facts.author_is_bot)
+                .await;
             let (streak_announce, locale, tts_channel_id, vote_promos) = self
                 .store
                 .lock()
@@ -4452,6 +4454,58 @@ impl CoreVoiceGatewaySink {
             .await
         {
             eprintln!("[retention] session close hint send failed: {error}");
+        }
+    }
+
+    /// R8: after a member's first read in a server, one reply suggesting `/voice`. Off unless
+    /// `VOZEN_VOICE_INVITE_ENABLED=true`; never a DM and never a mention.
+    async fn post_voice_invite(
+        &self,
+        context: &Context,
+        message: &serenity::model::channel::Message,
+        author_is_bot: bool,
+    ) {
+        let enabled = crate::retention_settings::current().voice_invite;
+        let Some(guild_id) = message.guild_id.filter(|_| enabled) else {
+            return;
+        };
+        let claimed = match self.store.lock() {
+            Ok(store) => crate::retention_nudges::claim_voice_invite(
+                &store,
+                &guild_id.get().to_string(),
+                &message.author.id.get().to_string(),
+                &message.channel_id.get().to_string(),
+                author_is_bot,
+                enabled,
+                system_now_ms(),
+            ),
+            Err(_) => return,
+        };
+        let hint = match claimed {
+            Ok(Some(hint)) => hint,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("[retention] voice invite failed: {error}");
+                return;
+            }
+        };
+        let Some(content) = self.localizer.as_ref().and_then(|localizer| {
+            localizer.render_key(hint.key, Some(&hint.locale), None, &BTreeMap::new())
+        }) else {
+            return;
+        };
+        if let Err(error) = message
+            .channel_id
+            .send_message(
+                &context.http,
+                CreateMessage::new()
+                    .content(content)
+                    .reference_message(message)
+                    .allowed_mentions(no_mentions().replied_user(false)),
+            )
+            .await
+        {
+            eprintln!("[retention] voice invite send failed: {error}");
         }
     }
 

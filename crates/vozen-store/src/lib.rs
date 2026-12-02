@@ -92,7 +92,7 @@ pub use pronunciation::{
     AddPronunciationResult, SERVER_PRON_LIMIT, SERVER_PRON_LIMIT_PREMIUM, USER_PRON_LIMIT_FREE,
     USER_PRON_LIMIT_PREMIUM,
 };
-pub use retention_nudge::SESSION_CLOSE_HINT;
+pub use retention_nudge::{SESSION_CLOSE_HINT, VOICE_INVITE};
 pub use runtime_batch::{RuntimeBatchBuffer, RuntimeBatchEvent};
 pub use runtime_outbox::{
     MAX_RUNTIME_OUTBOX_PAYLOAD_BYTES, RuntimeOutboxBatch, RuntimeOutboxEnqueue,

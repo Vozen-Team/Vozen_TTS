@@ -336,6 +336,11 @@
       "type": "table",
       "name": "guild_retention_nudge",
       "sql": "CREATE TABLE guild_retention_nudge (\n        guild_id TEXT NOT NULL,\n        nudge    TEXT NOT NULL,\n        shown_at INTEGER NOT NULL,\n        PRIMARY KEY (guild_id, nudge)\n      )"
+    },
+    {
+      "type": "table",
+      "name": "user_retention_nudge",
+      "sql": "CREATE TABLE user_retention_nudge (\n        user_id  TEXT NOT NULL,\n        nudge    TEXT NOT NULL,\n        shown_at INTEGER NOT NULL,\n        PRIMARY KEY (user_id, nudge)\n      )"
     }
   ]
 }

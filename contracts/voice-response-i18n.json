@@ -592,7 +592,8 @@
     "wizard.autojoinMainNote",
     "wizard.quietPresetNote",
     "retention.sessionCloseAutojoin",
-    "retention.sessionCloseJoin"
+    "retention.sessionCloseJoin",
+    "retention.voiceInvite"
   ],
   "messages": {
     "en": {
@@ -1148,7 +1149,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "pt": {
       "speak.emptyMessage": "Essa mensagem não tem texto para ler em voz alta.",
@@ -1703,7 +1705,8 @@
       "wizard.autojoinMainNote": "Entrada automática: o Vozen entra na tua chamada quando escreves no chat de leitura; para a desligar, usa o botão abaixo agora ou, mais tarde, Mais opções em /setup.",
       "wizard.quietPresetNote": "Os anúncios ficam silenciados neste servidor: sem saudações, nomes de quem escreve, avisos de streak ou promoções; podes mudar isto em Mais opções.",
       "retention.sessionCloseAutojoin": "O Vozen saiu da chamada. Para o trazer de volta, basta entrares numa chamada e escreveres neste chat.",
-      "retention.sessionCloseJoin": "O Vozen saiu da chamada. Para o trazer de volta, entra numa chamada e usa /join."
+      "retention.sessionCloseJoin": "O Vozen saiu da chamada. Para o trazer de volta, entra numa chamada e usa /join.",
+      "retention.voiceInvite": "Dica: podes escolher a tua própria voz e velocidade com /voice."
     },
     "es": {
       "speak.emptyMessage": "Ese mensaje no tiene texto para leer en voz alta.",
@@ -2258,7 +2261,8 @@
       "wizard.autojoinMainNote": "Entrada automática: Vozen entra en tu llamada cuando escribes en el chat de lectura; para desactivarla, usa el botón de abajo ahora o, más tarde, Más opciones en /setup.",
       "wizard.quietPresetNote": "Los anuncios quedan silenciados en este servidor: sin saludos, nombres de quienes escriben, avisos de racha ni promociones; puedes cambiarlo en Más opciones.",
       "retention.sessionCloseAutojoin": "Vozen salió de la llamada. Para traerlo de vuelta, solo entra en una llamada y escribe en este chat.",
-      "retention.sessionCloseJoin": "Vozen salió de la llamada. Para traerlo de vuelta, entra en una llamada y usa /join."
+      "retention.sessionCloseJoin": "Vozen salió de la llamada. Para traerlo de vuelta, entra en una llamada y usa /join.",
+      "retention.voiceInvite": "Consejo: puedes elegir tu propia voz y velocidad con /voice."
     },
     "fr": {
       "speak.emptyMessage": "Ce message n'a pas de texte à lire à voix haute.",
@@ -2813,7 +2817,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "de": {
       "speak.emptyMessage": "Diese Nachricht hat keinen Text zum Vorlesen.",
@@ -3368,7 +3373,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "nl": {
       "speak.emptyMessage": "Dat bericht heeft geen tekst om hardop voor te lezen.",
@@ -3923,7 +3929,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "pl": {
       "speak.emptyMessage": "Ta wiadomość nie ma tekstu do przeczytania na głos.",
@@ -4478,7 +4485,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "tr": {
       "speak.emptyMessage": "Bu mesajda sesli okunacak metin yok.",
@@ -5033,7 +5041,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "cs": {
       "speak.emptyMessage": "Tato zpráva nemá žádný text ke čtení nahlas.",
@@ -5588,7 +5597,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "sv": {
       "speak.emptyMessage": "Det meddelandet har ingen text att läsa upp.",
@@ -6143,7 +6153,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "fi": {
       "speak.emptyMessage": "Tuossa viestissä ei ole ääneen luettavaa tekstiä.",
@@ -6698,7 +6709,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "da": {
       "speak.emptyMessage": "Den besked har ingen tekst at læse højt.",
@@ -7253,7 +7265,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ro": {
       "speak.emptyMessage": "Acel mesaj nu are text de citit cu voce tare.",
@@ -7808,7 +7821,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "hu": {
       "speak.emptyMessage": "Ennek az üzenetnek nincs felolvasható szövege.",
@@ -8363,7 +8377,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "cy": {
       "speak.emptyMessage": "Does dim testun yn y neges yna i'w ddarllen yn uchel.",
@@ -8918,7 +8933,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "is": {
       "speak.emptyMessage": "Þessi skilaboð hafa engan texta til að lesa upphátt.",
@@ -9473,7 +9489,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "lb": {
       "speak.emptyMessage": "Dëse Message huet keen Text fir haart virzeliesen.",
@@ -10028,7 +10045,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "lv": {
       "speak.emptyMessage": "Šai ziņai nav teksta, ko nolasīt skaļi.",
@@ -10583,7 +10601,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "sk": {
       "speak.emptyMessage": "Táto správa nemá žiadny text na čítanie nahlas.",
@@ -11138,7 +11157,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "sl": {
       "speak.emptyMessage": "To sporočilo nima besedila za branje na glas.",
@@ -11693,7 +11713,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "sw": {
       "speak.emptyMessage": "Ujumbe huo hauna maandishi ya kusoma kwa sauti.",
@@ -12248,7 +12269,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "vi": {
       "speak.emptyMessage": "Tin nhắn đó không có văn bản để đọc to.",
@@ -12803,7 +12825,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ca": {
       "speak.emptyMessage": "Aquest missatge no té text per llegir en veu alta.",
@@ -13358,7 +13381,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "it": {
       "speak.emptyMessage": "Quel messaggio non ha testo da leggere ad alta voce.",
@@ -13913,7 +13937,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "el": {
       "speak.emptyMessage": "Αυτό το μήνυμα δεν έχει κείμενο για ανάγνωση δυνατά.",
@@ -14468,7 +14493,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ru": {
       "speak.emptyMessage": "В этом сообщении нет текста, который можно прочитать вслух.",
@@ -15023,7 +15049,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "uk": {
       "speak.emptyMessage": "У цьому повідомленні немає тексту для читання вголос.",
@@ -15578,7 +15605,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "kk": {
       "speak.emptyMessage": "Бұл хабарламада дауыстап оқитын мәтін жоқ.",
@@ -16133,7 +16161,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "sr": {
       "speak.emptyMessage": "Та порука нема текст за читање наглас.",
@@ -16688,7 +16717,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ar": {
       "speak.emptyMessage": "هذه الرسالة لا تحتوي على نص لقراءته بصوت عالٍ.",
@@ -17243,7 +17273,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "fa": {
       "speak.emptyMessage": "این پیام متنی برای خواندن با صدای بلند ندارد.",
@@ -17798,7 +17829,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ka": {
       "speak.emptyMessage": "ამ შეტყობინებას ხმამაღლა წასაკითხი ტექსტი არ აქვს.",
@@ -18353,7 +18385,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ne": {
       "speak.emptyMessage": "त्यो सन्देशमा ठूलो स्वरमा पढ्ने कुनै पाठ छैन।",
@@ -18908,7 +18941,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "zh": {
       "speak.emptyMessage": "那条消息没有可朗读的文字。",
@@ -19463,7 +19497,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     },
     "ja": {
       "speak.emptyMessage": "そのメッセージには読み上げるテキストがありません。",
@@ -20018,7 +20053,8 @@
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
       "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
       "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
-      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join.",
+      "retention.voiceInvite": "Tip: you can pick your own voice and speed with /voice."
     }
   }
 }
