@@ -268,6 +268,19 @@ impl SqliteStore {
         self.record_guild_activity(guild_id, now)
     }
 
+    /// When the server first heard a read, if it ever did.
+    pub fn guild_first_value_at(&self, guild_id: &str) -> Result<Option<i64>, StoreError> {
+        self.connection()
+            .query_row(
+                "SELECT first_value_at FROM guild_growth_lifecycle WHERE guild_id = ?1",
+                [guild_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(StoreError::from)
+    }
+
     /// Whether the server ever completed setup or heard a first read.
     pub fn guild_ever_activated(&self, guild_id: &str) -> Result<bool, StoreError> {
         self.connection()

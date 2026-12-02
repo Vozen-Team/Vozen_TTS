@@ -4387,6 +4387,12 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
         let Some(guild_id) = new.guild_id.map(|id| id.get().to_string()) else {
             return Ok(());
         };
+        if new.channel_id.is_none()
+            && self.gateway_state.bot_user_id().as_deref()
+                == Some(new.user_id.get().to_string().as_str())
+        {
+            self.post_session_close_hint(&context, &guild_id).await;
+        }
         if let Some(bot_channel_id) = self.gateway_state.bot_voice_channel_id(&guild_id) {
             self.greet_joining_member(&context, old.as_ref(), &new, &bot_channel_id)
                 .await;
@@ -4402,6 +4408,53 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
 }
 
 impl CoreVoiceGatewaySink {
+    /// R6: when Vozen leaves the call during a server's first session, one line in the reading
+    /// chat on how to bring it back. Off unless `VOZEN_SESSION_CLOSE_HINT_ENABLED=true`.
+    async fn post_session_close_hint(&self, context: &Context, guild_id: &str) {
+        let enabled = crate::retention_settings::current().session_close_hint;
+        if !enabled {
+            return;
+        }
+        let claimed = match self.store.lock() {
+            Ok(store) => crate::retention_nudges::claim_session_close_hint(
+                &store,
+                guild_id,
+                enabled,
+                system_now_ms(),
+            ),
+            Err(_) => return,
+        };
+        let hint = match claimed {
+            Ok(Some(hint)) => hint,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("[retention] session close hint failed: {error}");
+                return;
+            }
+        };
+        let (Some(localizer), Ok(channel_id)) =
+            (self.localizer.as_ref(), hint.channel_id.parse::<u64>())
+        else {
+            return;
+        };
+        let Some(content) =
+            localizer.render_key(hint.key, Some(&hint.locale), None, &BTreeMap::new())
+        else {
+            return;
+        };
+        if let Err(error) = ChannelId::new(channel_id)
+            .send_message(
+                &context.http,
+                CreateMessage::new()
+                    .content(content)
+                    .allowed_mentions(no_mentions()),
+            )
+            .await
+        {
+            eprintln!("[retention] session close hint send failed: {error}");
+        }
+    }
+
     async fn handle_speak_context(
         &self,
         context: &Context,

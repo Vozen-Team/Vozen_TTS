@@ -40,6 +40,7 @@ mod premium_code;
 mod processing_block;
 pub use giveaway::{Giveaway, GiveawayAction, GiveawayAward, GiveawayClick};
 mod pronunciation;
+mod retention_nudge;
 mod runtime_batch;
 mod runtime_outbox;
 mod stripe;
@@ -91,6 +92,7 @@ pub use pronunciation::{
     AddPronunciationResult, SERVER_PRON_LIMIT, SERVER_PRON_LIMIT_PREMIUM, USER_PRON_LIMIT_FREE,
     USER_PRON_LIMIT_PREMIUM,
 };
+pub use retention_nudge::SESSION_CLOSE_HINT;
 pub use runtime_batch::{RuntimeBatchBuffer, RuntimeBatchEvent};
 pub use runtime_outbox::{
     MAX_RUNTIME_OUTBOX_PAYLOAD_BYTES, RuntimeOutboxBatch, RuntimeOutboxEnqueue,

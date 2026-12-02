@@ -331,6 +331,11 @@
       "type": "table",
       "name": "experiment_daily_metric",
       "sql": "CREATE TABLE experiment_daily_metric (\n        day        TEXT NOT NULL,\n        experiment TEXT NOT NULL,\n        variant    TEXT NOT NULL,\n        event      TEXT NOT NULL,\n        value      INTEGER NOT NULL DEFAULT 0,\n        PRIMARY KEY (day, experiment, variant, event)\n      )"
+    },
+    {
+      "type": "table",
+      "name": "guild_retention_nudge",
+      "sql": "CREATE TABLE guild_retention_nudge (\n        guild_id TEXT NOT NULL,\n        nudge    TEXT NOT NULL,\n        shown_at INTEGER NOT NULL,\n        PRIMARY KEY (guild_id, nudge)\n      )"
     }
   ]
 }

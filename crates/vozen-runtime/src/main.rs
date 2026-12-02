@@ -62,6 +62,9 @@ mod privacy_sink;
 mod processing_block_filter;
 mod pronunciation_sink;
 mod redeem_sink;
+// Only the voice runtime posts these hints; the plain build keeps the decision for its tests.
+#[cfg_attr(not(feature = "voice-driver"), allow(dead_code))]
+mod retention_nudges;
 mod retention_settings;
 mod runtime_mode;
 mod server_stats_sink;

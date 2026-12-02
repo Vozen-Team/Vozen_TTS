@@ -590,7 +590,9 @@
     "stt.voiceNotice",
     "stt.voiceStatus",
     "wizard.autojoinMainNote",
-    "wizard.quietPresetNote"
+    "wizard.quietPresetNote",
+    "retention.sessionCloseAutojoin",
+    "retention.sessionCloseJoin"
   ],
   "messages": {
     "en": {
@@ -1144,7 +1146,9 @@
       "stt.voiceNotice": "Live transcription is on in this call. Only people who consent with the button in the text chat are transcribed.",
       "stt.voiceStatus": "🔴 Live transcription ON (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "pt": {
       "speak.emptyMessage": "Essa mensagem não tem texto para ler em voz alta.",
@@ -1697,7 +1701,9 @@
       "stt.voiceNotice": "A transcrição ao vivo está ligada nesta chamada. Só é transcrito quem consentir no botão do chat de texto.",
       "stt.voiceStatus": "🔴 Transcrição ao vivo LIGADA (Vozen)",
       "wizard.autojoinMainNote": "Entrada automática: o Vozen entra na tua chamada quando escreves no chat de leitura; para a desligar, usa o botão abaixo agora ou, mais tarde, Mais opções em /setup.",
-      "wizard.quietPresetNote": "Os anúncios ficam silenciados neste servidor: sem saudações, nomes de quem escreve, avisos de streak ou promoções; podes mudar isto em Mais opções."
+      "wizard.quietPresetNote": "Os anúncios ficam silenciados neste servidor: sem saudações, nomes de quem escreve, avisos de streak ou promoções; podes mudar isto em Mais opções.",
+      "retention.sessionCloseAutojoin": "O Vozen saiu da chamada. Para o trazer de volta, basta entrares numa chamada e escreveres neste chat.",
+      "retention.sessionCloseJoin": "O Vozen saiu da chamada. Para o trazer de volta, entra numa chamada e usa /join."
     },
     "es": {
       "speak.emptyMessage": "Ese mensaje no tiene texto para leer en voz alta.",
@@ -2250,7 +2256,9 @@
       "stt.voiceNotice": "La transcripción en vivo está activada en esta llamada. Solo se transcribe a quien consienta con el botón del chat de texto.",
       "stt.voiceStatus": "🔴 Transcripción en vivo ACTIVADA (Vozen)",
       "wizard.autojoinMainNote": "Entrada automática: Vozen entra en tu llamada cuando escribes en el chat de lectura; para desactivarla, usa el botón de abajo ahora o, más tarde, Más opciones en /setup.",
-      "wizard.quietPresetNote": "Los anuncios quedan silenciados en este servidor: sin saludos, nombres de quienes escriben, avisos de racha ni promociones; puedes cambiarlo en Más opciones."
+      "wizard.quietPresetNote": "Los anuncios quedan silenciados en este servidor: sin saludos, nombres de quienes escriben, avisos de racha ni promociones; puedes cambiarlo en Más opciones.",
+      "retention.sessionCloseAutojoin": "Vozen salió de la llamada. Para traerlo de vuelta, solo entra en una llamada y escribe en este chat.",
+      "retention.sessionCloseJoin": "Vozen salió de la llamada. Para traerlo de vuelta, entra en una llamada y usa /join."
     },
     "fr": {
       "speak.emptyMessage": "Ce message n'a pas de texte à lire à voix haute.",
@@ -2803,7 +2811,9 @@
       "stt.voiceNotice": "La transcription en direct est activée dans cet appel. Seules les personnes qui consentent avec le bouton du salon textuel sont transcrites.",
       "stt.voiceStatus": "🔴 Transcription en direct ACTIVÉE (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "de": {
       "speak.emptyMessage": "Diese Nachricht hat keinen Text zum Vorlesen.",
@@ -3356,7 +3366,9 @@
       "stt.voiceNotice": "Die Live-Transkription ist in diesem Anruf an. Transkribiert wird nur, wer mit dem Button im Textkanal zustimmt.",
       "stt.voiceStatus": "🔴 Live-Transkription AN (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "nl": {
       "speak.emptyMessage": "Dat bericht heeft geen tekst om hardop voor te lezen.",
@@ -3909,7 +3921,9 @@
       "stt.voiceNotice": "Live transcriptie staat aan in dit gesprek. Alleen wie toestemming geeft met de knop in de tekstchat, wordt getranscribeerd.",
       "stt.voiceStatus": "🔴 Live transcriptie AAN (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "pl": {
       "speak.emptyMessage": "Ta wiadomość nie ma tekstu do przeczytania na głos.",
@@ -4462,7 +4476,9 @@
       "stt.voiceNotice": "W tej rozmowie włączona jest transkrypcja na żywo. Transkrybowane są tylko osoby, które wyrażą zgodę przyciskiem na czacie tekstowym.",
       "stt.voiceStatus": "🔴 Transkrypcja na żywo WŁĄCZONA (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "tr": {
       "speak.emptyMessage": "Bu mesajda sesli okunacak metin yok.",
@@ -5015,7 +5031,9 @@
       "stt.voiceNotice": "Bu görüşmede canlı transkripsiyon açık. Yalnızca metin sohbetindeki düğmeyle onay verenler transkript edilir.",
       "stt.voiceStatus": "🔴 Canlı transkripsiyon AÇIK (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "cs": {
       "speak.emptyMessage": "Tato zpráva nemá žádný text ke čtení nahlas.",
@@ -5568,7 +5586,9 @@
       "stt.voiceNotice": "V tomto hovoru je zapnutý živý přepis. Přepisují se jen lidé, kteří souhlasí tlačítkem v textovém chatu.",
       "stt.voiceStatus": "🔴 Živý přepis ZAPNUTÝ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "sv": {
       "speak.emptyMessage": "Det meddelandet har ingen text att läsa upp.",
@@ -6121,7 +6141,9 @@
       "stt.voiceNotice": "Livetranskribering är på i det här samtalet. Bara de som samtycker med knappen i textchatten transkriberas.",
       "stt.voiceStatus": "🔴 Livetranskribering PÅ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "fi": {
       "speak.emptyMessage": "Tuossa viestissä ei ole ääneen luettavaa tekstiä.",
@@ -6674,7 +6696,9 @@
       "stt.voiceNotice": "Live-transkriptio on päällä tässä puhelussa. Vain tekstikanavan painikkeella suostumuksen antaneet transkriboidaan.",
       "stt.voiceStatus": "🔴 Live-transkriptio PÄÄLLÄ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "da": {
       "speak.emptyMessage": "Den besked har ingen tekst at læse højt.",
@@ -7227,7 +7251,9 @@
       "stt.voiceNotice": "Live-transskription er slået til i dette opkald. Kun dem, der giver samtykke med knappen i tekstchatten, bliver transskriberet.",
       "stt.voiceStatus": "🔴 Live-transskription TIL (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ro": {
       "speak.emptyMessage": "Acel mesaj nu are text de citit cu voce tare.",
@@ -7780,7 +7806,9 @@
       "stt.voiceNotice": "Transcrierea în timp real este pornită în acest apel. Sunt transcriși doar cei care consimt prin butonul din chatul text.",
       "stt.voiceStatus": "🔴 Transcriere în timp real PORNITĂ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "hu": {
       "speak.emptyMessage": "Ennek az üzenetnek nincs felolvasható szövege.",
@@ -8333,7 +8361,9 @@
       "stt.voiceNotice": "Ebben a hívásban be van kapcsolva az élő átírás. Csak azokat írom át, akik a szöveges csatorna gombjával hozzájárulnak.",
       "stt.voiceStatus": "🔴 Élő átírás BE (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "cy": {
       "speak.emptyMessage": "Does dim testun yn y neges yna i'w ddarllen yn uchel.",
@@ -8886,7 +8916,9 @@
       "stt.voiceNotice": "Mae trawsgrifio byw ymlaen yn yr alwad hon. Dim ond pobl sy'n cydsynio gyda'r botwm yn y sgwrs destun sy'n cael eu trawsgrifio.",
       "stt.voiceStatus": "🔴 Trawsgrifio byw YMLAEN (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "is": {
       "speak.emptyMessage": "Þessi skilaboð hafa engan texta til að lesa upphátt.",
@@ -9439,7 +9471,9 @@
       "stt.voiceNotice": "Bein umritun er kveikt í þessu símtali. Aðeins þeir sem samþykkja með hnappinum í textaspjallinu eru umritaðir.",
       "stt.voiceStatus": "🔴 Bein umritun KVEIKT (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "lb": {
       "speak.emptyMessage": "Dëse Message huet keen Text fir haart virzeliesen.",
@@ -9992,7 +10026,9 @@
       "stt.voiceNotice": "D'Live-Transkriptioun ass an dësem Uruff un. Nëmme Leit, déi mam Knäppchen am Textchat zoustëmmen, ginn transkribéiert.",
       "stt.voiceStatus": "🔴 Live-Transkriptioun AN (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "lv": {
       "speak.emptyMessage": "Šai ziņai nav teksta, ko nolasīt skaļi.",
@@ -10545,7 +10581,9 @@
       "stt.voiceNotice": "Šajā zvanā ir ieslēgta tiešā transkripcija. Tiek transkribēti tikai tie, kas piekrīt ar pogu teksta tērzēšanā.",
       "stt.voiceStatus": "🔴 Tiešā transkripcija IESLĒGTA (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "sk": {
       "speak.emptyMessage": "Táto správa nemá žiadny text na čítanie nahlas.",
@@ -11098,7 +11136,9 @@
       "stt.voiceNotice": "V tomto hovore je zapnutý živý prepis. Prepisujú sa len ľudia, ktorí súhlasia tlačidlom v textovom chate.",
       "stt.voiceStatus": "🔴 Živý prepis ZAPNUTÝ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "sl": {
       "speak.emptyMessage": "To sporočilo nima besedila za branje na glas.",
@@ -11651,7 +11691,9 @@
       "stt.voiceNotice": "V tem klicu je vklopljeno prepisovanje v živo. Prepisani so samo tisti, ki privolijo z gumbom v besedilnem klepetu.",
       "stt.voiceStatus": "🔴 Prepisovanje v živo VKLOPLJENO (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "sw": {
       "speak.emptyMessage": "Ujumbe huo hauna maandishi ya kusoma kwa sauti.",
@@ -12204,7 +12246,9 @@
       "stt.voiceNotice": "Unukuzi wa moja kwa moja umewashwa katika simu hii. Ni wanaokubali kwa kitufe kwenye gumzo la maandishi pekee wanaonukuliwa.",
       "stt.voiceStatus": "🔴 Unukuzi wa moja kwa moja UMEWASHWA (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "vi": {
       "speak.emptyMessage": "Tin nhắn đó không có văn bản để đọc to.",
@@ -12757,7 +12801,9 @@
       "stt.voiceNotice": "Ghi lời thoại trực tiếp đang bật trong cuộc gọi này. Chỉ những người đồng ý bằng nút trong kênh văn bản mới được ghi lời thoại.",
       "stt.voiceStatus": "🔴 Ghi lời thoại trực tiếp BẬT (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ca": {
       "speak.emptyMessage": "Aquest missatge no té text per llegir en veu alta.",
@@ -13310,7 +13356,9 @@
       "stt.voiceNotice": "La transcripció en directe està activada en aquesta trucada. Només es transcriu qui hi consenti amb el botó del xat de text.",
       "stt.voiceStatus": "🔴 Transcripció en directe ACTIVADA (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "it": {
       "speak.emptyMessage": "Quel messaggio non ha testo da leggere ad alta voce.",
@@ -13863,7 +13911,9 @@
       "stt.voiceNotice": "La trascrizione dal vivo è attiva in questa chiamata. Viene trascritto solo chi acconsente con il pulsante nella chat testuale.",
       "stt.voiceStatus": "🔴 Trascrizione dal vivo ATTIVA (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "el": {
       "speak.emptyMessage": "Αυτό το μήνυμα δεν έχει κείμενο για ανάγνωση δυνατά.",
@@ -14416,7 +14466,9 @@
       "stt.voiceNotice": "Η ζωντανή μεταγραφή είναι ενεργή σε αυτή την κλήση. Μεταγράφονται μόνο όσοι συναινούν με το κουμπί στη συνομιλία κειμένου.",
       "stt.voiceStatus": "🔴 Ζωντανή μεταγραφή ΕΝΕΡΓΗ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ru": {
       "speak.emptyMessage": "В этом сообщении нет текста, который можно прочитать вслух.",
@@ -14969,7 +15021,9 @@
       "stt.voiceNotice": "В этом звонке включена транскрипция в реальном времени. Транскрибируются только те, кто дал согласие кнопкой в текстовом чате.",
       "stt.voiceStatus": "🔴 Транскрипция ВКЛЮЧЕНА (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "uk": {
       "speak.emptyMessage": "У цьому повідомленні немає тексту для читання вголос.",
@@ -15522,7 +15576,9 @@
       "stt.voiceNotice": "У цій розмові увімкнена транскрипція наживо. Транскрибуються лише ті, хто дав згоду кнопкою в текстовому чаті.",
       "stt.voiceStatus": "🔴 Транскрипція УВІМКНЕНА (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "kk": {
       "speak.emptyMessage": "Бұл хабарламада дауыстап оқитын мәтін жоқ.",
@@ -16075,7 +16131,9 @@
       "stt.voiceNotice": "Бұл қоңырауда тікелей транскрипция қосулы. Мәтіндік чаттағы түйме арқылы келісім бергендер ғана транскрипцияланады.",
       "stt.voiceStatus": "🔴 Тікелей транскрипция ҚОСУЛЫ (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "sr": {
       "speak.emptyMessage": "Та порука нема текст за читање наглас.",
@@ -16628,7 +16686,9 @@
       "stt.voiceNotice": "У овом позиву је укључена транскрипција уживо. Транскрибују се само они који пристану дугметом у текстуалном ћаскању.",
       "stt.voiceStatus": "🔴 Транскрипција уживо УКЉУЧЕНА (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ar": {
       "speak.emptyMessage": "هذه الرسالة لا تحتوي على نص لقراءته بصوت عالٍ.",
@@ -17181,7 +17241,9 @@
       "stt.voiceNotice": "النسخ النصي المباشر مُفعّل في هذه المكالمة. لا يُنسخ إلا من يوافق عبر الزر في الدردشة النصية.",
       "stt.voiceStatus": "🔴 النسخ النصي المباشر مُفعّل (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "fa": {
       "speak.emptyMessage": "این پیام متنی برای خواندن با صدای بلند ندارد.",
@@ -17734,7 +17796,9 @@
       "stt.voiceNotice": "رونویسی زنده در این تماس روشن است. فقط کسانی که با دکمهٔ گفت‌وگوی متنی رضایت بدهند رونویسی می‌شوند.",
       "stt.voiceStatus": "🔴 رونویسی زنده روشن است (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ka": {
       "speak.emptyMessage": "ამ შეტყობინებას ხმამაღლა წასაკითხი ტექსტი არ აქვს.",
@@ -18287,7 +18351,9 @@
       "stt.voiceNotice": "ამ ზარში ცოცხალი ტრანსკრიფცია ჩართულია. ტექსტად იწერებიან მხოლოდ ისინი, ვინც ტექსტურ ჩატში ღილაკით თანხმობას განაცხადებენ.",
       "stt.voiceStatus": "🔴 ცოცხალი ტრანსკრიფცია ჩართულია (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ne": {
       "speak.emptyMessage": "त्यो सन्देशमा ठूलो स्वरमा पढ्ने कुनै पाठ छैन।",
@@ -18840,7 +18906,9 @@
       "stt.voiceNotice": "यो कलमा लाइभ ट्रान्सक्रिप्सन सक्रिय छ। टेक्स्ट च्याटको बटनबाट सहमति दिनेहरू मात्र ट्रान्सक्राइब हुन्छन्।",
       "stt.voiceStatus": "🔴 लाइभ ट्रान्सक्रिप्सन सक्रिय (Vozen)",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "zh": {
       "speak.emptyMessage": "那条消息没有可朗读的文字。",
@@ -19393,7 +19461,9 @@
       "stt.voiceNotice": "本通话已开启实时转录。只有在文字频道中点击按钮表示同意的人才会被转录。",
       "stt.voiceStatus": "🔴 实时转录已开启（Vozen）",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     },
     "ja": {
       "speak.emptyMessage": "そのメッセージには読み上げるテキストがありません。",
@@ -19946,7 +20016,9 @@
       "stt.voiceNotice": "この通話ではライブ文字起こしがオンです。テキストチャットのボタンで同意した人だけが文字起こしされます。",
       "stt.voiceStatus": "🔴 ライブ文字起こし オン（Vozen）",
       "wizard.autojoinMainNote": "Join automatically: Vozen joins your call when you write in the reading chat; to turn it off, use the button below now or, later, More options in /setup.",
-      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options."
+      "wizard.quietPresetNote": "Announcements are muted for this server: no greetings, speaker names, streak posts or promotions; you can change it in More options.",
+      "retention.sessionCloseAutojoin": "Vozen left the call. To bring it back, just join a voice channel and write in this chat.",
+      "retention.sessionCloseJoin": "Vozen left the call. To bring it back, join a voice channel and use /join."
     }
   }
 }

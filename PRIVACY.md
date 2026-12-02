@@ -284,6 +284,9 @@ server ID. The assignment row (`guild_experiment`: server ID, experiment, varian
 timestamps) is deleted with the rest of the server's data. Results are daily totals per variant in
 `experiment_daily_metric` (day, experiment, variant, event, count) with no server, user or
 channel ID and no message text, so they survive that deletion.
+One-time hints (such as the line on how to bring Vozen back after a server's first session) are
+remembered in `guild_retention_nudge` (server ID, hint name, time shown) so they are never posted
+twice; the row is deleted with the rest of the server's data.
 
 # Supabase mirror erasure
 
