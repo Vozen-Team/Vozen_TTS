@@ -23,8 +23,8 @@ use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, GatewayState, VoiceResponseLocalizer,
 };
 use vozen_store::{
-    ExperimentVariant, GuildConfig, GuildConfigPatch, SETUP_AUTOJOIN_EXPERIMENT, SqliteStore,
-    StoreError,
+    ExperimentVariant, GuildConfig, GuildConfigPatch, QUIET_DEFAULT_EXPERIMENT,
+    SETUP_AUTOJOIN_EXPERIMENT, SqliteStore, StoreError,
 };
 
 use crate::retention_settings::RetentionSettings;
@@ -82,6 +82,8 @@ struct PendingSetup {
     options_open: bool,
     /// R5 test variant: the autojoin toggle sits on the chat screen, already on.
     autojoin_on_main: bool,
+    /// R9 test variant: quiet mode starts on and the chat screen says so.
+    quiet_preset: bool,
 }
 
 impl PendingSetup {
@@ -100,6 +102,7 @@ impl PendingSetup {
             page: SetupPage::Start,
             options_open: false,
             autojoin_on_main: false,
+            quiet_preset: false,
         }
     }
     fn permits(&self, guild: u64, user: u64, now: i64) -> bool {
@@ -144,31 +147,49 @@ impl PendingSetup {
     }
 }
 
-/// Experiment variant for a setup screen. Only a server that was never set up and never heard a
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SetupVariants {
+    autojoin: Option<ExperimentVariant>,
+    quiet: Option<ExperimentVariant>,
+}
+
+/// Experiment variants for a setup screen. Only a server that was never set up and never heard a
 /// read can be enrolled; reopening `/setup` on any other server keeps today's screen and its saved
-/// autojoin.
+/// settings. The two experiments split servers independently.
 fn setup_variants(
     store: &SqliteStore,
     guild_id: &str,
     config: &GuildConfig,
     settings: RetentionSettings,
     now: i64,
-) -> Result<Option<ExperimentVariant>, StoreError> {
+) -> Result<SetupVariants, StoreError> {
     if config.tts_channel_id.is_some() || store.guild_ever_activated(guild_id)? {
-        return Ok(None);
+        return Ok(SetupVariants::default());
     }
-    store.enroll_guild_experiment(
-        guild_id,
-        SETUP_AUTOJOIN_EXPERIMENT,
-        settings.setup_autojoin,
-        now,
-    )
+    Ok(SetupVariants {
+        autojoin: store.enroll_guild_experiment(
+            guild_id,
+            SETUP_AUTOJOIN_EXPERIMENT,
+            settings.setup_autojoin,
+            now,
+        )?,
+        quiet: store.enroll_guild_experiment(
+            guild_id,
+            QUIET_DEFAULT_EXPERIMENT,
+            settings.quiet_default,
+            now,
+        )?,
+    })
 }
 
-fn apply_setup_variants(session: &mut PendingSetup, autojoin: Option<ExperimentVariant>) {
-    if autojoin == Some(ExperimentVariant::Test) {
+fn apply_setup_variants(session: &mut PendingSetup, variants: SetupVariants) {
+    if variants.autojoin == Some(ExperimentVariant::Test) {
         session.autojoin = true;
         session.autojoin_on_main = true;
+    }
+    if variants.quiet == Some(ExperimentVariant::Test) {
+        session.quiet = true;
+        session.quiet_preset = true;
     }
 }
 
@@ -459,6 +480,16 @@ fn wizard_embed(session: &PendingSetup, localizer: &VoiceResponseLocalizer) -> C
             session.text(localizer, "wizard.autojoinMainNote")
         );
     }
+    if session.quiet_preset
+        && session.quiet
+        && !session.options_open
+        && session.page != SetupPage::Start
+    {
+        description = format!(
+            "{description}\n\n{}",
+            session.text(localizer, "wizard.quietPresetNote")
+        );
+    }
     let mut embed = CreateEmbed::new()
         .color(0x5865F2)
         .title(session.text(localizer, title))
@@ -600,13 +631,13 @@ impl SetupGatewaySink {
         let mut session = PendingSetup::new(guild_id.get(), user_id.get(), crate::system_now_ms());
         session.locale = locale.into();
         let guild_key = guild_id.get().to_string();
-        let (config, autojoin_variant) = {
+        let (config, variants) = {
             let store = self.store.lock().map_err(|_| text("error.generic"))?;
             let config = store
                 .guild_config(&guild_key)
                 .map_err(|_| text("error.generic"))?;
             // An experiment must never block setup: on a store error the server sees today's screen.
-            let variant = setup_variants(
+            let variants = setup_variants(
                 &store,
                 &guild_key,
                 &config,
@@ -615,12 +646,12 @@ impl SetupGatewaySink {
             )
             .unwrap_or_else(|error| {
                 eprintln!("[setup] experiment enrollment failed: {error}");
-                None
+                SetupVariants::default()
             });
-            (config, variant)
+            (config, variants)
         };
         session.autojoin = config.autojoin;
-        apply_setup_variants(&mut session, autojoin_variant);
+        apply_setup_variants(&mut session, variants);
         session.channel = config
             .tts_channel_id
             .and_then(|id| id.parse::<u64>().ok())
@@ -1770,13 +1801,86 @@ mod tests {
         }
     }
 
+    fn quiet_settings(quiet_default: vozen_store::ExperimentMode) -> RetentionSettings {
+        RetentionSettings {
+            setup_autojoin: vozen_store::ExperimentMode::Off,
+            quiet_default,
+            ..RetentionSettings::DEFAULT
+        }
+    }
+
     fn opened(store: &SqliteStore, guild: &str, settings: RetentionSettings) -> PendingSetup {
         let config = store.guild_config(guild).unwrap();
         let mut session = PendingSetup::new(guild.parse().unwrap(), 42, 100);
         session.autojoin = config.autojoin;
-        let variant = setup_variants(store, guild, &config, settings, 100).unwrap();
-        apply_setup_variants(&mut session, variant);
+        let variants = setup_variants(store, guild, &config, settings, 100).unwrap();
+        apply_setup_variants(&mut session, variants);
         session
+    }
+
+    #[test]
+    fn quiet_default_test_variant_only_applies_to_new_setups() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let test = quiet_settings(vozen_store::ExperimentMode::Force(ExperimentVariant::Test));
+        let store = experiment_store("7");
+        let mut session = opened(&store, "7", test);
+        assert!(session.quiet && session.quiet_preset);
+        assert!(!session.autojoin_on_main);
+        session.page = SetupPage::Existing;
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("Announcements are muted")
+        );
+        // The admin can still turn it off in More options before confirming.
+        session.options_open = true;
+        assert!(session.allows_action("quiet"));
+        let saved = store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(!saved.greet_on_join && !saved.streak_announce && !saved.xsaid);
+        assert!(!saved.vote_promos);
+
+        // Existing servers keep their greetings and streak posts, whatever the variant.
+        for guild in ["8", "9"] {
+            store
+                .update_guild_config(
+                    guild,
+                    GuildConfigPatch {
+                        tts_channel_id: Some(Some("55".into())),
+                        greet_on_join: Some(true),
+                        streak_announce: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        store.record_guild_first_value("9", 50).unwrap();
+        for guild in ["8", "9"] {
+            let session = opened(&store, guild, test);
+            assert!(!session.quiet && !session.quiet_preset, "{guild}");
+            let saved = store
+                .update_guild_config(guild, session.config_patch(ChannelId::new(66)))
+                .unwrap();
+            assert!(saved.greet_on_join && saved.streak_announce, "{guild}");
+        }
+        // The control variant and the default (off) leave a new server's announcements on.
+        let control = quiet_settings(vozen_store::ExperimentMode::Force(
+            ExperimentVariant::Control,
+        ));
+        let fresh = experiment_store("10");
+        assert!(!opened(&fresh, "10", control).quiet);
+        let fresh = experiment_store("11");
+        let session = opened(&fresh, "11", RetentionSettings::DEFAULT);
+        assert!(!session.quiet && !session.quiet_preset);
+        assert_eq!(
+            fresh
+                .guild_experiment_variant("11", QUIET_DEFAULT_EXPERIMENT)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
