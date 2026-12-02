@@ -562,7 +562,7 @@
         {
           "type": 1,
           "name": "speak-language",
-          "description": "Translate your messages before Vozen reads them (opt-in)",
+          "description": "Save a spoken translation preference (not used during playback)",
           "options": [
             {
               "autocomplete": true,
