@@ -84,6 +84,8 @@ struct PendingSetup {
     autojoin_on_main: bool,
     /// R9 test variant: quiet mode starts on and the chat screen says so.
     quiet_preset: bool,
+    /// The server was already in quiet mode when this setup opened.
+    quiet_saved: bool,
 }
 
 impl PendingSetup {
@@ -103,8 +105,17 @@ impl PendingSetup {
             options_open: false,
             autojoin_on_main: false,
             quiet_preset: false,
+            quiet_saved: false,
         }
     }
+    /// Starts the screens from what the server already saved. Quiet mode is shown as on when
+    /// both greetings and streak posts are off, which is what saving it writes.
+    fn apply_saved_config(&mut self, config: &GuildConfig) {
+        self.autojoin = config.autojoin;
+        self.quiet = !config.greet_on_join && !config.streak_announce;
+        self.quiet_saved = self.quiet;
+    }
+
     fn permits(&self, guild: u64, user: u64, now: i64) -> bool {
         self.guild_id == guild
             && self.user_id == user
@@ -134,14 +145,17 @@ impl PendingSetup {
     }
 
     fn config_patch(&self, channel_id: ChannelId) -> GuildConfigPatch {
+        // Only a change of the mute writes the four announcements: muting turns them off and
+        // unmuting a muted server turns them back on. Otherwise each keeps its own setting.
+        let announcements = (self.quiet != self.quiet_saved).then_some(!self.quiet);
         GuildConfigPatch {
             tts_channel_id: Some(Some(channel_id.to_string())),
             autoread: Some(true),
             autojoin: Some(self.autojoin),
-            xsaid: self.quiet.then_some(false),
-            greet_on_join: self.quiet.then_some(false),
-            streak_announce: self.quiet.then_some(false),
-            vote_promos: self.quiet.then_some(false),
+            xsaid: announcements,
+            greet_on_join: announcements,
+            streak_announce: announcements,
+            vote_promos: announcements,
             ..Default::default()
         }
     }
@@ -650,7 +664,7 @@ impl SetupGatewaySink {
             });
             (config, variants)
         };
-        session.autojoin = config.autojoin;
+        session.apply_saved_config(&config);
         apply_setup_variants(&mut session, variants);
         session.channel = config
             .tts_channel_id
@@ -1465,6 +1479,78 @@ mod tests {
     }
 
     #[test]
+    fn a_muted_server_sees_it_muted_and_can_unmute_it_in_a_later_setup() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut first = PendingSetup::new(7, 42, 100);
+        first.quiet = true;
+        store
+            .update_guild_config("7", first.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(crate::retention_nudges::is_quiet(
+            &store.guild_config("7").unwrap()
+        ));
+
+        let mut later = PendingSetup::new(7, 42, 200);
+        later.apply_saved_config(&store.guild_config("7").unwrap());
+        assert!(later.quiet, "the options screen shows the saved mute");
+        later.quiet = false;
+        store
+            .update_guild_config("7", later.config_patch(ChannelId::new(77)))
+            .unwrap();
+        let unmuted = store.guild_config("7").unwrap();
+        assert!(
+            unmuted.xsaid
+                && unmuted.greet_on_join
+                && unmuted.streak_announce
+                && unmuted.vote_promos
+        );
+        assert!(!crate::retention_nudges::is_quiet(&unmuted));
+    }
+
+    #[test]
+    fn a_later_setup_keeps_a_single_announcement_switched_off_by_hand() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .update_guild_config(
+                "7",
+                GuildConfigPatch {
+                    greet_on_join: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut session = PendingSetup::new(7, 42, 100);
+        session.apply_saved_config(&store.guild_config("7").unwrap());
+        assert!(!session.quiet, "one switch off by hand is not quiet mode");
+        store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        let saved = store.guild_config("7").unwrap();
+        assert!(!saved.greet_on_join && saved.streak_announce && saved.xsaid);
+
+        // Greetings and streaks off by hand read as muted; leaving the mute as it is must not
+        // switch off the other two announcements.
+        store
+            .update_guild_config(
+                "7",
+                GuildConfigPatch {
+                    streak_announce: Some(false),
+                    vote_promos: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut again = PendingSetup::new(7, 42, 200);
+        again.apply_saved_config(&store.guild_config("7").unwrap());
+        assert!(again.quiet);
+        store
+            .update_guild_config("7", again.config_patch(ChannelId::new(77)))
+            .unwrap();
+        let kept = store.guild_config("7").unwrap();
+        assert!(kept.xsaid && kept.vote_promos && !kept.greet_on_join && !kept.streak_announce);
+    }
+
+    #[test]
     fn confirmed_setup_offers_audio_check_without_reapplying_settings() {
         let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
         let mut session = PendingSetup::new(7, 42, 100);
@@ -1876,7 +1962,7 @@ mod tests {
     fn opened(store: &SqliteStore, guild: &str, settings: RetentionSettings) -> PendingSetup {
         let config = store.guild_config(guild).unwrap();
         let mut session = PendingSetup::new(guild.parse().unwrap(), 42, 100);
-        session.autojoin = config.autojoin;
+        session.apply_saved_config(&config);
         let variants = setup_variants(store, guild, &config, settings, 100).unwrap();
         apply_setup_variants(&mut session, variants);
         session
