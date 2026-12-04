@@ -743,7 +743,7 @@ fn rate_limited(state: &DashboardState, headers: &HeaderMap) -> bool {
     entry.count > DASHBOARD_RATE_MAX
 }
 
-fn valid_discord_id(id: &str) -> bool {
+pub(crate) fn valid_discord_id(id: &str) -> bool {
     (17..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 fn error(status: StatusCode, code: &'static str, state: &DashboardState) -> Response {

@@ -3228,10 +3228,19 @@ fn build_http_router(
     });
     let account = if config.browser_api_enabled {
         let verifier = web_identity.clone().ok_or(RuntimeError::MissingClientId)?;
+        let client_id = config
+            .client_id
+            .clone()
+            .ok_or(RuntimeError::MissingClientId)?;
+        // A shared Premium pass can cover servers managed through any Vozen product.
+        let seat_authorizer =
+            DiscordDashboardAuthorizer::production_with_client_ids([client_id], |_| true)
+                .map_err(|_| RuntimeError::OAuthClient)?;
         Some(AccountApiConfig {
             origin: config.origin.clone(),
             store: store.clone(),
             identity_verifier: verifier,
+            seat_authorizer: Arc::new(seat_authorizer),
             now: now.clone(),
             // Guild names are sourced only from the current gateway process; a missing cache
             // entry stays `null` rather than causing an outbound lookup or leaking old data.
