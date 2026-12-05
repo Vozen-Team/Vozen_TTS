@@ -966,7 +966,7 @@
         {
           "type": 1,
           "name": "effect",
-          "description": "Apply a voice effect to your messages (💎 = Premium)",
+          "description": "Apply a voice effect to your messages (💎: personal Plus or server Premium)",
           "options": [
             {
               "type": 3,
@@ -1009,7 +1009,7 @@
                 }
               ],
               "name": "effect",
-              "description": "Voice effect (none = clean; 💎 needs Premium)",
+              "description": "Voice effect (None restores normal voice; 💎: personal Plus or server Premium)",
               "required": true
             }
           ]
