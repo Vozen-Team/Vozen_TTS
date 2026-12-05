@@ -26,6 +26,16 @@ use crate::{
     MessageSpeechPipeline, VoiceDataCache, VoiceDestination, admit_discord_message_with_data,
 };
 
+fn wrong_call_metric(reason: vozen_core::WrongCallReason) -> OperationalMetric {
+    use vozen_core::WrongCallReason as Reason;
+    match reason {
+        Reason::AuthorNotInCall => OperationalMetric::ReadWrongCallAuthorOut,
+        Reason::BotNotInCall => OperationalMetric::ReadWrongCallBotOut,
+        Reason::DifferentCalls => OperationalMetric::ReadWrongCallDifferentCall,
+        Reason::RoleCacheMissing => OperationalMetric::ReadWrongCallRoleCache,
+    }
+}
+
 /// Per-message values which are never persisted. `facts` must come from the same Discord event
 /// as `raw`; in particular, role and voice membership are not permitted to be reconstructed from
 /// stale database values.
@@ -216,7 +226,18 @@ where
     P: CommandVoicePlayback,
 {
     pub async fn execute(&self, invocation: MessageVoiceInvocation<'_>) -> MessageVoiceOutcome {
+        // Computed from the same event facts as the admission; recorded only on a wrong-call
+        // denial, alongside the unchanged `read_wrong_call` total.
+        let wrong_call = vozen_core::classify_wrong_call(
+            invocation.facts.author_is_bot,
+            invocation.facts.author_voice_channel_id,
+            invocation.facts.bot_voice_channel_id,
+            invocation.facts.autojoined_for_author,
+        );
         let outcome = self.execute_inner(invocation).await;
+        if outcome == MessageVoiceOutcome::Denied(MessageSpeechDenial::NotInSameVoice) {
+            self.record_metric(wrong_call_metric(wrong_call));
+        }
         use vozen_core::MessageSpeechDenial as Denial;
         let metric = match &outcome {
             MessageVoiceOutcome::Denied(reason) => match reason {
@@ -777,6 +798,64 @@ mod tests {
             MessageVoiceOutcome::Denied(MessageSpeechDenial::NotInSameVoice)
         );
         assert_eq!(service.synthesizer.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn wrong_call_denials_record_one_reason_each_and_keep_the_total() {
+        let store = configured_store();
+        let service = MessageVoiceService::new(
+            store.clone(),
+            FakeSynthesizer::default(),
+            FakePlayback {
+                reserve: true,
+                enqueued: AtomicUsize::new(0),
+            },
+            settings(),
+            Arc::new(|| 0),
+        );
+        let denied = MessageVoiceOutcome::Denied(MessageSpeechDenial::NotInSameVoice);
+
+        // Author out of every call.
+        assert_eq!(service.execute(invocation(None)).await, denied);
+        // Vozen out of every call.
+        let mut bot_out = invocation(Some("voice"));
+        bot_out.facts.bot_voice_channel_id = None;
+        assert_eq!(service.execute(bot_out).await, denied);
+        // Different calls, twice.
+        assert_eq!(service.execute(invocation(Some("other"))).await, denied);
+        assert_eq!(service.execute(invocation(Some("other"))).await, denied);
+        // Same call, but a role policy and no member cache entry.
+        store
+            .lock()
+            .expect("store")
+            .update_guild_config(
+                "guild",
+                GuildConfigPatch {
+                    priority_role_id: Some(Some("priority".into())),
+                    ..GuildConfigPatch::default()
+                },
+            )
+            .expect("role policy");
+        let mut role_cache = invocation(Some("voice"));
+        role_cache.facts.member_role_ids = None;
+        assert_eq!(service.execute(role_cache).await, denied);
+        service.flush_telemetry();
+
+        let rows = store
+            .lock()
+            .expect("store")
+            .list_daily_operational_metrics(Some("1970-01-01"))
+            .expect("metrics");
+        let value = |metric| {
+            rows.iter()
+                .find(|row| row.metric == metric && row.provider == OperationalProvider::Internal)
+                .map_or(0, |row| row.value)
+        };
+        assert_eq!(value(OperationalMetric::ReadWrongCall), 5);
+        assert_eq!(value(OperationalMetric::ReadWrongCallAuthorOut), 1);
+        assert_eq!(value(OperationalMetric::ReadWrongCallBotOut), 1);
+        assert_eq!(value(OperationalMetric::ReadWrongCallDifferentCall), 2);
+        assert_eq!(value(OperationalMetric::ReadWrongCallRoleCache), 1);
     }
 
     #[tokio::test]

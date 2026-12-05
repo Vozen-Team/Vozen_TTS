@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use serenity::{
     builder::{
-        CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
+        CreateActionRow, CreateButton, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
+        CreateInteractionResponseMessage,
     },
     client::Context,
-    model::application::Interaction,
+    model::application::{ButtonStyle, Interaction},
 };
 use vozen_contracts::DiscordCommandCatalog;
 use vozen_discord::{
@@ -21,6 +22,7 @@ const BRAND_COLOR: u32 = 0x5865F2;
 pub struct HelpGatewaySink {
     support_url: String,
     localizer: VoiceResponseLocalizer,
+    check_reading: bool,
 }
 
 impl HelpGatewaySink {
@@ -29,7 +31,23 @@ impl HelpGatewaySink {
             support_url,
             localizer: VoiceResponseLocalizer::from_generated_contract()
                 .map_err(|_| GatewayEventDispatchError)?,
+            check_reading: crate::retention_settings::current().check_reading,
         })
+    }
+
+    /// R7: the "Check reading" button, only in a server and only with its switch on.
+    fn check_reading_row(&self, in_guild: bool, locale: &str) -> Option<CreateActionRow> {
+        if !self.check_reading || !in_guild {
+            return None;
+        }
+        let label =
+            self.localizer
+                .render_key("wizard.diagnose", Some(locale), None, &BTreeMap::new())?;
+        Some(CreateActionRow::Buttons(vec![
+            CreateButton::new(crate::reading_check::CHECK_READING_ID)
+                .style(ButtonStyle::Secondary)
+                .label(label),
+        ]))
     }
 
     fn message(
@@ -165,9 +183,12 @@ impl GatewayEventSink for HelpGatewaySink {
         {
             return Ok(());
         }
-        let response = CreateInteractionResponseMessage::new()
+        let mut response = CreateInteractionResponseMessage::new()
             .embeds(vec![self.response(&command)?])
             .ephemeral(true);
+        if let Some(row) = self.check_reading_row(command.guild_id.is_some(), &command.locale) {
+            response = response.components(vec![row]);
+        }
         command
             .create_response(&context, CreateInteractionResponse::Message(response))
             .await
@@ -193,5 +214,24 @@ mod tests {
     #[test]
     fn help_embed_uses_the_typescript_brand_blurple() {
         assert_eq!(BRAND_COLOR, 0x5865F2);
+    }
+
+    #[test]
+    fn check_reading_button_needs_the_switch_and_a_server() {
+        let mut sink = HelpGatewaySink::new("https://example.invalid".into()).unwrap();
+        assert!(!sink.check_reading, "off by default");
+        assert!(sink.check_reading_row(true, "en").is_none());
+        sink.check_reading = true;
+        assert!(sink.check_reading_row(false, "en").is_none());
+        let row = serde_json::to_value(sink.check_reading_row(true, "pt-BR").unwrap()).unwrap();
+        assert_eq!(
+            row["components"][0]["custom_id"],
+            crate::reading_check::CHECK_READING_ID
+        );
+        assert_eq!(row["components"][0]["label"], "Verificar leitura");
+        assert!(
+            !crate::reading_check::CHECK_READING_ID.starts_with("vozen:setup:"),
+            "a setup session must never receive it"
+        );
     }
 }

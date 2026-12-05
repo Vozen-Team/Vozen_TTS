@@ -61,7 +61,12 @@ mod premium_sink;
 mod privacy_sink;
 mod processing_block_filter;
 mod pronunciation_sink;
+mod reading_check;
 mod redeem_sink;
+// Only the voice runtime posts these hints; the plain build keeps the decision for its tests.
+#[cfg_attr(not(feature = "voice-driver"), allow(dead_code))]
+mod retention_nudges;
+mod retention_settings;
 mod runtime_mode;
 mod server_stats_sink;
 mod setup_wizard;
@@ -2467,6 +2472,8 @@ async fn run() -> Result<(), RuntimeError> {
         return run_image_smoke().await;
     }
     let config = RuntimeConfig::from_environment()?;
+    let retention = retention_settings::init_from_env();
+    eprintln!("[retention] switches: {retention:?}");
     // Share the same loopback guard as the Node supervisor. A Rust cutover must never silently
     // create a second gateway session with the same Discord token while Node is still alive.
     let _instance_guard = acquire_single_instance_lock()?;
