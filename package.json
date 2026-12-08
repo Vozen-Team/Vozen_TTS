@@ -27,7 +27,7 @@
     "html-minifier-terser": "^7.2.0",
     "parse5": "^8.0.1",
     "prettier": "^3.9.4",
-    "terser": "^5.48.0",
+    "terser": "^5.51.4",
     "vitest": "^5.0.5"
   },
   "//scripts-policy": "Static-site tooling is installed with npm ci --ignore-scripts; no native Discord bot dependencies are part of this Rust runtime repository."
