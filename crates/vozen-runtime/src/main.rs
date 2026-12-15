@@ -144,10 +144,14 @@ const DISCORD_COMMAND_CONTRACT: &str = include_str!("../../../contracts/discord-
 // tests in the portable build as well.
 #[allow(dead_code)]
 const GTTS_SYNTHETIC_LOCALES: &[&str] = &[
-    "ar_JO", "ca_ES", "cs_CZ", "cy_GB", "da_DK", "de_DE", "el_GR", "en_GB", "en_US", "es_ES",
-    "es_MX", "fa_IR", "fi_FI", "fr_FR", "hu_HU", "is_IS", "it_IT", "ja_JP", "ka_GE", "kk_KZ",
-    "lb_LU", "lv_LV", "ne_NP", "nl_BE", "nl_NL", "no_NO", "pl_PL", "pt_BR", "pt_PT", "ro_RO",
-    "ru_RU", "sk_SK", "sl_SI", "sr_RS", "sv_SE", "sw_CD", "tr_TR", "uk_UA", "vi_VN", "zh_CN",
+    "af_ZA", "am_ET", "ar_JO", "bg_BG", "bn_BD", "bs_BA", "ca_ES", "cs_CZ", "cy_GB", "da_DK",
+    "de_DE", "el_GR", "en_GB", "en_US", "es_ES", "es_MX", "et_EE", "eu_ES", "fa_IR", "fi_FI",
+    "fr_FR", "gl_ES", "gu_IN", "ha_NG", "he_IL", "hi_IN", "hr_HR", "hu_HU", "id_ID", "is_IS",
+    "it_IT", "ja_JP", "jv_ID", "ka_GE", "kk_KZ", "km_KH", "kn_IN", "ko_KR", "la_VA", "lb_LU",
+    "lt_LT", "lv_LV", "ml_IN", "mr_IN", "ms_MY", "my_MM", "ne_NP", "nl_BE", "nl_NL", "no_NO",
+    "pa_IN", "pl_PL", "pt_BR", "pt_PT", "ro_RO", "ru_RU", "si_LK", "sk_SK", "sl_SI", "sq_AL",
+    "sr_RS", "su_ID", "sv_SE", "sw_CD", "ta_IN", "te_IN", "th_TH", "tl_PH", "tr_TR", "uk_UA",
+    "ur_PK", "vi_VN", "yue_HK", "zh_CN",
 ];
 
 struct RuntimeConfig {
@@ -4145,6 +4149,14 @@ mod tests {
             SynthesisEngine::Default,
         );
         assert_eq!(models.len(), GTTS_SYNTHETIC_LOCALES.len());
+        let locales = models
+            .iter()
+            .map(|m| m.split('_').next().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(locales.len(), 70); // 65 gTTS languages plus five existing extras
+        for code in "af am bg bn bs et eu gl gu ha he hi hr id jv km kn ko la lt ml mr ms my pa si sq su ta te th tl ur yue".split_whitespace() {
+            assert!(locales.contains(code), "{code}");
+        }
         assert!(models.iter().any(|model| model == "pt_PT-google-medium"));
         assert!(models.iter().any(|model| model == "de_DE-google-medium"));
         assert_eq!(

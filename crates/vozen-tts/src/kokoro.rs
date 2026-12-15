@@ -68,6 +68,10 @@ pub fn kokoro_voice_for_model(model: &str) -> Option<KokoroVoice> {
             lang: "ja",
             voice: "jf_alpha",
         }),
+        "zh" => Some(KokoroVoice {
+            lang: "cmn",
+            voice: "zf_xiaobei",
+        }),
         _ => None,
     }
 }
@@ -526,7 +530,11 @@ mod tests {
             kokoro_voice_for_model("pt_PT-tuga-medium").unwrap().lang,
             "pt-br"
         );
-        assert!(kokoro_voice_for_model("zh_CN-x-medium").is_none());
+        assert_eq!(
+            kokoro_voice_for_model("zh_CN-x-medium").unwrap().voice,
+            "zf_xiaobei"
+        );
+        assert!(kokoro_voice_for_model("yue_HK-google-medium").is_none());
     }
 
     #[test]

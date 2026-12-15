@@ -34,7 +34,7 @@ services:
       RUST_GCLOUD_CACHE_DIR: /data/audio-cache/rust-gcloud
       RUST_KOKORO_CACHE_DIR: /data/audio-cache/rust-kokoro
       KOKORO_CMD: /app/tools/kokoro-venv/bin/python /app/tools/kokoro_server.py
-      KOKORO_LANGS: en,es,fr,hi,it,pt,ja
+      KOKORO_LANGS: en,es,fr,hi,it,pt,ja,zh
       RUST_COMMANDS_STATE_PATH: /data/commands-state-rust.json
       # Public, privacy-safe status JSON consumed by https://vozen.org/status.
       PUBLIC_STATUS_ENABLED: 'true'

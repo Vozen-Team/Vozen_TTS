@@ -714,7 +714,7 @@ impl VoicePreferenceGatewaySink {
     ) -> Result<(), GatewayEventDispatchError> {
         let requested_locale = locale.as_deref().unwrap_or_default();
         if !requested_locale.is_empty()
-            && (requested_locale.len() != 2
+            && ((requested_locale.len() != 2 && requested_locale != "yue")
                 || !requested_locale
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase()))
