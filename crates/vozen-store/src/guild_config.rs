@@ -190,12 +190,27 @@ impl SqliteStore {
         if !tts_ready(&previous) && tts_ready(&config) {
             self.record_guild_setup_completed(guild_id, now_ms())?;
         }
+        if previous.autojoin && !config.autojoin {
+            crate::experiment::record_experiment_autojoin_off(
+                self.connection(),
+                guild_id,
+                now_ms(),
+            )?;
+        }
         Ok(config)
     }
 
     pub fn reset_guild_config(&self, guild_id: &str) -> Result<(), StoreError> {
+        let had_autojoin = self.guild_config(guild_id)?.autojoin;
         self.connection()
             .execute("DELETE FROM guild_config WHERE guild_id = ?1", [guild_id])?;
+        if had_autojoin && !GuildConfig::default().autojoin {
+            crate::experiment::record_experiment_autojoin_off(
+                self.connection(),
+                guild_id,
+                now_ms(),
+            )?;
+        }
         Ok(())
     }
 
@@ -275,7 +290,7 @@ fn tts_ready(config: &GuildConfig) -> bool {
     config.enabled && config.autoread && config.tts_channel_id.is_some()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().try_into().unwrap_or(i64::MAX))

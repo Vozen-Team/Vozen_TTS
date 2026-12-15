@@ -65,7 +65,8 @@ pub use game_wordle::{CellState, WordleEvent, WordleGame, WordleRow};
 pub use language_detection::detect_language;
 pub use message_guard::{CountGate, DuplicateTracker, is_repetition_spam, normalize_for_duplicate};
 pub use message_speech_policy::{
-    MessageSpeechDecision, MessageSpeechDenial, MessageSpeechInput, admit_message_speech,
+    MessageSpeechDecision, MessageSpeechDenial, MessageSpeechInput, WrongCallReason,
+    admit_message_speech, classify_wrong_call,
 };
 pub use play_queue::{
     MAX_ACCESSIBILITY_BURST, PlayQueue, PublicQueueItem, QueueEnqueueOptions, QueueSource,

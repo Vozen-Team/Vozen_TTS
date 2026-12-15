@@ -142,6 +142,49 @@ fn deny(reason: MessageSpeechDenial) -> MessageSpeechDecision {
     MessageSpeechDecision::Denied { reason }
 }
 
+/// Why a message ended as [`MessageSpeechDenial::NotInSameVoice`]. This is measurement only: it
+/// never changes an admission decision, and it uses only the call/membership facts which the
+/// policy above already compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongCallReason {
+    /// The author is in no voice channel at all (ordinary chat; usually harmless).
+    AuthorNotInCall,
+    /// The author is in a call but Vozen is in none (someone expects a read that cannot happen).
+    BotNotInCall,
+    /// The author and Vozen are in different calls.
+    DifferentCalls,
+    /// Both share the call, but a role policy needs a member cache entry that was unavailable.
+    RoleCacheMissing,
+}
+
+/// Classifies a `NotInSameVoice` denial with the same autojoin substitution as
+/// [`admit_message_speech`]. An absent author wins over an absent bot: a member outside every
+/// call cannot have expected Vozen to read, whatever the bot's own state.
+#[must_use]
+pub fn classify_wrong_call(
+    author_is_bot: bool,
+    author_voice_channel_id: Option<&str>,
+    bot_voice_channel_id: Option<&str>,
+    autojoined_for_author: bool,
+) -> WrongCallReason {
+    // `read_bots` messages skip the same-call comparison; their only same-call denial is the
+    // fail-closed role cache in `role_lane`.
+    if author_is_bot {
+        return WrongCallReason::RoleCacheMissing;
+    }
+    let bot_voice = if autojoined_for_author {
+        author_voice_channel_id
+    } else {
+        bot_voice_channel_id
+    };
+    match (author_voice_channel_id, bot_voice) {
+        (None, _) => WrongCallReason::AuthorNotInCall,
+        (Some(_), None) => WrongCallReason::BotNotInCall,
+        (Some(author), Some(bot)) if author != bot => WrongCallReason::DifferentCalls,
+        (Some(_), Some(_)) => WrongCallReason::RoleCacheMissing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +288,55 @@ mod tests {
             admit_message_speech(input),
             deny(MessageSpeechDenial::Disabled)
         );
+    }
+
+    /// Each wrong-call reason is derived from an input that the policy itself denies as
+    /// `NotInSameVoice`, so the classifier can never describe a decision that did not happen.
+    #[test]
+    fn wrong_call_denials_split_into_four_reasons() {
+        let classify = |input: MessageSpeechInput<'_>| {
+            assert_eq!(
+                admit_message_speech(input),
+                deny(MessageSpeechDenial::NotInSameVoice)
+            );
+            classify_wrong_call(
+                input.author_is_bot,
+                input.author_voice_channel_id,
+                input.bot_voice_channel_id,
+                input.autojoined_for_author,
+            )
+        };
+
+        let mut author_out = human();
+        author_out.author_voice_channel_id = None;
+        assert_eq!(classify(author_out), WrongCallReason::AuthorNotInCall);
+        // Precedence: an author outside every call stays "author out" even when Vozen is too.
+        author_out.bot_voice_channel_id = None;
+        assert_eq!(classify(author_out), WrongCallReason::AuthorNotInCall);
+
+        let mut bot_out = human();
+        bot_out.bot_voice_channel_id = None;
+        assert_eq!(classify(bot_out), WrongCallReason::BotNotInCall);
+
+        let mut different = human();
+        different.author_voice_channel_id = Some("other-voice");
+        assert_eq!(classify(different), WrongCallReason::DifferentCalls);
+
+        let mut role_cache = human();
+        role_cache.member_role_ids = None;
+        role_cache.queue_role_policy = RolePolicy {
+            priority_role_id: Some("priority"),
+            blocked_role_id: None,
+        };
+        assert_eq!(classify(role_cache), WrongCallReason::RoleCacheMissing);
+
+        let mut bot_author = human();
+        bot_author.author_is_bot = true;
+        bot_author.read_bots = true;
+        bot_author.author_voice_channel_id = None;
+        bot_author.member_role_ids = None;
+        bot_author.queue_role_policy = role_cache.queue_role_policy;
+        assert_eq!(classify(bot_author), WrongCallReason::RoleCacheMissing);
     }
 
     #[test]

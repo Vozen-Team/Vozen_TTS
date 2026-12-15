@@ -22,7 +22,12 @@ use std::{
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, GatewayState, VoiceResponseLocalizer,
 };
-use vozen_store::{GuildConfigPatch, SqliteStore};
+use vozen_store::{
+    ExperimentVariant, GuildConfig, GuildConfigPatch, QUIET_DEFAULT_EXPERIMENT,
+    SETUP_AUTOJOIN_EXPERIMENT, SqliteStore, StoreError,
+};
+
+use crate::retention_settings::RetentionSettings;
 
 pub const OPEN_ID: &str = "vozen:setup:open";
 const PREFIX: &str = "vozen:setup:";
@@ -75,6 +80,12 @@ struct PendingSetup {
     confirmed: bool,
     page: SetupPage,
     options_open: bool,
+    /// R5 test variant: the autojoin toggle sits on the chat screen, already on.
+    autojoin_on_main: bool,
+    /// R9 test variant: quiet mode starts on and the chat screen says so.
+    quiet_preset: bool,
+    /// The server was already in quiet mode when this setup opened.
+    quiet_saved: bool,
 }
 
 impl PendingSetup {
@@ -92,8 +103,19 @@ impl PendingSetup {
             confirmed: false,
             page: SetupPage::Start,
             options_open: false,
+            autojoin_on_main: false,
+            quiet_preset: false,
+            quiet_saved: false,
         }
     }
+    /// Starts the screens from what the server already saved. Quiet mode is shown as on when
+    /// both greetings and streak posts are off, which is what saving it writes.
+    fn apply_saved_config(&mut self, config: &GuildConfig) {
+        self.autojoin = config.autojoin;
+        self.quiet = !config.greet_on_join && !config.streak_announce;
+        self.quiet_saved = self.quiet;
+    }
+
     fn permits(&self, guild: u64, user: u64, now: i64) -> bool {
         self.guild_id == guild
             && self.user_id == user
@@ -112,7 +134,10 @@ impl PendingSetup {
             "cancel" => true,
             "existing" | "new" => self.page == SetupPage::Start && !self.options_open,
             "back" | "options" => self.page != SetupPage::Start,
-            "autojoin" | "quiet" => self.page != SetupPage::Start && self.options_open,
+            "autojoin" => {
+                self.page != SetupPage::Start && (self.options_open || self.autojoin_on_main)
+            }
+            "quiet" => self.page != SetupPage::Start && self.options_open,
             "channel" | "confirm" => self.page == SetupPage::Existing && !self.options_open,
             "category" | "create" => self.page == SetupPage::Create && !self.options_open,
             _ => false,
@@ -120,16 +145,65 @@ impl PendingSetup {
     }
 
     fn config_patch(&self, channel_id: ChannelId) -> GuildConfigPatch {
+        // Only a change of the mute writes the four announcements: muting turns them off and
+        // unmuting a muted server turns them back on. Otherwise each keeps its own setting.
+        let announcements = (self.quiet != self.quiet_saved).then_some(!self.quiet);
         GuildConfigPatch {
             tts_channel_id: Some(Some(channel_id.to_string())),
             autoread: Some(true),
             autojoin: Some(self.autojoin),
-            xsaid: self.quiet.then_some(false),
-            greet_on_join: self.quiet.then_some(false),
-            streak_announce: self.quiet.then_some(false),
-            vote_promos: self.quiet.then_some(false),
+            xsaid: announcements,
+            greet_on_join: announcements,
+            streak_announce: announcements,
+            vote_promos: announcements,
             ..Default::default()
         }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SetupVariants {
+    autojoin: Option<ExperimentVariant>,
+    quiet: Option<ExperimentVariant>,
+}
+
+/// Experiment variants for a setup screen. Only a server that was never set up and never heard a
+/// read can be enrolled; reopening `/setup` on any other server keeps today's screen and its saved
+/// settings. The two experiments split servers independently.
+fn setup_variants(
+    store: &SqliteStore,
+    guild_id: &str,
+    config: &GuildConfig,
+    settings: RetentionSettings,
+    now: i64,
+) -> Result<SetupVariants, StoreError> {
+    if config.tts_channel_id.is_some() || store.guild_ever_activated(guild_id)? {
+        return Ok(SetupVariants::default());
+    }
+    Ok(SetupVariants {
+        autojoin: store.enroll_guild_experiment(
+            guild_id,
+            SETUP_AUTOJOIN_EXPERIMENT,
+            settings.setup_autojoin,
+            now,
+        )?,
+        quiet: store.enroll_guild_experiment(
+            guild_id,
+            QUIET_DEFAULT_EXPERIMENT,
+            settings.quiet_default,
+            now,
+        )?,
+    })
+}
+
+fn apply_setup_variants(session: &mut PendingSetup, variants: SetupVariants) {
+    if variants.autojoin == Some(ExperimentVariant::Test) {
+        session.autojoin = true;
+        session.autojoin_on_main = true;
+    }
+    if variants.quiet == Some(ExperimentVariant::Test) {
+        session.quiet = true;
+        session.quiet_preset = true;
     }
 }
 
@@ -303,23 +377,26 @@ fn wizard_components(
                 .label(session.text(localizer, "premium.confirmNo")),
         ])];
     }
+    let autojoin = || {
+        CreateButton::new(id("autojoin"))
+            .style(if session.autojoin {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            })
+            .label(session.text(
+                localizer,
+                if session.autojoin {
+                    "wizard.autojoinOn"
+                } else {
+                    "wizard.autojoinOff"
+                },
+            ))
+    };
     if session.options_open {
         return vec![
             CreateActionRow::Buttons(vec![
-                CreateButton::new(id("autojoin"))
-                    .style(if session.autojoin {
-                        ButtonStyle::Primary
-                    } else {
-                        ButtonStyle::Secondary
-                    })
-                    .label(session.text(
-                        localizer,
-                        if session.autojoin {
-                            "wizard.autojoinOn"
-                        } else {
-                            "wizard.autojoinOff"
-                        },
-                    )),
+                autojoin(),
                 CreateButton::new(id("quiet"))
                     .style(if session.quiet {
                         ButtonStyle::Primary
@@ -373,6 +450,9 @@ fn wizard_components(
             .max_values(1),
         ));
     }
+    if session.autojoin_on_main {
+        rows.push(CreateActionRow::Buttons(vec![autojoin()]));
+    }
     let primary = if session.page == SetupPage::Existing {
         CreateButton::new(id("confirm"))
             .label(session.text(localizer, "wizard.useChannel"))
@@ -407,10 +487,27 @@ fn wizard_embed(session: &PendingSetup, localizer: &VoiceResponseLocalizer) -> C
             SetupPage::Create => ("wizard.create", "wizard.createDescription"),
         }
     };
+    let mut description = session.text(localizer, description);
+    if session.autojoin_on_main && !session.options_open && session.page != SetupPage::Start {
+        description = format!(
+            "{description}\n\n{}",
+            session.text(localizer, "wizard.autojoinMainNote")
+        );
+    }
+    if session.quiet_preset
+        && session.quiet
+        && !session.options_open
+        && session.page != SetupPage::Start
+    {
+        description = format!(
+            "{description}\n\n{}",
+            session.text(localizer, "wizard.quietPresetNote")
+        );
+    }
     let mut embed = CreateEmbed::new()
         .color(0x5865F2)
         .title(session.text(localizer, title))
-        .description(session.text(localizer, description));
+        .description(description);
     if session.page == SetupPage::Create && !session.options_open {
         embed = embed.footer(CreateEmbedFooter::new(
             session.text(localizer, "wizard.createImmediate"),
@@ -440,6 +537,7 @@ pub struct SetupGatewaySink {
     store: Arc<Mutex<SqliteStore>>,
     gateway: GatewayState,
     sessions: Mutex<BTreeMap<String, PendingSetup>>,
+    retention: RetentionSettings,
     // Serialize lookup/create/confirm per guild so concurrent clicks cannot create duplicate
     // channels, without one slow guild holding up every other guild's setup.
     actions: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
@@ -458,6 +556,7 @@ impl SetupGatewaySink {
             store,
             gateway,
             sessions: Mutex::new(BTreeMap::new()),
+            retention: crate::retention_settings::current(),
             actions: Mutex::new(HashMap::new()),
             #[cfg(feature = "voice-driver")]
             voice: None,
@@ -545,13 +644,28 @@ impl SetupGatewaySink {
         let categories = voice_categories(&channels);
         let mut session = PendingSetup::new(guild_id.get(), user_id.get(), crate::system_now_ms());
         session.locale = locale.into();
-        let config = self
-            .store
-            .lock()
-            .map_err(|_| text("error.generic"))?
-            .guild_config(&guild_id.get().to_string())
-            .map_err(|_| text("error.generic"))?;
-        session.autojoin = config.autojoin;
+        let guild_key = guild_id.get().to_string();
+        let (config, variants) = {
+            let store = self.store.lock().map_err(|_| text("error.generic"))?;
+            let config = store
+                .guild_config(&guild_key)
+                .map_err(|_| text("error.generic"))?;
+            // An experiment must never block setup: on a store error the server sees today's screen.
+            let variants = setup_variants(
+                &store,
+                &guild_key,
+                &config,
+                self.retention,
+                crate::system_now_ms(),
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("[setup] experiment enrollment failed: {error}");
+                SetupVariants::default()
+            });
+            (config, variants)
+        };
+        session.apply_saved_config(&config);
+        apply_setup_variants(&mut session, variants);
         session.channel = config
             .tts_channel_id
             .and_then(|id| id.parse::<u64>().ok())
@@ -580,6 +694,52 @@ impl SetupGatewaySink {
         )
         .map_err(|_| text("error.generic"))?;
         Ok((nonce, session))
+    }
+
+    /// R7: the "Check reading" button from `/help`, answered only to the member who pressed it,
+    /// in their own language.
+    fn reading_check_reply(
+        &self,
+        component: &serenity::model::application::ComponentInteraction,
+    ) -> String {
+        let generic = || self.text(&component.locale, "error.generic");
+        let Some(guild_id) = component.guild_id else {
+            return generic();
+        };
+        let guild = guild_id.get().to_string();
+        let user = component.user.id.get().to_string();
+        let user_voice = self.gateway.voice_channel_id(&guild, &user);
+        let bot_voice = self.gateway.bot_voice_channel_id(&guild);
+        let roles = component.member.as_ref().map(|member| {
+            member
+                .roles
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        });
+        let checked = self.store.lock().ok().and_then(|store| {
+            crate::reading_check::check_reading(
+                &store,
+                crate::reading_check::ReadingCheckFacts {
+                    guild_id: &guild,
+                    user_id: &user,
+                    user_voice_channel_id: user_voice.as_deref(),
+                    bot_voice_channel_id: bot_voice.as_deref(),
+                    member_role_ids: roles.as_deref(),
+                },
+            )
+            .map_err(|error| eprintln!("[help] reading check failed: {error}"))
+            .ok()
+        });
+        checked
+            .and_then(|check| {
+                crate::reading_check::render_reading_check(
+                    &self.localizer,
+                    &check,
+                    &component.locale,
+                )
+            })
+            .unwrap_or_else(generic)
     }
 
     fn guild_action_lock(&self, guild_id: u64) -> Arc<tokio::sync::Mutex<()>> {
@@ -943,6 +1103,13 @@ impl SetupGatewaySink {
                         .map_err(|_| {
                             format!("{}\n{}", text("setup.done"), text("wizard.reopen"))
                         })?;
+                    if let Err(error) = store.record_experiment_setup(
+                        &guild_id.get().to_string(),
+                        saved.autojoin,
+                        crate::system_now_ms(),
+                    ) {
+                        eprintln!("[setup] experiment setup total failed: {error}");
+                    }
                     saved
                 };
                 session.confirmed = true;
@@ -1024,6 +1191,24 @@ impl GatewayEventSink for SetupGatewaySink {
                 .await
                 .map_err(|_| GatewayEventDispatchError)?;
                 (c.guild_id, c.user.id, c.locale.as_str())
+            }
+            Interaction::Component(c)
+                if c.data.custom_id == crate::reading_check::CHECK_READING_ID
+                    && self.retention.check_reading =>
+            {
+                let content = self.reading_check_reply(c);
+                c.create_response(
+                    &context,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(content)
+                            .ephemeral(true)
+                            .allowed_mentions(no_mentions()),
+                    ),
+                )
+                .await
+                .map_err(|_| GatewayEventDispatchError)?;
+                return Ok(());
             }
             Interaction::Component(c) if c.data.custom_id.starts_with(PREFIX) => {
                 c.create_response(&context, setup_component_response(&c.data.custom_id))
@@ -1291,6 +1476,78 @@ mod tests {
         assert_eq!(quiet.rate_per_min, 22);
         assert!(quiet.autojoin && quiet.autoread);
         assert_eq!(quiet.tts_channel_id.as_deref(), Some("88"));
+    }
+
+    #[test]
+    fn a_muted_server_sees_it_muted_and_can_unmute_it_in_a_later_setup() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut first = PendingSetup::new(7, 42, 100);
+        first.quiet = true;
+        store
+            .update_guild_config("7", first.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(crate::retention_nudges::is_quiet(
+            &store.guild_config("7").unwrap()
+        ));
+
+        let mut later = PendingSetup::new(7, 42, 200);
+        later.apply_saved_config(&store.guild_config("7").unwrap());
+        assert!(later.quiet, "the options screen shows the saved mute");
+        later.quiet = false;
+        store
+            .update_guild_config("7", later.config_patch(ChannelId::new(77)))
+            .unwrap();
+        let unmuted = store.guild_config("7").unwrap();
+        assert!(
+            unmuted.xsaid
+                && unmuted.greet_on_join
+                && unmuted.streak_announce
+                && unmuted.vote_promos
+        );
+        assert!(!crate::retention_nudges::is_quiet(&unmuted));
+    }
+
+    #[test]
+    fn a_later_setup_keeps_a_single_announcement_switched_off_by_hand() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .update_guild_config(
+                "7",
+                GuildConfigPatch {
+                    greet_on_join: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut session = PendingSetup::new(7, 42, 100);
+        session.apply_saved_config(&store.guild_config("7").unwrap());
+        assert!(!session.quiet, "one switch off by hand is not quiet mode");
+        store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        let saved = store.guild_config("7").unwrap();
+        assert!(!saved.greet_on_join && saved.streak_announce && saved.xsaid);
+
+        // Greetings and streaks off by hand read as muted; leaving the mute as it is must not
+        // switch off the other two announcements.
+        store
+            .update_guild_config(
+                "7",
+                GuildConfigPatch {
+                    streak_announce: Some(false),
+                    vote_promos: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut again = PendingSetup::new(7, 42, 200);
+        again.apply_saved_config(&store.guild_config("7").unwrap());
+        assert!(again.quiet);
+        store
+            .update_guild_config("7", again.config_patch(ChannelId::new(77)))
+            .unwrap();
+        let kept = store.guild_config("7").unwrap();
+        assert!(kept.xsaid && kept.vote_promos && !kept.greet_on_join && !kept.streak_announce);
     }
 
     #[test]
@@ -1679,6 +1936,229 @@ mod tests {
         );
         assert!(french.contains("Gérer les salons"));
         assert!(!french.contains("ViewChannel") && !french.contains("SendMessages"));
+    }
+
+    fn experiment_store(guild: &str) -> SqliteStore {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.record_guild_join(guild, None, 0).unwrap();
+        store
+    }
+
+    fn settings(setup_autojoin: vozen_store::ExperimentMode) -> RetentionSettings {
+        RetentionSettings {
+            setup_autojoin,
+            ..RetentionSettings::DEFAULT
+        }
+    }
+
+    fn quiet_settings(quiet_default: vozen_store::ExperimentMode) -> RetentionSettings {
+        RetentionSettings {
+            setup_autojoin: vozen_store::ExperimentMode::Off,
+            quiet_default,
+            ..RetentionSettings::DEFAULT
+        }
+    }
+
+    fn opened(store: &SqliteStore, guild: &str, settings: RetentionSettings) -> PendingSetup {
+        let config = store.guild_config(guild).unwrap();
+        let mut session = PendingSetup::new(guild.parse().unwrap(), 42, 100);
+        session.apply_saved_config(&config);
+        let variants = setup_variants(store, guild, &config, settings, 100).unwrap();
+        apply_setup_variants(&mut session, variants);
+        session
+    }
+
+    #[test]
+    fn quiet_default_test_variant_only_applies_to_new_setups() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let test = quiet_settings(vozen_store::ExperimentMode::Force(ExperimentVariant::Test));
+        let store = experiment_store("7");
+        let mut session = opened(&store, "7", test);
+        assert!(session.quiet && session.quiet_preset);
+        assert!(!session.autojoin_on_main);
+        session.page = SetupPage::Existing;
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("Announcements are muted")
+        );
+        // The admin can still turn it off in More options before confirming.
+        session.options_open = true;
+        assert!(session.allows_action("quiet"));
+        let saved = store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(!saved.greet_on_join && !saved.streak_announce && !saved.xsaid);
+        assert!(!saved.vote_promos);
+
+        // Existing servers keep their greetings and streak posts, whatever the variant.
+        for guild in ["8", "9"] {
+            store
+                .update_guild_config(
+                    guild,
+                    GuildConfigPatch {
+                        tts_channel_id: Some(Some("55".into())),
+                        greet_on_join: Some(true),
+                        streak_announce: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        store.record_guild_first_value("9", 50).unwrap();
+        for guild in ["8", "9"] {
+            let session = opened(&store, guild, test);
+            assert!(!session.quiet && !session.quiet_preset, "{guild}");
+            let saved = store
+                .update_guild_config(guild, session.config_patch(ChannelId::new(66)))
+                .unwrap();
+            assert!(saved.greet_on_join && saved.streak_announce, "{guild}");
+        }
+        // The control variant and the default (off) leave a new server's announcements on.
+        let control = quiet_settings(vozen_store::ExperimentMode::Force(
+            ExperimentVariant::Control,
+        ));
+        let fresh = experiment_store("10");
+        assert!(!opened(&fresh, "10", control).quiet);
+        let fresh = experiment_store("11");
+        let session = opened(&fresh, "11", RetentionSettings::DEFAULT);
+        assert!(!session.quiet && !session.quiet_preset);
+        assert_eq!(
+            fresh
+                .guild_experiment_variant("11", QUIET_DEFAULT_EXPERIMENT)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn autojoin_test_variant_preselects_it_on_the_chat_screen_and_explains_it() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let store = experiment_store("7");
+        let test = vozen_store::ExperimentMode::Force(ExperimentVariant::Test);
+        let mut session = opened(&store, "7", settings(test));
+        assert!(session.autojoin && session.autojoin_on_main);
+        // The start screen is unchanged; the chat screen carries the toggle and one sentence.
+        assert!(!session.allows_action("autojoin"));
+        session.page = SetupPage::Existing;
+        assert!(session.allows_action("autojoin") && !session.allows_action("quiet"));
+        let rows = serde_json::to_value(wizard_components("nonce", &session, &localizer)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        assert!(
+            rows[1]["components"][0]["custom_id"]
+                .as_str()
+                .unwrap()
+                .ends_with(":autojoin")
+        );
+        assert_eq!(rows[1]["components"][0]["label"], "Join automatically: on");
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        let description = embed["description"].as_str().unwrap();
+        assert!(description.contains("Vozen joins your call when you write"));
+        assert!(description.contains("to turn it off"));
+        session.locale = "pt-BR".into();
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        assert!(
+            embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("para a desligar")
+        );
+        // The admin still confirms: the saved value is whatever the toggle shows.
+        session.autojoin = false;
+        let saved = store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(!saved.autojoin);
+        store
+            .record_experiment_setup("7", saved.autojoin, 200)
+            .unwrap();
+        let summary = store
+            .experiment_summary(SETUP_AUTOJOIN_EXPERIMENT, 200)
+            .unwrap();
+        assert_eq!(
+            (
+                summary.test.setup_autojoin_on,
+                summary.test.setup_autojoin_off
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn autojoin_control_variant_keeps_todays_screen() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let store = experiment_store("8");
+        let control = vozen_store::ExperimentMode::Force(ExperimentVariant::Control);
+        let mut session = opened(&store, "8", settings(control));
+        assert!(!session.autojoin && !session.autojoin_on_main);
+        session.page = SetupPage::Existing;
+        assert!(!session.allows_action("autojoin"));
+        let rows = serde_json::to_value(wizard_components("nonce", &session, &localizer)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        let embed = serde_json::to_value(wizard_embed(&session, &localizer)).unwrap();
+        assert_eq!(embed["description"], "Select a text channel, then confirm.");
+        let saved = store
+            .update_guild_config("8", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        store
+            .record_experiment_setup("8", saved.autojoin, 200)
+            .unwrap();
+        let summary = store
+            .experiment_summary(SETUP_AUTOJOIN_EXPERIMENT, 200)
+            .unwrap();
+        assert_eq!(summary.control.setup_autojoin_off, 1);
+        assert_eq!(summary.control.enrolled, 1);
+        assert_eq!(summary.test.enrolled, 0);
+    }
+
+    #[test]
+    fn reconfiguring_an_existing_server_never_changes_its_autojoin() {
+        let test = settings(vozen_store::ExperimentMode::Force(ExperimentVariant::Test));
+        let store = SqliteStore::open_in_memory().unwrap();
+        for (guild, autojoin) in [("9", false), ("10", true)] {
+            store
+                .update_guild_config(
+                    guild,
+                    GuildConfigPatch {
+                        tts_channel_id: Some(Some("55".into())),
+                        autojoin: Some(autojoin),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut session = opened(&store, guild, test);
+            assert!(!session.autojoin_on_main, "{guild}");
+            assert_eq!(session.autojoin, autojoin);
+            session.page = SetupPage::Existing;
+            assert!(!session.allows_action("autojoin"));
+            let saved = store
+                .update_guild_config(guild, session.config_patch(ChannelId::new(66)))
+                .unwrap();
+            assert_eq!(saved.autojoin, autojoin);
+        }
+        // A server set up in the test variant is not offered the preselection a second time.
+        let fresh = experiment_store("11");
+        let first = opened(&fresh, "11", test);
+        assert!(first.autojoin_on_main);
+        let mut later = first.clone();
+        later.autojoin = false;
+        fresh
+            .update_guild_config("11", later.config_patch(ChannelId::new(66)))
+            .unwrap();
+        fresh.record_guild_setup_completed("11", 150).unwrap();
+        let again = opened(&fresh, "11", test);
+        assert!(!again.autojoin && !again.autojoin_on_main);
+        // Nothing is enrolled when the experiment is off.
+        let off = experiment_store("12");
+        let session = opened(&off, "12", settings(vozen_store::ExperimentMode::Off));
+        assert!(!session.autojoin_on_main);
+        assert_eq!(
+            off.guild_experiment_variant("12", SETUP_AUTOJOIN_EXPERIMENT)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
