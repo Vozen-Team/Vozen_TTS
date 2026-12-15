@@ -182,6 +182,9 @@ fn has_multiple_regions(models: &[String], language: &str) -> bool {
 
 fn voice_label(model: &str) -> Option<String> {
     let raw = model.split('-').nth(1)?;
+    if raw == "piper_google" {
+        return Some("Piper Google".to_owned());
+    }
     (!raw.is_empty()).then(|| capitalized(raw))
 }
 

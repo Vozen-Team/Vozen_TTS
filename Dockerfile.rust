@@ -57,6 +57,12 @@ RUN apt-get update \
   && mkdir -p /data/huggingface \
   && chown -R vozen:vozen /data /app/tools
 
+RUN python3 -m venv /app/tools/piper-venv \
+  && /app/tools/piper-venv/bin/pip install --only-binary=:all: --no-cache-dir piper-tts==1.9.1 onnxruntime==1.27.0 numpy==2.3.5 \
+  && /app/tools/piper-venv/bin/piper --help >/dev/null \
+  && mv /usr/local/lib/piper/piper /usr/local/lib/piper/piper-legacy
+COPY --chmod=755 docker/piper-router.sh /usr/local/lib/piper/piper
+
 ARG KOKORO_RELEASE=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
 ARG KOKORO_MODEL_SHA256=7D5DF8ECF7D4B1878015A32686053FD0EEBE2BC377234608764CC0EF3636A6C5
 ARG KOKORO_VOICES_SHA256=BCA610B8308E8D99F32E6FE4197E7EC01679264EFED0CAC9140FE9C29F1FBF7D

@@ -300,6 +300,10 @@ pub fn gtts_lang_of_model(model: &str) -> String {
     let prefix = prefix.to_ascii_lowercase();
     if prefix.is_empty() {
         "en".to_owned()
+    } else if prefix == "he" {
+        "iw".to_owned()
+    } else if prefix == "jv" {
+        "jw".to_owned()
     } else if prefix == "zh" {
         "zh-CN".to_owned()
     } else {
@@ -370,6 +374,9 @@ mod tests {
     fn maps_model_locales_like_node_gtts() {
         assert_eq!(gtts_lang_of_model("pt_PT-tugao-medium"), "pt");
         assert_eq!(gtts_lang_of_model("zh_CN-huayan-medium"), "zh-CN");
+        assert_eq!(gtts_lang_of_model("he_IL-google-medium"), "iw");
+        assert_eq!(gtts_lang_of_model("jv_ID-google-medium"), "jw");
+        assert_eq!(gtts_lang_of_model("yue_HK-google-medium"), "yue");
         assert_eq!(gtts_lang_of_model("unknown"), "en");
     }
 
