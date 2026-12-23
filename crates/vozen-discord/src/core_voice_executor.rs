@@ -255,10 +255,12 @@ where
         &self,
         facts: &CoreVoiceInteractionFacts,
         text: &str,
+        resolve_user: &(dyn Fn(&str) -> String + Send + Sync),
+        resolve_channel: &(dyn Fn(&str) -> String + Send + Sync),
     ) -> CoreVoiceOutcome {
         self.service
             .execute(
-                facts.invocation(&|_| "someone".to_owned(), &|_| "a channel".to_owned()),
+                facts.invocation(resolve_user, resolve_channel),
                 &crate::CoreVoiceCommand::Tts {
                     text: text.to_owned(),
                 },
@@ -570,6 +572,7 @@ mod tests {
             channel_id: "77".into(),
             user_id: "42".into(),
             member_role_ids: Some(vec![]),
+            can_manage_guild: false,
         };
         for available in [false, true] {
             let execution = executor
@@ -633,6 +636,7 @@ mod tests {
             channel_id: "77".into(),
             user_id: "42".into(),
             member_role_ids: Some(vec![]),
+            can_manage_guild: false,
         };
         let data = command(r#"{"id":"1","name":"join","type":1,"options":[]}"#);
         let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
@@ -729,6 +733,7 @@ mod tests {
             channel_id: "77".into(),
             user_id: "42".into(),
             member_role_ids: Some(vec![]),
+            can_manage_guild: false,
         };
         let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
         for (saved, user, private) in [

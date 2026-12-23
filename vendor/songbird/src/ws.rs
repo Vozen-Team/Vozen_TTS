@@ -65,14 +65,19 @@ impl WsStream {
         let ws_message = match timeout(TIMEOUT, self.0.next()).await {
             Ok(Some(Ok(v))) => Some(v),
             Ok(Some(Err(e))) => return Err(e.into()),
-            Ok(None) | Err(_) => None,
+            // The stream has ended: only a timeout means that a message can still come.
+            Ok(None) => return Err(Error::WsClosed(None)),
+            Err(_) => None,
         };
 
         convert_ws_message(ws_message)
     }
 
     pub(crate) async fn recv_event_no_timeout(&mut self) -> Result<Option<Event>> {
-        convert_ws_message(self.0.try_next().await?)
+        match self.0.try_next().await? {
+            Some(message) => convert_ws_message(Some(message)),
+            None => Err(Error::WsClosed(None)),
+        }
     }
 
     pub(crate) async fn send_json(&mut self, value: &Event) -> Result<()> {
@@ -160,6 +165,7 @@ pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Even
         Some(Message::Close(Some(frame))) => {
             return Err(Error::WsClosed(Some(frame)));
         },
+        Some(Message::Close(None)) => return Err(Error::WsClosed(None)),
         // Ping/Pong message behaviour is internally handled by tungstenite.
         _ => return Ok(None),
     };
@@ -192,4 +198,53 @@ pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Even
         // ping/pong; will also be internally handled by tokio-websockets.
         _ => return Ok(None),
     };
+}
+
+#[cfg(all(test, feature = "tungstenite"))]
+mod security_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn a_close_without_a_code_is_an_error_and_a_ping_is_not() {
+        assert!(matches!(
+            convert_ws_message(Some(Message::Close(None))),
+            Err(Error::WsClosed(None))
+        ));
+        assert!(matches!(
+            convert_ws_message(Some(Message::Ping(Bytes::new()))),
+            Ok(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_is_never_reported_as_no_message_yet() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            socket.close(None).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        let url = Url::parse(&format!("ws://{address}")).unwrap();
+        let mut client = WsStream::connect(url).await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            // First the close itself, then the end of the stream.
+            for _ in 0..2 {
+                assert!(matches!(
+                    client.recv_event_no_timeout().await,
+                    Err(Error::WsClosed(None))
+                ));
+            }
+            assert!(matches!(
+                client.recv_event().await,
+                Err(Error::WsClosed(None))
+            ));
+        })
+        .await
+        .expect("a closed socket must answer at once");
+        server.await.unwrap();
+    }
 }

@@ -33,7 +33,12 @@ impl VoiceEffect {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    /// The effects that need Plus or Premium. Everybody may use the others.
+    pub fn is_premium(self) -> bool {
+        !matches!(self, Self::None | Self::Robot | Self::Echo)
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "none" => Self::None,
             "robot" => Self::Robot,

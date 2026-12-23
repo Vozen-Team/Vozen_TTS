@@ -13,6 +13,8 @@ use crate::VoicePreferenceCommand;
 pub struct VoicePreferenceSettings {
     pub available_models: Vec<String>,
     pub default_speed: f64,
+    /// Languages this server speaks with Kokoro. `None` means every language Kokoro knows.
+    pub kokoro_languages: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -281,12 +283,17 @@ impl VoicePreferenceService {
             Ok(None) => UserEngine::Google,
             Err(_) => return VoicePreferenceOutcome::StoreUnavailable,
         };
+        let kokoro_languages = self.settings.kokoro_languages.as_deref();
         let engine = match engine {
             Some(engine) => match parse_engine(&engine) {
-                Some(engine) if voice_engine_supports_model(engine, &model) => engine,
+                Some(engine) if voice_engine_supports_model(engine, &model, kokoro_languages) => {
+                    engine
+                }
                 _ => return VoicePreferenceOutcome::InvalidEngine,
             },
-            None if voice_engine_supports_model(current_engine, &model) => current_engine,
+            None if voice_engine_supports_model(current_engine, &model, kokoro_languages) => {
+                current_engine
+            }
             None => UserEngine::Google,
         };
         if is_premium_engine(engine) {
@@ -352,7 +359,7 @@ impl VoicePreferenceService {
         let Some(effect) = parse_effect(&value) else {
             return VoicePreferenceOutcome::InvalidEffect;
         };
-        if is_premium_effect(effect) {
+        if effect.is_premium() {
             let unlocked = store.is_user_premium(user_id, now_ms).and_then(|user| {
                 store
                     .is_guild_premium(guild_id, now_ms)
@@ -372,12 +379,19 @@ impl VoicePreferenceService {
     }
 }
 
-pub fn voice_engine_supports_model(engine: UserEngine, model: &str) -> bool {
+pub fn voice_engine_supports_model(
+    engine: UserEngine,
+    model: &str,
+    kokoro_languages: Option<&[String]>,
+) -> bool {
     match engine {
         UserEngine::Google => true,
         UserEngine::Gcloud => false, // Google HD is no longer offered for new selections.
         UserEngine::Piper => !model.contains("-google-"),
-        UserEngine::Kokoro => vozen_tts::kokoro_voice_for_model(model).is_some(),
+        UserEngine::Kokoro => {
+            vozen_tts::kokoro_voice_for_model(model).is_some()
+                && vozen_tts::kokoro_language_allowed(kokoro_languages, model)
+        }
     }
 }
 
@@ -408,13 +422,6 @@ fn parse_effect(value: &str) -> Option<VoiceEffect> {
         "demon" => VoiceEffect::Demon,
         _ => return None,
     })
-}
-
-fn is_premium_effect(effect: VoiceEffect) -> bool {
-    !matches!(
-        effect,
-        VoiceEffect::None | VoiceEffect::Robot | VoiceEffect::Echo
-    )
 }
 
 /// Mirrors Node's `sanitizeSpeakerName`: retain pronounceable Unicode letters/numbers and soft
@@ -497,6 +504,7 @@ mod tests {
         let settings = VoicePreferenceSettings {
             available_models: vec!["en_US-amy-medium".into(), "pt_PT-tugao-medium".into()],
             default_speed: 1.0,
+            kokoro_languages: None,
         };
         (store.clone(), VoicePreferenceService::new(store, settings))
     }
@@ -507,6 +515,37 @@ mod tests {
             user_id: "user",
             now_ms: NOW,
         }
+    }
+
+    #[test]
+    fn kokoro_is_not_offered_for_a_language_the_server_has_switched_off() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let choose_kokoro = |model: &str, kokoro_languages: Option<Vec<String>>| {
+            let settings = VoicePreferenceSettings {
+                available_models: vec!["en_US-amy-medium".into(), "fr_FR-siwis-medium".into()],
+                default_speed: 1.0,
+                kokoro_languages,
+            };
+            VoicePreferenceService::new(store.clone(), settings).execute(
+                invocation(),
+                VoicePreferenceCommand::Set {
+                    model: model.into(),
+                    speed: None,
+                    engine: Some("kokoro".into()),
+                },
+            )
+        };
+        let offered = VoicePreferenceOutcome::PremiumEngineLocked {
+            engine: UserEngine::Kokoro,
+        };
+        let english_only = || Some(vec!["en".to_owned()]);
+
+        assert_eq!(
+            choose_kokoro("fr_FR-siwis-medium", english_only()),
+            VoicePreferenceOutcome::InvalidEngine
+        );
+        assert_eq!(choose_kokoro("en_US-amy-medium", english_only()), offered);
+        assert_eq!(choose_kokoro("fr_FR-siwis-medium", None), offered);
     }
 
     #[test]

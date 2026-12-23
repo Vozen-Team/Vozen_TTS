@@ -98,10 +98,13 @@ impl ServerStatsGatewaySink {
             }
         }
         if premium {
+            let top_streak = store
+                .top_active_streak(&guild_id, &utc_day_key())
+                .map_err(|_| GatewayEventDispatchError)?;
             let mut parameters = BTreeMap::new();
-            parameters.insert("days", stats.streak.to_string());
+            parameters.insert("days", top_streak.to_string());
             let line = self.message("serverstats.streak", &locale, &parameters)?;
-            lines.push(style_streak_message(line, stats.streak));
+            lines.push(style_streak_message(line, top_streak));
             let mut parameters = BTreeMap::new();
             parameters.insert("points", games.points.to_string());
             parameters.insert("wins", games.wins.to_string());

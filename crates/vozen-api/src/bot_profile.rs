@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 const DISCORD_API: &str = "https://discord.com/api/v10";
 const PROFILE_POLICY: &str = include_str!("bot-profile-policy.json");
 pub(super) const MAX_PROFILE_BODY: usize = 5_600_256;
+const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,8 +129,10 @@ fn profile_fields(member: &Value) -> Value {
 }
 
 impl ProfileEdit {
+    /// True only for a new avatar or banner. A reset removes them, which a server may always do,
+    /// also after its Premium ended.
     pub(super) fn changes_images(&self) -> bool {
-        self.reset || self.avatar.is_some() || self.banner.is_some()
+        self.avatar.is_some() || self.banner.is_some()
     }
 
     fn into_patch(self) -> Result<Value, ProfileError> {
@@ -151,11 +154,12 @@ impl ProfileEdit {
                 },
             );
         }
-        for (key, image) in [("avatar", self.avatar), ("banner", self.banner)] {
+        for (key, image, max_side) in [("avatar", self.avatar, 1024), ("banner", self.banner, 2048)]
+        {
             if let Some(image) = image {
                 patch.insert(
                     key.into(),
-                    json!(profile_image(&image).map_err(|_| ProfileError::InvalidImage)?),
+                    json!(profile_image(&image, max_side).map_err(|_| ProfileError::InvalidImage)?),
                 );
             }
         }
@@ -259,7 +263,7 @@ fn animated_image(bytes: &[u8]) -> bool {
     false
 }
 
-fn profile_image(data: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn profile_image(data: &str, max_side: u32) -> Result<String, Box<dyn std::error::Error>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     if data.len() > 2_800_000 {
         return Err("Image exceeds 2 MB.".into());
@@ -274,7 +278,7 @@ fn profile_image(data: &str) -> Result<String, Box<dyn std::error::Error>> {
         })
         .ok_or("Upload a PNG, JPEG or WebP image.")?;
     let bytes = STANDARD.decode(encoded)?;
-    if bytes.len() > 2 * 1024 * 1024 || animated_image(&bytes) {
+    if bytes.len() > MAX_IMAGE_BYTES || animated_image(&bytes) {
         return Err("Choose a static image up to 2 MB.".into());
     }
     let format = match prefix {
@@ -288,16 +292,46 @@ fn profile_image(data: &str) -> Result<String, Box<dyn std::error::Error>> {
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode()?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    decoded.write_to(&mut png, image::ImageFormat::Png)?;
-    if png.get_ref().len() > 2 * 1024 * 1024 {
-        return Err("The processed image exceeds 2 MB. Use a smaller image.".into());
-    }
+    let (kind, bytes) = fitted_image(reader.decode()?, max_side, MAX_IMAGE_BYTES)?;
     Ok(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(png.into_inner())
+        "data:image/{kind};base64,{}",
+        STANDARD.encode(bytes)
     ))
+}
+
+/// Discord shows avatars and banners well below 4096 px, so a large photo is made smaller here
+/// instead of being refused because its lossless PNG is over the limit.
+fn fitted_image(
+    mut picture: image::DynamicImage,
+    max_side: u32,
+    max_bytes: usize,
+) -> image::ImageResult<(&'static str, Vec<u8>)> {
+    let mut side = picture.width().max(picture.height()).min(max_side);
+    loop {
+        if picture.width().max(picture.height()) > side {
+            picture = picture.resize(side, side, image::imageops::FilterType::Lanczos3);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut png, image::ImageFormat::Png)?;
+        // The second check ends the loop for any limit: a picture of one pixel cannot shrink.
+        if png.get_ref().len() <= max_bytes || side <= 1 {
+            return Ok(("png", png.into_inner()));
+        }
+        // JPEG has no transparency, so only an opaque picture may become one.
+        if picture
+            .to_rgba8()
+            .pixels()
+            .all(|pixel| pixel.0[3] == u8::MAX)
+        {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+                .encode_image(&picture.to_rgb8())?;
+            if jpeg.len() <= max_bytes {
+                return Ok(("jpeg", jpeg));
+            }
+        }
+        side = side * 3 / 4;
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +372,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_new_image_counts_as_an_image_change() {
+        for (edit, expected) in [
+            (json!({"reset":true}), false),
+            (json!({"nick":"Vozen QA"}), false),
+            (json!({"avatar":null,"banner":null}), false),
+            (json!({"avatar":"data"}), true),
+            (json!({"banner":"data"}), true),
+            (json!({"reset":true,"avatar":"data"}), true),
+        ] {
+            let parsed: ProfileEdit = serde_json::from_value(edit.clone()).unwrap();
+            assert_eq!(parsed.changes_images(), expected, "{edit}");
+        }
+    }
+
+    #[test]
     fn profile_images_are_decoded_and_reencoded_under_limits() {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(2, 2)
@@ -363,6 +412,86 @@ mod tests {
         assert_eq!(
             patch(json!({"banner":"a".repeat(2_800_001)})),
             Err(ProfileError::InvalidImage)
+        );
+    }
+
+    /// Smooth gradients with light sensor-like noise, like a photo: small as a JPEG, several MB
+    /// as a lossless PNG.
+    fn photo(width: u32, height: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let noise =
+                (x.wrapping_mul(7919) ^ y.wrapping_mul(104729)).wrapping_mul(2654435761) >> 28;
+            let channel = |value: u32| (value.min(240) + noise) as u8;
+            image::Rgb([
+                channel(x * 255 / width),
+                channel(y * 255 / height),
+                channel((x + y) * 255 / (width + height)),
+            ])
+        })
+    }
+
+    #[test]
+    fn large_photos_within_the_upload_limit_are_fitted_not_rejected() {
+        for (key, width, height, max_side) in
+            [("avatar", 2000, 2000, 1024), ("banner", 2400, 900, 2048)]
+        {
+            let photo = photo(width, height);
+            let mut upload = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut upload, 70)
+                .encode_image(&photo)
+                .unwrap();
+            assert!(
+                upload.len() <= MAX_IMAGE_BYTES,
+                "the {key} fixture must be within the upload limit"
+            );
+            let mut lossless = std::io::Cursor::new(Vec::new());
+            photo
+                .write_to(&mut lossless, image::ImageFormat::Png)
+                .unwrap();
+            assert!(
+                lossless.get_ref().len() > MAX_IMAGE_BYTES,
+                "the {key} fixture must be over the limit as a full-size PNG"
+            );
+
+            let input = format!("data:image/jpeg;base64,{}", STANDARD.encode(upload));
+            let saved = patch(json!({key: input})).unwrap();
+            let encoded = saved[key].as_str().unwrap().split_once(',').unwrap().1;
+            let bytes = STANDARD.decode(encoded).unwrap();
+            assert!(bytes.len() <= MAX_IMAGE_BYTES, "{key}");
+            let fitted = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(fitted.width(), max_side, "{key}");
+            assert_eq!(fitted.height(), height * max_side / width, "{key}");
+        }
+    }
+
+    #[test]
+    fn images_over_the_limit_become_jpeg_only_when_they_are_opaque() {
+        const LIMIT: usize = 4_000;
+        let opaque = image::DynamicImage::ImageRgb8(photo(64, 64)).to_rgba8();
+        let mut see_through = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let noise = x.wrapping_mul(7919) ^ y.wrapping_mul(104729);
+            image::Rgba(noise.wrapping_mul(2654435761).to_le_bytes())
+        });
+        for (x, _, pixel) in see_through.enumerate_pixels_mut() {
+            pixel.0[3] = if x < 32 { 0 } else { u8::MAX };
+        }
+
+        let (kind, bytes) = fitted_image(opaque.into(), 1024, LIMIT).unwrap();
+        assert_eq!(kind, "jpeg");
+        assert!(bytes.len() <= LIMIT);
+        assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 64);
+
+        let (kind, bytes) = fitted_image(see_through.into(), 1024, LIMIT).unwrap();
+        assert_eq!(kind, "png");
+        assert!(bytes.len() <= LIMIT);
+        let smaller = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert!(smaller.width() < 64);
+        assert_eq!(smaller.get_pixel(0, 0).0[3], 0);
+        assert_eq!(
+            smaller
+                .get_pixel(smaller.width() - 1, smaller.height() - 1)
+                .0[3],
+            u8::MAX
         );
     }
 }

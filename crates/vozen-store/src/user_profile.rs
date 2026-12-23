@@ -17,6 +17,18 @@ pub fn is_valid_birthday(month: u8, day: u8) -> bool {
     (1..=12).contains(&month) && day >= 1 && day <= MAX_DAY[usize::from(month)]
 }
 
+/// Whether a birthday is celebrated on `date`. In common years, 29 February is celebrated on the
+/// 28th.
+pub fn is_birthday_on(day: u8, month: u8, date: time::Date) -> bool {
+    let leap_day = (day, month) == (29, 2);
+    let day = if leap_day && !time::util::is_leap_year(date.year()) {
+        28
+    } else {
+        day
+    };
+    u8::from(date.month()) == month && date.day() == day
+}
+
 impl SqliteStore {
     pub fn nickname(&self, guild_id: &str, user_id: &str) -> Result<Option<String>, StoreError> {
         self.connection()
@@ -94,6 +106,20 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::date;
+
+    #[test]
+    fn leap_day_birthday_matches_28_february_only_in_common_years() {
+        assert!(is_birthday_on(29, 2, date!(2027 - 02 - 28)));
+        assert!(!is_birthday_on(29, 2, date!(2027 - 03 - 01)));
+        assert!(!is_birthday_on(29, 2, date!(2028 - 02 - 28)));
+        assert!(is_birthday_on(29, 2, date!(2028 - 02 - 29)));
+
+        assert!(is_birthday_on(28, 2, date!(2027 - 02 - 28)));
+        assert!(!is_birthday_on(28, 2, date!(2028 - 02 - 29)));
+        assert!(is_birthday_on(5, 7, date!(2027 - 07 - 05)));
+        assert!(!is_birthday_on(5, 7, date!(2027 - 05 - 07)));
+    }
 
     #[test]
     fn nickname_and_birthday_keep_the_node_scopes_and_upsert_rules() {

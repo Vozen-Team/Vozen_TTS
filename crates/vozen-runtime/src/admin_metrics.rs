@@ -7,6 +7,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use vozen_api::admin_api::{
@@ -16,6 +18,62 @@ use vozen_api::admin_api::{
 use vozen_store::RuntimeOutboxMetrics;
 
 const HISTORY_DAYS: usize = 7;
+/// How long one storage reading answers the panel, which asks several times a minute.
+const STORAGE_CACHE_WINDOW: Duration = Duration::from_secs(60);
+
+/// The costly part of the snapshot: it walks folders, runs `df` and writes the history files.
+#[derive(Clone, Default)]
+struct StorageReadings {
+    database_bytes: u64,
+    product_bytes: u64,
+    volume: Option<VolumeUsage>,
+    database_history: Vec<AdminDatabaseUsageSample>,
+    supabase_history: Vec<AdminSupabaseUsageSample>,
+}
+
+type StorageCache = Mutex<Option<(Instant, StorageReadings)>>;
+
+/// Shared by the panel and the history job. The lock is held during a scan, so parallel requests
+/// reuse one reading and two scans never write the same temporary history file.
+static STORAGE_CACHE: StorageCache = Mutex::new(None);
+
+fn cached_storage(
+    cache: &StorageCache,
+    now: Instant,
+    scan: impl FnOnce() -> StorageReadings,
+) -> StorageReadings {
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((taken_at, readings)) = cached.as_ref()
+        && now.saturating_duration_since(*taken_at) < STORAGE_CACHE_WINDOW
+    {
+        return readings.clone();
+    }
+    let readings = scan();
+    *cached = Some((now, readings.clone()));
+    readings
+}
+
+fn scan_storage(database_path: &Path, supabase: Option<&AdminSupabaseMetrics>) -> StorageReadings {
+    let database_bytes = database_bytes(database_path);
+    let product_bytes = configured_product_bytes(database_path);
+    let volume = volume_usage(database_path.parent().unwrap_or_else(|| Path::new(".")));
+    StorageReadings {
+        database_bytes,
+        product_bytes,
+        volume,
+        database_history: record_database_history(
+            database_path,
+            database_bytes,
+            product_bytes,
+            volume,
+        ),
+        supabase_history: supabase
+            .map(|metrics| record_supabase_history(database_path, metrics))
+            .unwrap_or_default(),
+    }
+}
 
 pub fn snapshot_with_supabase(
     database_path: &Path,
@@ -23,24 +81,23 @@ pub fn snapshot_with_supabase(
     supabase: Option<AdminSupabaseMetrics>,
     outbox: Option<RuntimeOutboxMetrics>,
 ) -> AdminSystemMetrics {
-    let database_bytes = database_bytes(database_path);
-    let product_bytes = configured_product_bytes(database_path);
-    let volume = volume_usage(database_path.parent().unwrap_or_else(|| Path::new(".")));
-    let database_history =
-        record_database_history(database_path, database_bytes, product_bytes, volume);
-    let supabase = supabase.map(|mut metrics| {
-        metrics.history = record_supabase_history(database_path, &metrics);
-        metrics
+    let storage = cached_storage(&STORAGE_CACHE, Instant::now(), || {
+        scan_storage(database_path, supabase.as_ref())
+    });
+    let volume = storage.volume;
+    let supabase = supabase.map(|metrics| AdminSupabaseMetrics {
+        history: storage.supabase_history,
+        ..metrics
     });
     AdminSystemMetrics {
-        product_bytes,
-        database_bytes,
+        product_bytes: storage.product_bytes,
+        database_bytes: storage.database_bytes,
         volume_total_bytes: volume.map(|value| value.total_bytes),
         volume_used_bytes: volume.map(|value| value.used_bytes),
         volume_available_bytes: volume.map(|value| value.available_bytes),
         active_voice_sessions: u64::try_from(active_voice_servers.len()).unwrap_or(u64::MAX),
         active_voice_servers,
-        database_history,
+        database_history: storage.database_history,
         supabase,
         postgres_outbox: outbox.map(|value| AdminPostgresOutboxMetrics {
             pending_rows: value.pending_rows,
@@ -54,13 +111,9 @@ pub fn snapshot_with_supabase(
 /// Records today's aggregate database reading. Repeated calls replace the same day's value, so
 /// the file remains small and never turns a dashboard refresh into a time-series write storm.
 pub fn record_daily_history(database_path: &Path, supabase: Option<AdminSupabaseMetrics>) {
-    let database_bytes = database_bytes(database_path);
-    let product_bytes = configured_product_bytes(database_path);
-    let volume = volume_usage(database_path.parent().unwrap_or_else(|| Path::new(".")));
-    let _ = record_database_history(database_path, database_bytes, product_bytes, volume);
-    if let Some(metrics) = supabase {
-        let _ = record_supabase_history(database_path, &metrics);
-    }
+    cached_storage(&STORAGE_CACHE, Instant::now(), || {
+        scan_storage(database_path, supabase.as_ref())
+    });
 }
 
 fn record_database_history(
@@ -264,6 +317,30 @@ fn parse_df_output(output: &str) -> Option<VolumeUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn metrics_snapshot_is_reused_within_its_cache_window() {
+        let cache = StorageCache::new(None);
+        let scans = AtomicU64::new(0);
+        let read = |now| {
+            cached_storage(&cache, now, || StorageReadings {
+                database_bytes: scans.fetch_add(1, Ordering::SeqCst) + 1,
+                ..StorageReadings::default()
+            })
+            .database_bytes
+        };
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(read(start), 1));
+            }
+        });
+        let almost = start + STORAGE_CACHE_WINDOW - Duration::from_millis(1);
+        assert_eq!(read(almost), 1);
+        assert_eq!(read(start + STORAGE_CACHE_WINDOW), 2);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn parses_posix_df_capacity_without_leaking_mount_data() {

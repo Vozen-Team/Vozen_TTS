@@ -3,7 +3,10 @@
 //! The optional state path must be Rust-owned (for example `rust-commands-state.json`), never
 //! Node's state file. This prevents a shadow runtime from suppressing a Node REST update.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ use vozen_contracts::{ContractError, DiscordCommandCatalog};
 
 const COMMANDS: &str = include_str!("../../../contracts/discord-commands.json");
 const DISCORD_API: &str = "https://discord.com/api/v10";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct CommandRegistrationConfig {
@@ -23,6 +27,13 @@ pub struct CommandRegistrationConfig {
     pub public_guild_id: Option<String>,
     pub state_path: Option<PathBuf>,
     pub owner_guild_id: Option<String>,
+}
+
+impl CommandRegistrationConfig {
+    /// Separates a wrong configuration, which no retry can repair, from a failed request.
+    pub fn validate(&self) -> Result<(), CommandRegistrationError> {
+        validate_config(self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +57,8 @@ pub enum CommandRegistrationError {
     Contract(#[from] ContractError),
     #[error("Discord command registration request failed")]
     Transport,
-    #[error("Discord command registration returned an unsuccessful status")]
-    Rejected,
+    #[error("Discord command registration returned HTTP status {0}")]
+    Rejected(u16),
 }
 
 #[async_trait]
@@ -76,10 +87,11 @@ impl DiscordHttpCommandRegistrationClient {
         if token.trim().is_empty() {
             return Err(CommandRegistrationError::MissingToken);
         }
-        Ok(Self {
-            client: reqwest::Client::new(),
-            token,
-        })
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|_| CommandRegistrationError::Transport)?;
+        Ok(Self { client, token })
     }
 
     async fn replace(
@@ -98,7 +110,9 @@ impl DiscordHttpCommandRegistrationClient {
         if response.status().is_success() {
             Ok(())
         } else {
-            Err(CommandRegistrationError::Rejected)
+            Err(CommandRegistrationError::Rejected(
+                response.status().as_u16(),
+            ))
         }
     }
 }
@@ -297,6 +311,8 @@ mod tests {
     struct MockClient {
         global: Mutex<Vec<Vec<Value>>>,
         guild: Mutex<Vec<(String, Vec<Value>)>>,
+        global_status: Option<u16>,
+        guild_status: Option<u16>,
     }
 
     #[async_trait]
@@ -307,7 +323,9 @@ mod tests {
             commands: Vec<Value>,
         ) -> Result<(), CommandRegistrationError> {
             self.global.lock().expect("global").push(commands);
-            Ok(())
+            self.global_status.map_or(Ok(()), |status| {
+                Err(CommandRegistrationError::Rejected(status))
+            })
         }
 
         async fn replace_guild(
@@ -320,7 +338,9 @@ mod tests {
                 .lock()
                 .expect("guild")
                 .push((guild_id.to_owned(), commands));
-            Ok(())
+            self.guild_status.map_or(Ok(()), |status| {
+                Err(CommandRegistrationError::Rejected(status))
+            })
         }
     }
 
@@ -373,6 +393,42 @@ mod tests {
         assert!(!second.public_registered);
         assert_eq!(client.global.lock().expect("global").len(), 1);
         assert_eq!(client.guild.lock().expect("guild").len(), 2);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_public_registration_is_not_remembered_as_done() {
+        let path = temporary_state_path();
+        let client = MockClient {
+            global_status: Some(503),
+            ..MockClient::default()
+        };
+        let error = register_commands(&client, &config(Some(path.clone())))
+            .await
+            .expect_err("Discord refused the public commands");
+        assert!(matches!(error, CommandRegistrationError::Rejected(503)));
+        assert!(error.to_string().ends_with("503"));
+        assert!(!path.exists(), "the next attempt must send the commands");
+    }
+
+    #[tokio::test]
+    async fn owner_guild_failure_is_reported_with_status_and_public_state_is_kept() {
+        let path = temporary_state_path();
+        let client = MockClient {
+            guild_status: Some(403),
+            ..MockClient::default()
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                register_commands(&client, &config(Some(path.clone()))).await,
+                Err(CommandRegistrationError::Rejected(403))
+            ));
+        }
+        assert_eq!(
+            client.global.lock().expect("global").len(),
+            1,
+            "retrying the owner guild must not publish the public commands again"
+        );
         let _ = tokio::fs::remove_file(path).await;
     }
 

@@ -19,6 +19,8 @@ use vozen_store::{
     TalkBump, UserEngine, utc_day_key_from_unix_millis,
 };
 
+use crate::core_voice_service::log_not_played;
+use crate::guild_synthesis_coordinator::GuildSynthesisLease;
 use crate::speech_telemetry::SpeechTelemetryWriter;
 use crate::{
     CommandSpeechSynthesizer, CommandVoicePlayback, CoreVoiceSettings, DiscordMessageFacts,
@@ -50,7 +52,11 @@ pub enum MessageVoiceOutcome {
     Busy,
     SynthesisFailed,
     PlaybackFailed,
-    Queued { talk: Option<TalkBump> },
+    /// Stopped by `/skip` or `/shut-up` before it was queued.
+    Cancelled,
+    Queued {
+        talk: Option<TalkBump>,
+    },
     StoreUnavailable,
 }
 
@@ -236,7 +242,7 @@ where
             MessageVoiceOutcome::PlaybackFailed => Some(OperationalMetric::ReadPlaybackFailed),
             MessageVoiceOutcome::StoreUnavailable => Some(OperationalMetric::ReadStoreUnavailable),
             MessageVoiceOutcome::Queued { .. } => Some(OperationalMetric::TtsQueued),
-            MessageVoiceOutcome::Empty => None,
+            MessageVoiceOutcome::Empty | MessageVoiceOutcome::Cancelled => None,
         };
         if let Some(metric) = metric {
             self.record_metric(metric);
@@ -350,6 +356,7 @@ where
             .as_ref()
             .filter(|destination| Some(destination.channel_id()) == expected_channel)
         else {
+            log_not_played(invocation.facts.guild_id, "moved");
             return MessageVoiceOutcome::PlaybackFailed;
         };
         let admitted_generation = self
@@ -362,7 +369,11 @@ where
             .await;
         let gate_wait_ms = elapsed_ms(gate_started);
         self.metrics.record_gate_wait_ms(gate_wait_ms);
-        if synthesis.was_cleared() || !destination.is_current() {
+        if synthesis.was_cleared() {
+            return MessageVoiceOutcome::Cancelled;
+        }
+        if !destination.is_current() {
+            log_not_played(invocation.facts.guild_id, "moved");
             return MessageVoiceOutcome::PlaybackFailed;
         }
         synthesis.activate();
@@ -377,14 +388,17 @@ where
                 self.record_metric(OperationalMetric::QueueDrop);
                 return MessageVoiceOutcome::Busy;
             }
-            Err(_) => return MessageVoiceOutcome::PlaybackFailed,
+            Err(_) => {
+                log_not_played(invocation.facts.guild_id, "no_connection");
+                return MessageVoiceOutcome::PlaybackFailed;
+            }
         }
         if synthesis.cancelled() || !destination.is_current() {
             let _ = self
                 .playback
                 .cancel_reservation(invocation.facts.guild_id, lane)
                 .await;
-            return MessageVoiceOutcome::PlaybackFailed;
+            return stopped_outcome(&synthesis, invocation.facts.guild_id);
         }
         let synth_started = Instant::now();
         let wav = match self.synthesizer.synthesize_measured(&request).await {
@@ -421,7 +435,7 @@ where
                 .playback
                 .cancel_reservation(invocation.facts.guild_id, lane)
                 .await;
-            return MessageVoiceOutcome::PlaybackFailed;
+            return stopped_outcome(&synthesis, invocation.facts.guild_id);
         }
         let enqueue_started = Instant::now();
         let enqueue_result = self
@@ -472,7 +486,12 @@ where
                     .playback
                     .cancel_reservation(invocation.facts.guild_id, lane)
                     .await;
-                MessageVoiceOutcome::PlaybackFailed
+                // The playback adapter has already logged the reason of a real failure.
+                if synthesis.cancelled() {
+                    MessageVoiceOutcome::Cancelled
+                } else {
+                    MessageVoiceOutcome::PlaybackFailed
+                }
             }
         }
     }
@@ -598,6 +617,15 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
+/// The outcome of a read that was given up between reserving a queue place and using it.
+fn stopped_outcome(synthesis: &GuildSynthesisLease, guild_id: &str) -> MessageVoiceOutcome {
+    if synthesis.cancelled() {
+        return MessageVoiceOutcome::Cancelled;
+    }
+    log_not_played(guild_id, "moved");
+    MessageVoiceOutcome::PlaybackFailed
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -703,6 +731,83 @@ mod tests {
         }
     }
 
+    /// Synthesizes normally, but the member runs `/shut-up` in the meantime.
+    struct SynthesizerDuringShutUp(GuildSynthesisCoordinator);
+
+    #[async_trait]
+    impl CommandSpeechSynthesizer for SynthesizerDuringShutUp {
+        async fn synthesize(
+            &self,
+            _request: &SynthRequest,
+        ) -> Result<PathBuf, CommandSynthesisError> {
+            self.0.clear("guild");
+            Ok(PathBuf::from("voice.wav"))
+        }
+    }
+
+    /// Accepts the reservation and refuses the audio, after a `/shut-up` when there is a
+    /// coordinator to clear.
+    #[derive(Default)]
+    struct RefusingPlayback(Option<GuildSynthesisCoordinator>);
+
+    #[async_trait]
+    impl CommandVoicePlayback for RefusingPlayback {
+        async fn state(
+            &self,
+            _guild_id: &str,
+        ) -> Result<CommandPlaybackState, CommandPlaybackError> {
+            Ok(CommandPlaybackState::Idle)
+        }
+
+        async fn reserve(
+            &self,
+            _guild_id: &str,
+            _lane: QueueLane,
+        ) -> Result<bool, CommandPlaybackError> {
+            Ok(true)
+        }
+
+        async fn enqueue_reserved(
+            &self,
+            _guild_id: &str,
+            _destination: &VoiceDestination,
+            _wav: &Path,
+            _options: QueueEnqueueOptions<'_>,
+            _is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(), CommandPlaybackError> {
+            if let Some(synthesis) = &self.0 {
+                synthesis.clear("guild");
+            }
+            Err(CommandPlaybackError)
+        }
+
+        async fn cancel_reservation(
+            &self,
+            _guild_id: &str,
+            _lane: QueueLane,
+        ) -> Result<(), CommandPlaybackError> {
+            Ok(())
+        }
+
+        async fn skip(&self, _guild_id: &str) -> Result<(), CommandPlaybackError> {
+            Ok(())
+        }
+
+        async fn silence(&self, _guild_id: &str) -> Result<(), CommandPlaybackError> {
+            Ok(())
+        }
+    }
+
+    fn counts_a_playback_failure(store: &Mutex<SqliteStore>) -> bool {
+        store
+            .lock()
+            .expect("store")
+            .list_daily_operational_metrics(Some("1970-01-01"))
+            .expect("metrics")
+            .iter()
+            .any(|row| row.metric == OperationalMetric::ReadPlaybackFailed)
+    }
+
     fn settings() -> CoreVoiceSettings {
         CoreVoiceSettings {
             available_models: vec!["en_US-amy-medium".into()],
@@ -798,6 +903,61 @@ mod tests {
             MessageVoiceOutcome::Busy
         );
         assert_eq!(service.synthesizer.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_read_cancelled_by_shut_up_is_not_counted_as_playback_failed() {
+        let store = configured_store();
+        let synthesis = GuildSynthesisCoordinator::default();
+        let stopped_while_synthesizing = MessageVoiceService::new_with_synthesis_coordinator(
+            store.clone(),
+            SynthesizerDuringShutUp(synthesis.clone()),
+            RefusingPlayback::default(),
+            synthesis.clone(),
+            settings(),
+            Arc::new(|| 0),
+        );
+        assert_eq!(
+            stopped_while_synthesizing
+                .execute(invocation(Some("voice")))
+                .await,
+            MessageVoiceOutcome::Cancelled
+        );
+        let stopped_while_queueing = MessageVoiceService::new_with_synthesis_coordinator(
+            store.clone(),
+            FakeSynthesizer::default(),
+            RefusingPlayback(Some(synthesis.clone())),
+            synthesis,
+            settings(),
+            Arc::new(|| 0),
+        );
+        assert_eq!(
+            stopped_while_queueing
+                .execute(invocation(Some("voice")))
+                .await,
+            MessageVoiceOutcome::Cancelled
+        );
+        stopped_while_synthesizing.flush_telemetry();
+        stopped_while_queueing.flush_telemetry();
+        assert!(!counts_a_playback_failure(&store));
+    }
+
+    #[tokio::test]
+    async fn an_enqueue_failure_still_counts_as_playback_failed() {
+        let store = configured_store();
+        let service = MessageVoiceService::new(
+            store.clone(),
+            FakeSynthesizer::default(),
+            RefusingPlayback::default(),
+            settings(),
+            Arc::new(|| 0),
+        );
+        assert_eq!(
+            service.execute(invocation(Some("voice"))).await,
+            MessageVoiceOutcome::PlaybackFailed
+        );
+        service.flush_telemetry();
+        assert!(counts_a_playback_failure(&store));
     }
 
     #[tokio::test]

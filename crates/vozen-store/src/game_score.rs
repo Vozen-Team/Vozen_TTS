@@ -1,10 +1,11 @@
 //! Durable game-score writes shared by the Rust game runtime.
 //!
-//! The Node manager persists one match as a single transaction: points are accumulated for every
-//! player and exactly one win is awarded to the first player with the highest positive score.
+//! One match is persisted as a single transaction: points are accumulated for every player and one
+//! win is awarded to the player with the highest positive score. A tie awards no win.
 //! Keeping that rule here prevents a future Rust game from partially writing a finished match.
 
 use rusqlite::{OptionalExtension, params};
+use vozen_core::{MatchOutcome, match_outcome};
 
 use crate::{SqliteStore, StoreError, admin_stats::GameScoreRow};
 
@@ -70,9 +71,8 @@ impl SqliteStore {
 
     /// Persists one completed match atomically.
     ///
-    /// `points` is ordered by insertion order. That order is used only to resolve an exact tie,
-    /// matching the JavaScript `Map` traversal in `persistGameScores`. A zero-point match is a
-    /// no-op and does not create leaderboard rows.
+    /// Everybody keeps their points, but only a single highest score earns a win: players who tie
+    /// for first place get none. A zero-point match is a no-op and does not create leaderboard rows.
     pub fn persist_game_scores(
         &self,
         guild_id: &str,
@@ -82,8 +82,6 @@ impl SqliteStore {
             return Ok(());
         }
         let transaction = self.connection().unchecked_transaction()?;
-        let mut top_user: Option<&str> = None;
-        let mut top_points = 0_i64;
         for (user_id, value) in points {
             if *value != 0 {
                 transaction.execute(
@@ -94,12 +92,13 @@ impl SqliteStore {
                     params![guild_id, user_id, value],
                 )?;
             }
-            if *value > top_points {
-                top_points = *value;
-                top_user = Some(user_id);
-            }
         }
-        if let Some(user_id) = top_user {
+        let outcome = match_outcome(
+            points
+                .iter()
+                .map(|(user_id, value)| (user_id.as_str(), *value)),
+        );
+        if let MatchOutcome::Winner(user_id) = outcome {
             transaction.execute(
                 "INSERT INTO game_score (guild_id, user_id, points, wins)
                  VALUES (?1, ?2, 0, 1)
@@ -118,20 +117,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persists_points_and_awards_the_first_positive_highest_score() {
+    fn persists_points_and_awards_the_single_highest_score() {
         let store = SqliteStore::open_in_memory().expect("store");
         store
-            .persist_game_scores(
-                "guild",
-                &[("first".into(), 3), ("winner".into(), 5), ("tie".into(), 5)],
-            )
+            .persist_game_scores("guild", &[("other".into(), 3), ("winner".into(), 5)])
             .expect("scores");
         let rows = store.game_leaderboard("guild", 10).expect("leaderboard");
         assert_eq!(rows[0].user_id, "winner");
         assert_eq!(rows[0].points, 5);
         assert_eq!(rows[0].wins, 1);
-        assert_eq!(rows[1].user_id, "tie");
+        assert_eq!(rows[1].user_id, "other");
         assert_eq!(rows[1].wins, 0);
+    }
+
+    #[test]
+    fn a_tie_keeps_everybodys_points_and_awards_no_win() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .persist_game_scores(
+                "guild",
+                &[("a".into(), 3), ("b".into(), 3), ("c".into(), 1)],
+            )
+            .expect("scores");
+        for (user_id, points) in [("a", 3), ("b", 3), ("c", 1)] {
+            let score = store.game_score("guild", user_id).expect("score");
+            assert_eq!((score.points, score.wins), (points, 0), "{user_id}");
+        }
     }
 
     #[test]

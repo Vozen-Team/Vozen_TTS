@@ -16,9 +16,18 @@ pub struct DiscordIdentity {
     pub avatar_decoration_asset: Option<String>,
 }
 
+/// Why a login could not be confirmed. The site signs the user out only for `Invalid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityError {
+    /// The login was refused.
+    Invalid,
+    /// Discord or the store did not answer, so nothing is known about the login.
+    Unavailable,
+}
+
 /// Boundary for Discord OAuth. Implementations must reject tokens issued to another application
 /// and tokens whose user does not match the OAuth grant.
 #[async_trait]
 pub trait DiscordIdentityVerifier: Send + Sync {
-    async fn resolve_identity(&self, bearer: &str) -> Result<DiscordIdentity, ()>;
+    async fn resolve_identity(&self, bearer: &str) -> Result<DiscordIdentity, IdentityError>;
 }

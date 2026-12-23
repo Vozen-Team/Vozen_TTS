@@ -21,7 +21,10 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use vozen_store::{ChannelProfile, ChannelProfilePatch, GuildConfig, SqliteStore, utc_day_key};
+use vozen_store::{
+    ChannelProfile, ChannelProfilePatch, GuildConfig, SqliteStore, UserEngine, VoiceEffect,
+    utc_day_key,
+};
 
 use crate::bot_profile::{DiscordBotProfile, MAX_PROFILE_BODY, ProfileEdit};
 use crate::dashboard_validation::{
@@ -435,7 +438,15 @@ async fn save_profile(
             .unwrap_or_default(),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &state),
     };
-    match store.save_channel_profile(&guild_id, &channel_id, &update.apply_to(current)) {
+    let next = update.apply_to(current.clone());
+    if turns_on_paid_voice(&current, &next) {
+        match store.is_guild_premium(&guild_id, now_ms()) {
+            Ok(true) => {}
+            Ok(false) => return error(StatusCode::FORBIDDEN, "premium_required", &state),
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &state),
+        }
+    }
+    match store.save_channel_profile(&guild_id, &channel_id, &next) {
         Ok(true) => {}
         Ok(false) => {
             return json_response(
@@ -453,6 +464,18 @@ async fn save_profile(
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &state)
         }
     }
+}
+
+/// Whether a save would turn on a paid voice or effect. One that is already stored may stay, so a
+/// server whose Premium ended can still change its other settings.
+fn turns_on_paid_voice(current: &ChannelProfilePatch, next: &ChannelProfilePatch) -> bool {
+    let paid_engine = next.engine == Some(UserEngine::Kokoro);
+    let paid_effect = next
+        .effect
+        .as_deref()
+        .and_then(VoiceEffect::parse)
+        .is_some_and(VoiceEffect::is_premium);
+    (paid_engine && next.engine != current.engine) || (paid_effect && next.effect != current.effect)
 }
 
 async fn delete_profile(
@@ -564,6 +587,14 @@ fn build_payload_with_options(
     {
         options.voices.insert(0, unavailable(&config.default_voice));
     }
+    for id in [&config.priority_role_id, &config.blocked_role_id]
+        .into_iter()
+        .flatten()
+    {
+        if !options.roles.iter().any(|option| &option.id == id) {
+            options.roles.insert(0, unavailable(id));
+        }
+    }
     Ok(json!({
         "config": config_body(&config),
         "capabilities": {"ttsChannelId":true,"defaultVoice":true,"channelProfiles":true},
@@ -590,10 +621,11 @@ fn profile_body(profile: ChannelProfile) -> Value {
 
 fn engine_name(engine: vozen_store::UserEngine) -> &'static str {
     match engine {
-        vozen_store::UserEngine::Google => "google",
+        // Google HD is retired: an older row is shown as the default Google voice, so sending the
+        // form back never fails on a value that can no longer be chosen.
+        vozen_store::UserEngine::Google | vozen_store::UserEngine::Gcloud => "google",
         vozen_store::UserEngine::Piper => "piper",
         vozen_store::UserEngine::Kokoro => "kokoro",
-        vozen_store::UserEngine::Gcloud => "gcloud",
     }
 }
 
@@ -1019,10 +1051,15 @@ mod tests {
                 }
                 _ => {}
             }
-            for body in [
-                r#"{"avatar":"invalid","nick":"Vozen QA"}"#,
-                r#"{"banner":"invalid"}"#,
-                r#"{"reset":true,"nick":"invalid combination"}"#,
+            for (body, expected) in [
+                (r#"{"avatar":"invalid","nick":"Vozen QA"}"#, expected),
+                (r#"{"banner":"invalid"}"#, expected),
+                (r#"{"reset":true,"avatar":"invalid"}"#, expected),
+                // Removing the images is open to every plan, so this one is always validated.
+                (
+                    r#"{"reset":true,"nick":"invalid combination"}"#,
+                    StatusCode::BAD_REQUEST,
+                ),
             ] {
                 assert_eq!(
                     post(body).await.unwrap().status(),
@@ -1079,6 +1116,114 @@ mod tests {
                 .expect("reload body");
             let reloaded: Value = serde_json::from_slice(&bytes).expect("reload JSON");
             assert_eq!(reloaded["config"]["stayInCall"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_gcloud_override_is_shown_as_google_and_can_be_saved_again() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        assert!(
+            store
+                .save_channel_profile(
+                    GUILD,
+                    CHANNEL,
+                    &ChannelProfilePatch {
+                        engine: Some(vozen_store::UserEngine::Gcloud),
+                        ..ChannelProfilePatch::default()
+                    },
+                )
+                .expect("stored profile")
+        );
+        let app = dashboard_router(DashboardApiConfig {
+            origin: "https://bot.example.com".into(),
+            store: Arc::new(Mutex::new(store)),
+            authorizer: Arc::new(Auth),
+            options: Arc::new(Options),
+            bot_profile: None,
+        })
+        .expect("router");
+        let guild = format!("/api/dashboard/guild/{GUILD}");
+        let loaded = app
+            .clone()
+            .oneshot(request(Method::GET, &guild, Some("good"), ""))
+            .await
+            .expect("load response");
+        assert_eq!(loaded.status(), StatusCode::OK);
+        let bytes = to_bytes(loaded.into_body(), usize::MAX)
+            .await
+            .expect("load body");
+        let loaded: Value = serde_json::from_slice(&bytes).expect("load JSON");
+        let profile = &loaded["channelProfiles"][0];
+        assert_eq!(profile["engine"], "google");
+
+        let uri = format!("/api/dashboard/guild/{GUILD}/profile/{CHANNEL}");
+        for (body, expected) in [
+            (
+                json!({"engine": profile["engine"], "speed": 1.5}).to_string(),
+                StatusCode::OK,
+            ),
+            (
+                json!({"engine": "gcloud"}).to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let saved = app
+                .clone()
+                .oneshot(request(Method::POST, &uri, Some("good"), &body))
+                .await
+                .expect("save response");
+            assert_eq!(saved.status(), expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_roles_missing_from_the_options_are_listed_and_kept() {
+        const BOOSTER: &str = "666666666666666666";
+        const INTEGRATION: &str = "555555555555555555";
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .update_guild_config(
+                GUILD,
+                vozen_store::GuildConfigPatch {
+                    priority_role_id: Some(Some(BOOSTER.into())),
+                    blocked_role_id: Some(Some(INTEGRATION.into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let app = dashboard_router(DashboardApiConfig {
+            origin: "https://bot.example.com".into(),
+            store: Arc::new(Mutex::new(store)),
+            authorizer: Arc::new(Auth),
+            options: Arc::new(Options),
+            bot_profile: None,
+        })
+        .unwrap();
+        let uri = format!("/api/dashboard/guild/{GUILD}");
+        let keep = format!(r#"{{"xsaid":false,"priorityRoleId":"{BOOSTER}"}}"#);
+        for (method, body) in [
+            (Method::GET, ""),
+            (Method::POST, r#"{"xsaid":true}"#),
+            (Method::POST, keep.as_str()),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(method, &uri, Some("good"), body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            let bytes = to_bytes(response.into_body(), 32_768).await.unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["config"]["priorityRoleId"], BOOSTER, "{body}");
+            assert_eq!(payload["config"]["blockedRoleId"], INTEGRATION, "{body}");
+            let roles = payload["options"]["roles"].as_array().unwrap();
+            for id in [BOOSTER, INTEGRATION] {
+                assert!(
+                    roles.contains(&json!({"id":id,"label":id,"unavailable":true})),
+                    "{body}: {id}"
+                );
+            }
+            assert_eq!(roles.len(), 2, "{body}");
         }
     }
 
@@ -1238,6 +1383,79 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_channel_profile_turns_on_paid_voices_only_with_guild_premium() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let app = dashboard_router(DashboardApiConfig {
+            origin: "https://bot.example.com".into(),
+            store: Arc::clone(&store),
+            authorizer: Arc::new(Auth),
+            options: Arc::new(Options),
+            bot_profile: None,
+        })
+        .expect("router");
+        let route = format!("/api/dashboard/guild/{GUILD}/profile/{CHANNEL}");
+        let save = |body: &str| {
+            app.clone()
+                .oneshot(request(Method::POST, &route, Some("good"), body))
+        };
+        let now = now_ms();
+
+        for paid in [r#"{"engine":"kokoro"}"#, r#"{"effect":"demon"}"#] {
+            let refused = save(paid).await.expect("response");
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{paid}");
+            assert_eq!(
+                to_bytes(refused.into_body(), 1024)
+                    .await
+                    .expect("body")
+                    .as_ref(),
+                br#"{"error":"premium_required"}"#
+            );
+        }
+        let free = save(r#"{"engine":"piper","effect":"robot"}"#).await;
+        assert_eq!(free.expect("response").status(), StatusCode::OK);
+
+        // Turned on while Premium was active, which has ended since.
+        store
+            .lock()
+            .expect("store")
+            .save_channel_profile(
+                GUILD,
+                CHANNEL,
+                &ChannelProfilePatch {
+                    engine: Some(UserEngine::Kokoro),
+                    effect: Some("demon".into()),
+                    ..ChannelProfilePatch::default()
+                },
+            )
+            .expect("stored profile");
+        store
+            .lock()
+            .expect("store")
+            .grant_guild_premium(GUILD, 1, "fixture", now - 2 * 24 * 60 * 60 * 1_000)
+            .expect("expired premium");
+        for (body, expected) in [
+            (
+                r#"{"engine":"kokoro","effect":"demon","maxChars":500}"#,
+                StatusCode::OK,
+            ),
+            (r#"{"effect":"deep"}"#, StatusCode::FORBIDDEN),
+            (r#"{"engine":null,"effect":null}"#, StatusCode::OK),
+            (r#"{"engine":"kokoro"}"#, StatusCode::FORBIDDEN),
+        ] {
+            let response = save(body).await.expect("response");
+            assert_eq!(response.status(), expected, "{body}");
+        }
+
+        store
+            .lock()
+            .expect("store")
+            .grant_guild_premium(GUILD, 1, "fixture", now)
+            .expect("premium");
+        let paid = save(r#"{"engine":"kokoro","effect":"demon"}"#).await;
+        assert_eq!(paid.expect("response").status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -39,17 +39,26 @@ pub enum TranslationReservationDenial {
     UserQuota,
 }
 
+/// Deletes the server's mappings and member preferences. The caller owns the transaction.
+pub(crate) fn delete_translation_config(
+    transaction: &rusqlite::Transaction<'_>,
+    guild_id: &str,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "DELETE FROM translation_mapping WHERE guild_id = ?1",
+        [guild_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM translation_preference WHERE guild_id = ?1",
+        [guild_id],
+    )?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub fn clear_translation_config(&self, guild_id: &str) -> Result<(), StoreError> {
         let transaction = self.connection().unchecked_transaction()?;
-        transaction.execute(
-            "DELETE FROM translation_mapping WHERE guild_id = ?1",
-            [guild_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM translation_preference WHERE guild_id = ?1",
-            [guild_id],
-        )?;
+        delete_translation_config(&transaction, guild_id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -228,7 +237,7 @@ impl SqliteStore {
     }
 }
 
-fn rolling_window_start(day: &str) -> Result<String, StoreError> {
+pub(crate) fn rolling_window_start(day: &str) -> Result<String, StoreError> {
     let date = Date::parse(day, &Iso8601::DATE).map_err(|_| StoreError::InvalidTranslationDay)?;
     (date - Duration::days(29))
         .format(&Iso8601::DATE)

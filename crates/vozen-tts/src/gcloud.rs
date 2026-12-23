@@ -328,6 +328,7 @@ mod tests {
             single_voice: None,
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         }
     }
 

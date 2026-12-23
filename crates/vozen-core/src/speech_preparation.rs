@@ -73,7 +73,12 @@ pub fn prepare_speech(input: SpeechPreparationInput<'_>) -> PreparedSpeech {
     let speed = input
         .user_voice
         .map_or(input.default_speed, |voice| voice.speed);
-    let preferred = preferred_model(&input);
+    let preferred = preferred_model(
+        input.user_voice.map(|voice| voice.model.as_str()),
+        input.guild_default_voice,
+        input.default_voice,
+        input.available_models,
+    );
     let engine = preferred_engine(&input);
     let pronounced = apply_pronunciation_checked(input.personal, input.pronunciations);
     let rejected_expansion = pronounced.is_none();
@@ -96,6 +101,7 @@ pub fn prepare_speech(input: SpeechPreparationInput<'_>) -> PreparedSpeech {
                 single_voice: Some(true),
                 emphasis_source: Some(spoken.clone()),
                 lead_silence_ms: 0,
+                effect: None,
             },
             spoken,
         }
@@ -117,23 +123,49 @@ pub fn prepare_speech(input: SpeechPreparationInput<'_>) -> PreparedSpeech {
     prepared
 }
 
-fn preferred_model(input: &SpeechPreparationInput<'_>) -> String {
+/// The model that reads the body of a message, known before the text is cleaned.
+pub fn body_model(
+    user_model: Option<&str>,
+    guild_default_voice: Option<&str>,
+    default_voice: &str,
+    available_models: &[String],
+    auto_detect: bool,
+    detected_language: Option<&str>,
+) -> String {
+    let preferred = preferred_model(
+        user_model,
+        guild_default_voice,
+        default_voice,
+        available_models,
+    );
+    if auto_detect {
+        pick_voice_for_language(
+            detected_language.unwrap_or(""),
+            available_models,
+            &preferred,
+        )
+    } else {
+        preferred
+    }
+}
+
+fn preferred_model(
+    user_model: Option<&str>,
+    guild_default_voice: Option<&str>,
+    default_voice: &str,
+    available_models: &[String],
+) -> String {
     let configured = [
-        input.user_voice.map(|voice| voice.model.as_str()),
-        input.guild_default_voice.filter(|model| !model.is_empty()),
-        (!input.default_voice.is_empty()).then_some(input.default_voice),
+        user_model,
+        guild_default_voice.filter(|model| !model.is_empty()),
+        (!default_voice.is_empty()).then_some(default_voice),
     ];
     configured
         .into_iter()
         .flatten()
-        .find(|model| {
-            input
-                .available_models
-                .iter()
-                .any(|available| available == *model)
-        })
+        .find(|model| available_models.iter().any(|available| available == *model))
         .map(str::to_owned)
-        .or_else(|| input.available_models.first().cloned())
+        .or_else(|| available_models.first().cloned())
         .or_else(|| configured.into_iter().flatten().next().map(str::to_owned))
         .unwrap_or_else(|| "en_US-amy-medium".to_owned())
 }
@@ -196,6 +228,7 @@ fn prepare_detected(
             single_voice: None,
             emphasis_source: Some(spoken.clone()),
             lead_silence_ms: 0,
+            effect: None,
         },
         spoken,
     }
@@ -253,6 +286,8 @@ fn decorate_announcements(
 
 struct Phrases {
     said: &'static str,
+    someone: &'static str,
+    channel: &'static str,
     link: &'static str,
     gif: &'static str,
     image: &'static str,
@@ -268,6 +303,8 @@ struct Phrases {
 
 const EN: Phrases = Phrases {
     said: "said",
+    someone: "someone",
+    channel: "a channel",
     link: "a link",
     gif: "a gif",
     image: "an image",
@@ -282,6 +319,8 @@ const EN: Phrases = Phrases {
 };
 const PT: Phrases = Phrases {
     said: "disse",
+    someone: "alguém",
+    channel: "um canal",
     link: "um link",
     gif: "um gif",
     image: "uma imagem",
@@ -296,6 +335,8 @@ const PT: Phrases = Phrases {
 };
 const ES: Phrases = Phrases {
     said: "dijo",
+    someone: "alguien",
+    channel: "un canal",
     link: "un enlace",
     gif: "un gif",
     image: "una imagen",
@@ -310,6 +351,8 @@ const ES: Phrases = Phrases {
 };
 const FR: Phrases = Phrases {
     said: "a dit",
+    someone: "quelqu'un",
+    channel: "un salon",
     link: "un lien",
     gif: "un gif",
     image: "une image",
@@ -324,6 +367,8 @@ const FR: Phrases = Phrases {
 };
 const DE: Phrases = Phrases {
     said: "sagt",
+    someone: "jemand",
+    channel: "ein Kanal",
     link: "ein Link",
     gif: "ein GIF",
     image: "ein Bild",
@@ -338,6 +383,8 @@ const DE: Phrases = Phrases {
 };
 const IT: Phrases = Phrases {
     said: "ha detto",
+    someone: "qualcuno",
+    channel: "un canale",
     link: "un link",
     gif: "una gif",
     image: "un'immagine",
@@ -352,6 +399,8 @@ const IT: Phrases = Phrases {
 };
 const NL: Phrases = Phrases {
     said: "zei",
+    someone: "iemand",
+    channel: "een kanaal",
     link: "een link",
     gif: "een gif",
     image: "een afbeelding",
@@ -366,6 +415,8 @@ const NL: Phrases = Phrases {
 };
 const PL: Phrases = Phrases {
     said: "powiedział",
+    someone: "ktoś",
+    channel: "kanał",
     link: "link",
     gif: "gif",
     image: "obraz",
@@ -380,6 +431,8 @@ const PL: Phrases = Phrases {
 };
 const RU: Phrases = Phrases {
     said: "сказал",
+    someone: "кто-то",
+    channel: "канал",
     link: "ссылка",
     gif: "гиф",
     image: "изображение",
@@ -405,6 +458,16 @@ fn phrases_for_model(model: &str) -> &'static Phrases {
         Some("ru") => &RU,
         _ => &EN,
     }
+}
+
+/// Read for a member whose name is not known, in the language of the voice.
+pub fn generic_member_word(model: &str) -> &'static str {
+    phrases_for_model(model).someone
+}
+
+/// Read for a channel whose name is not known, in the language of the voice.
+pub fn generic_channel_word(model: &str) -> &'static str {
+    phrases_for_model(model).channel
 }
 
 fn media_phrase(item: &MediaAnnouncement, phrases: &Phrases) -> String {

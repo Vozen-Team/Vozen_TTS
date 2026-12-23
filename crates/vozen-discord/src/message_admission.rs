@@ -157,7 +157,8 @@ pub fn should_attempt_autojoin(
 /// Resolves the passive text-channel trigger. Auto-join is intentionally a trigger in the
 /// configured TTS channel as well: `/config auto-join` promises to join when someone types there,
 /// even when the older standalone `autoread` toggle is off. An explicit channel override still
-/// wins, including `auto_read = false`.
+/// wins, including `auto_read = false`. A profile that leaves `auto_read` unset inherits this
+/// server value, so it never enables or disables the trigger by itself.
 fn effective_auto_read(
     config: &GuildConfig,
     profile: Option<&ChannelProfile>,
@@ -166,8 +167,7 @@ fn effective_auto_read(
     profile
         .and_then(|profile| profile.auto_read)
         .unwrap_or_else(|| {
-            profile.is_none()
-                && config.tts_channel_id.as_deref() == Some(channel_id)
+            config.tts_channel_id.as_deref() == Some(channel_id)
                 && (config.autoread || config.autojoin)
         })
 }
@@ -368,6 +368,91 @@ mod tests {
                 reason: MessageSpeechDenial::NotTriggered
             }
         );
+    }
+
+    fn store_reading_text_with_profile(
+        channel_id: &str,
+        profile: &ChannelProfilePatch,
+    ) -> SqliteStore {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .update_guild_config(
+                "guild",
+                GuildConfigPatch {
+                    autoread: Some(true),
+                    autojoin: Some(true),
+                    tts_channel_id: Some(Some("text".into())),
+                    ..GuildConfigPatch::default()
+                },
+            )
+            .expect("config");
+        assert!(
+            store
+                .save_channel_profile("guild", channel_id, profile)
+                .expect("profile")
+        );
+        assert!(
+            store
+                .channel_profile("guild", channel_id)
+                .expect("saved profile")
+                .is_some()
+        );
+        store
+    }
+
+    #[test]
+    fn a_profile_with_unset_auto_read_inherits_the_tts_channel_setting() {
+        let store = store_reading_text_with_profile(
+            "text",
+            &ChannelProfilePatch {
+                default_voice: Some("en_US-amy-medium".into()),
+                ..ChannelProfilePatch::default()
+            },
+        );
+        assert_eq!(
+            admit_discord_message(&store, facts()).expect("admission"),
+            MessageSpeechDecision::Allowed {
+                lane: QueueLane::Standard
+            }
+        );
+        let mut outside_call = facts();
+        outside_call.bot_voice_channel_id = None;
+        assert!(should_attempt_autojoin(&store, outside_call).expect("autojoin"));
+    }
+
+    #[test]
+    fn a_profile_with_unset_auto_read_never_enables_another_channel() {
+        let store = store_reading_text_with_profile("other", &ChannelProfilePatch::default());
+        let mut other = facts();
+        other.channel_id = "other";
+        assert_eq!(
+            admit_discord_message(&store, other).expect("admission"),
+            MessageSpeechDecision::Denied {
+                reason: MessageSpeechDenial::NotTriggered
+            }
+        );
+        other.bot_voice_channel_id = None;
+        assert!(!should_attempt_autojoin(&store, other).expect("autojoin"));
+    }
+
+    #[test]
+    fn an_explicit_auto_read_off_still_silences_the_tts_channel() {
+        let store = store_reading_text_with_profile(
+            "text",
+            &ChannelProfilePatch {
+                auto_read: Some(false),
+                ..ChannelProfilePatch::default()
+            },
+        );
+        assert_eq!(
+            admit_discord_message(&store, facts()).expect("admission"),
+            MessageSpeechDecision::Denied {
+                reason: MessageSpeechDenial::NotTriggered
+            }
+        );
+        let mut outside_call = facts();
+        outside_call.bot_voice_channel_id = None;
+        assert!(!should_attempt_autojoin(&store, outside_call).expect("autojoin"));
     }
 
     #[test]

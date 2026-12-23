@@ -34,7 +34,7 @@ voice channel, type in the text channel, and you're done.
   there. No prefixes. It also reads mentions of and replies to the bot.
 - **A voice per person** — everyone picks their own voice, speed and engine with
   `/voice config`, saves favourites/recent voices, and reads all of their messages in it.
-- **35 languages, with optional automatic detection** — choose any of the 38 voices,
+- **65+ languages, with optional automatic detection** — choose from 50+ Piper voices,
   or opt in to per-message detection with `/voice detection on`.
 - **Says who's talking** — "Sam said hello", with nicknames you can set yourself.
 - **Reads Discord, not markup** — emoji, links, code blocks, spoilers and mentions
@@ -71,14 +71,18 @@ voice channel, type in the text channel, and you're done.
 | `/help`                           | The full command list                                |
 | `/privacy erase`                  | Delete your erasable personal data from Vozen        |
 
+`/leave`, `/skip` and `/shut-up` are for people in Vozen's call and for members with
+**Manage Server**. Once nobody is left in the call, anyone can use them.
+
 ## Premium
 
 Vozen's Piper-powered core is free and always will be. **Plus** unlocks personal
-Kokoro, Google HD, all voice effects and higher personal limits on every server.
+Kokoro, all voice effects and higher personal limits on every server.
 **Premium** unlocks those voice perks for the server, plus higher
-server limits. Live voice transcription is a server Premium feature.
+server limits. Live voice transcription needs Plus or Premium: 60 minutes a day with
+Plus, 30 minutes a day for each member with server Premium.
 
-**[→ Plans and prices at vozen.org](https://vozen.org/#premium)** · run `/premium info`
+**[→ Plans and prices at vozen.org](https://vozen.org/premium#plans)** · run `/premium info`
 in Discord to see what you have.
 
 ## Support

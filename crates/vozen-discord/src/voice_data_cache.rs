@@ -43,6 +43,7 @@ impl VoiceDataSnapshot {
         self.preparation.guild = guild;
         self.preparation.profile = profile;
         self.preparation.user_voice = store.get_user_voice(guild_id, user_id)?;
+        self.preparation.personal_effect = store.voice_effect(guild_id, user_id)?;
         // Moderation must not lag the replica: a newly blocked word applies to the next message.
         self.preparation.blocklist = store.get_blocklist(guild_id)?;
         Ok(())
@@ -154,10 +155,10 @@ fn load_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vozen_store::GuildConfigPatch;
+    use vozen_store::{GuildConfigPatch, VoiceEffect};
 
     #[test]
-    fn live_refresh_reads_blocklist_from_the_authoritative_store() {
+    fn live_refresh_reads_blocklist_and_effect_from_the_authoritative_store() {
         let replica = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("replica")));
         let authority = SqliteStore::open_in_memory().expect("authority");
         let cache = VoiceDataCache::default();
@@ -166,10 +167,14 @@ mod tests {
             .expect("replica snapshot");
         assert!(snapshot.preparation.blocklist.is_empty());
         authority.add_blockword("guild", "secret").expect("block");
+        authority
+            .set_voice_effect("guild", "user", VoiceEffect::Robot)
+            .expect("effect");
         snapshot
             .refresh_live_settings(&authority, "guild", "channel", "user")
             .expect("refresh");
         assert_eq!(snapshot.preparation.blocklist, vec!["secret".to_owned()]);
+        assert_eq!(snapshot.preparation.personal_effect, VoiceEffect::Robot);
     }
 
     #[test]

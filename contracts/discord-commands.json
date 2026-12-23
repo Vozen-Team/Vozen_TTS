@@ -732,7 +732,7 @@
         {
           "type": 1,
           "name": "start",
-          "description": "Start transcribing the voice call to this channel (Manage Server, Premium)",
+          "description": "Start transcribing the voice call to this channel (Manage Server, Plus or Premium)",
           "options": [
             {
               "autocomplete": true,
@@ -757,7 +757,7 @@
         }
       ],
       "name": "transcribe",
-      "description": "Live speech-to-text: transcribe consenting speakers to this channel (Premium)",
+      "description": "Live speech-to-text: transcribe consenting speakers to this channel (Plus or Premium)",
       "contexts": [0],
       "integration_types": [0],
       "type": 1
@@ -1405,6 +1405,7 @@
               "description": "Remove a word",
               "options": [
                 {
+                  "autocomplete": true,
                   "type": 3,
                   "name": "word",
                   "description": "Word to unblock",

@@ -24,6 +24,13 @@ pub const GTTS_TIMEOUT: Duration = Duration::from_secs(15);
 pub const GTTS_CONVERSION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const GTTS_RETRY_BASE: Duration = Duration::from_millis(300);
 
+/// Google speaks plain `pt` with a Brazilian accent; the European voice has its own code.
+const EUROPEAN_PORTUGUESE: &str = "pt-PT";
+const GENERIC_PORTUGUESE: &str = "pt";
+
+/// The free endpoint answers HTTP 400 to every request in these languages.
+const UNSUPPORTED_LANGUAGES: [&str; 5] = ["fa", "ka", "kk", "lb", "sl"];
+
 #[derive(Clone)]
 pub struct GttsOptions {
     pub ffmpeg: PathBuf,
@@ -131,7 +138,24 @@ impl GttsEngine {
             return Ok(destination);
         }
 
-        let language = gtts_lang_of_model(&request.model);
+        let mp3 = with_portuguese_fallback(gtts_lang_of_model(&request.model), |language| {
+            self.fetch_chunks(chunks.clone(), language)
+        })
+        .await?;
+        let wav = self.convert_mp3(&mp3, request.speed).await?;
+        let wav = if lead_silence_ms > 0 {
+            prepend_silence_wav(&wav, lead_silence_ms)?
+        } else {
+            wav
+        };
+        self.write_cached_wav(destination, wav).await
+    }
+
+    async fn fetch_chunks(
+        &self,
+        chunks: Vec<String>,
+        language: String,
+    ) -> Result<Vec<u8>, TtsError> {
         let jobs = chunks.into_iter().enumerate().map(|(index, chunk)| {
             let language = language.clone();
             async move {
@@ -148,13 +172,7 @@ impl GttsEngine {
         for (_, result) in results {
             mp3.extend(result?);
         }
-        let wav = self.convert_mp3(&mp3, request.speed).await?;
-        let wav = if lead_silence_ms > 0 {
-            prepend_silence_wav(&wav, lead_silence_ms)?
-        } else {
-            wav
-        };
-        self.write_cached_wav(destination, wav).await
+        Ok(mp3)
     }
 
     async fn fetch_chunk_with_retry(
@@ -206,13 +224,13 @@ impl GttsEngine {
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                     TtsError::GttsRequest
                 } else {
-                    TtsError::GttsResponse
+                    invalid_response(status, language)
                 },
             );
         }
         let bytes = response.bytes().await.map_err(|_| TtsError::GttsRequest)?;
         if bytes.is_empty() {
-            return Err(TtsError::GttsResponse);
+            return Err(invalid_response(status, language));
         }
         Ok(bytes.to_vec())
     }
@@ -293,10 +311,37 @@ impl GttsEngine {
     }
 }
 
+/// Says which language Google refused. The text of the message is never logged.
+fn invalid_response(status: reqwest::StatusCode, language: &str) -> TtsError {
+    eprintln!(
+        "[tts:gtts] invalid response status={} language={language}",
+        status.as_u16()
+    );
+    TtsError::GttsResponse
+}
+
+/// There is no Piper voice for European Portuguese, so a refused `pt-PT` would end in silence.
+/// The whole message is then asked for once more in generic Portuguese, so that one message never
+/// mixes two accents.
+async fn with_portuguese_fallback<F, Fut>(language: String, fetch: F) -> Result<Vec<u8>, TtsError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, TtsError>>,
+{
+    let european = language == EUROPEAN_PORTUGUESE;
+    match fetch(language).await {
+        Err(TtsError::GttsResponse) if european => fetch(GENERIC_PORTUGUESE.to_owned()).await,
+        result => result,
+    }
+}
+
 pub fn gtts_lang_of_model(model: &str) -> String {
     let Some((prefix, _)) = model.split_once('_') else {
         return "en".to_owned();
     };
+    if model.starts_with("pt_PT") {
+        return EUROPEAN_PORTUGUESE.to_owned();
+    }
     let prefix = prefix.to_ascii_lowercase();
     if prefix.is_empty() {
         "en".to_owned()
@@ -309,6 +354,12 @@ pub fn gtts_lang_of_model(model: &str) -> String {
     } else {
         prefix
     }
+}
+
+/// Whether the free Google endpoint has any voice for the language of this model.
+#[must_use]
+pub fn gtts_supports(model: &str) -> bool {
+    !UNSUPPORTED_LANGUAGES.contains(&gtts_lang_of_model(model).as_str())
 }
 
 pub fn chunk_text(text: &str, max: usize) -> Vec<String> {
@@ -372,12 +423,83 @@ mod tests {
 
     #[test]
     fn maps_model_locales_like_node_gtts() {
-        assert_eq!(gtts_lang_of_model("pt_PT-tugao-medium"), "pt");
+        assert_eq!(gtts_lang_of_model("pt_PT-tugao-medium"), "pt-PT");
+        assert_eq!(gtts_lang_of_model("pt_PT-google-medium"), "pt-PT");
+        assert_eq!(gtts_lang_of_model("pt_BR-faber-medium"), "pt");
         assert_eq!(gtts_lang_of_model("zh_CN-huayan-medium"), "zh-CN");
         assert_eq!(gtts_lang_of_model("he_IL-google-medium"), "iw");
         assert_eq!(gtts_lang_of_model("jv_ID-google-medium"), "jw");
         assert_eq!(gtts_lang_of_model("yue_HK-google-medium"), "yue");
         assert_eq!(gtts_lang_of_model("unknown"), "en");
+    }
+
+    #[test]
+    fn knows_the_languages_the_free_google_endpoint_refuses() {
+        for model in [
+            "fa_IR-amir-medium",
+            "ka_GE-natia-medium",
+            "kk_KZ-google-medium",
+            "lb_LU-marylux-medium",
+            "sl_SI-artur-medium",
+        ] {
+            assert!(!gtts_supports(model), "{model}");
+        }
+        for model in [
+            "en_US-amy-medium",
+            "pt_PT-google-medium",
+            "sk_SK-lili-medium",
+        ] {
+            assert!(gtts_supports(model), "{model}");
+        }
+    }
+
+    /// Runs the fallback against a Google that answers `error` for every language in `refused`.
+    /// Also returns the languages it was asked for, in order.
+    async fn ask_google(
+        language: &str,
+        refused: &[&str],
+        error: fn() -> TtsError,
+    ) -> (Result<Vec<u8>, TtsError>, Vec<String>) {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let result = with_portuguese_fallback(language.to_owned(), |language| {
+            let answer = if refused.contains(&language.as_str()) {
+                Err(error())
+            } else {
+                Ok(language.clone().into_bytes())
+            };
+            asked.lock().expect("asked").push(language);
+            async move { answer }
+        })
+        .await;
+        (result, asked.into_inner().expect("asked"))
+    }
+
+    #[tokio::test]
+    async fn european_portuguese_falls_back_to_generic_portuguese_when_google_refuses() {
+        let (speech, asked) = ask_google("pt-PT", &["pt-PT"], || TtsError::GttsResponse).await;
+        assert_eq!(speech.expect("generic Portuguese"), b"pt");
+        assert_eq!(asked, ["pt-PT", "pt"]);
+
+        let (speech, asked) = ask_google("pt-PT", &[], || TtsError::GttsResponse).await;
+        assert_eq!(speech.expect("European Portuguese"), b"pt-PT");
+        assert_eq!(asked, ["pt-PT"]);
+    }
+
+    #[tokio::test]
+    async fn generic_portuguese_is_asked_once_and_only_for_a_refused_european_voice() {
+        let (speech, asked) =
+            ask_google("pt-PT", &["pt-PT", "pt"], || TtsError::GttsResponse).await;
+        assert!(matches!(speech, Err(TtsError::GttsResponse)));
+        assert_eq!(asked, ["pt-PT", "pt"]);
+
+        // A rate limit or an outage hits both codes alike, so asking again would only add load.
+        let (speech, asked) = ask_google("pt-PT", &["pt-PT"], || TtsError::GttsRequest).await;
+        assert!(matches!(speech, Err(TtsError::GttsRequest)));
+        assert_eq!(asked, ["pt-PT"]);
+
+        let (speech, asked) = ask_google("fr", &["fr"], || TtsError::GttsResponse).await;
+        assert!(matches!(speech, Err(TtsError::GttsResponse)));
+        assert_eq!(asked, ["fr"]);
     }
 
     #[test]

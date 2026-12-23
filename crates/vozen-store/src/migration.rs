@@ -136,6 +136,23 @@ pub(crate) fn migrate_legacy_schema(connection: &Connection) -> Result<(), Store
            PRIMARY KEY (guild_id, user_id)
          );",
     )?;
+    // The installed Piper cannot speak with this Chinese model, so everyone who chose it already
+    // heard Google. Piper has no file for the Google voice: that engine choice moves with it.
+    connection.execute_batch(
+        "UPDATE user_voice
+         SET voice_model = 'zh_CN-google-medium',
+             engine = CASE engine WHEN 'piper' THEN 'google' ELSE engine END
+         WHERE voice_model = 'zh_CN-chaowen-medium';
+         UPDATE channel_profile
+         SET default_voice = 'zh_CN-google-medium',
+             engine = CASE engine WHEN 'piper' THEN 'google' ELSE engine END
+         WHERE default_voice = 'zh_CN-chaowen-medium';
+         UPDATE guild_config SET default_voice = 'zh_CN-google-medium'
+         WHERE default_voice = 'zh_CN-chaowen-medium';
+         UPDATE OR IGNORE user_voice_favorite SET voice_model = 'zh_CN-google-medium'
+         WHERE voice_model = 'zh_CN-chaowen-medium';
+         DELETE FROM user_voice_favorite WHERE voice_model = 'zh_CN-chaowen-medium';",
+    )?;
     // This table stores one aggregate total per UTC day for the private owner panel. It contains
     // no member, username or guild identifiers and is intentionally additive/idempotent.
     connection.execute_batch(
@@ -375,6 +392,75 @@ mod tests {
                 .expect("optin present")
         );
         drop(store);
+        let _ = remove_file(&path);
+        let _ = remove_file(format!("{}-wal", path.display()));
+        let _ = remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn moves_choices_of_the_broken_chinese_voice_to_the_google_one() {
+        let path = temporary_database_path();
+        let store = SqliteStore::open(&path).expect("initial database");
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO user_voice (guild_id, user_id, voice_model, speed, engine)
+                 VALUES
+                   ('guild', 'a', 'zh_CN-chaowen-medium', 1.2, 'piper'),
+                   ('guild', 'b', 'zh_CN-chaowen-medium', 1.0, 'kokoro'),
+                   ('guild', 'c', 'en_US-amy-medium', 1.0, 'piper');
+                 INSERT INTO guild_config (guild_id, default_voice)
+                 VALUES ('guild', 'zh_CN-chaowen-medium');
+                 INSERT INTO channel_profile (guild_id, channel_id, default_voice, engine)
+                 VALUES
+                   ('guild', 'a', 'zh_CN-chaowen-medium', 'piper'),
+                   ('guild', 'b', 'zh_CN-chaowen-medium', NULL);
+                 INSERT INTO user_voice_favorite (user_id, voice_model, created_at)
+                 VALUES
+                   ('a', 'zh_CN-chaowen-medium', 1),
+                   ('b', 'zh_CN-chaowen-medium', 1),
+                   ('b', 'zh_CN-google-medium', 2);",
+            )
+            .expect("saved choices");
+        drop(store);
+
+        for _ in 0..2 {
+            let reopened = SqliteStore::open(&path).expect("migrate");
+            let read = |sql: &str| {
+                reopened
+                    .connection()
+                    .query_row(sql, [], |row| row.get::<_, String>(0))
+                    .expect("saved choices")
+            };
+            assert_eq!(
+                read(
+                    "SELECT group_concat(voice_model || ' ' || speed || ' ' || engine, ', ')
+                     FROM (SELECT * FROM user_voice ORDER BY user_id)"
+                ),
+                "zh_CN-google-medium 1.2 google, zh_CN-google-medium 1.0 kokoro, \
+                 en_US-amy-medium 1.0 piper"
+            );
+            assert_eq!(
+                read("SELECT default_voice FROM guild_config"),
+                "zh_CN-google-medium"
+            );
+            assert_eq!(
+                read(
+                    "SELECT group_concat(default_voice || ' ' || ifnull(engine, 'none'), ', ')
+                     FROM (SELECT * FROM channel_profile ORDER BY channel_id)"
+                ),
+                "zh_CN-google-medium google, zh_CN-google-medium none"
+            );
+            assert_eq!(
+                read(
+                    "SELECT group_concat(user_id || ' ' || voice_model, ', ')
+                     FROM (SELECT * FROM user_voice_favorite ORDER BY user_id)"
+                ),
+                "a zh_CN-google-medium, b zh_CN-google-medium"
+            );
+            drop(reopened);
+        }
+
         let _ = remove_file(&path);
         let _ = remove_file(format!("{}-wal", path.display()));
         let _ = remove_file(format!("{}-shm", path.display()));

@@ -1,6 +1,9 @@
 //! Lifecycle adapter for the turn-based Word Chain game.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use vozen_core::{ChainValidationReason, WordChainConfig, WordChainEngine};
 
@@ -79,7 +82,7 @@ enum Phase {
 pub struct WordChainDriver {
     language: String,
     engine: Option<WordChainEngine>,
-    words: Vec<String>,
+    words: Arc<BTreeSet<String>>,
     seed: u64,
     phase: Phase,
     deadline_ms: Option<i64>,
@@ -96,7 +99,7 @@ pub struct WordChainGameDriver {
 
 impl WordChainGameDriver {
     #[must_use]
-    pub fn new(language: impl Into<String>, words: Vec<String>, seed: u64) -> Self {
+    pub fn new(language: impl Into<String>, words: Arc<BTreeSet<String>>, seed: u64) -> Self {
         Self {
             inner: WordChainDriver::new(language, words, seed),
         }
@@ -169,7 +172,7 @@ fn to_manager_actions(action: WordChainDriverAction) -> Vec<GameDriverAction> {
 
 impl WordChainDriver {
     #[must_use]
-    pub fn new(language: impl Into<String>, words: Vec<String>, seed: u64) -> Self {
+    pub fn new(language: impl Into<String>, words: Arc<BTreeSet<String>>, seed: u64) -> Self {
         Self {
             language: language.into(),
             engine: None,
@@ -280,8 +283,8 @@ impl WordChainDriver {
         }
         self.phase = Phase::Playing;
         self.index = 0;
-        self.engine = Some(WordChainEngine::new(
-            self.words.clone(),
+        self.engine = Some(WordChainEngine::with_dictionary(
+            Arc::clone(&self.words),
             self.seed,
             WordChainConfig::default(),
         ));
@@ -389,8 +392,8 @@ mod tests {
     use super::*;
     use crate::{GameManager, GameManagerEvent, GameSession, StartGameResult};
 
-    fn words() -> Vec<String> {
-        vec!["cat".into(), "tea".into(), "apple".into(), "egg".into()]
+    fn words() -> Arc<BTreeSet<String>> {
+        Arc::new(["cat", "tea", "apple", "egg"].map(String::from).into())
     }
 
     #[test]
@@ -421,8 +424,9 @@ mod tests {
             _ => unreachable!(),
         };
         let candidate = words()
-            .into_iter()
+            .iter()
             .find(|word| word.starts_with(letter))
+            .cloned()
             .expect("candidate");
         assert!(matches!(
             driver.message(20_001, "u2", "Kai", &candidate).as_slice(),

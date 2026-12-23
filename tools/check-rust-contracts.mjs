@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -43,6 +43,30 @@ assertUnique(
   'Discord command paths',
 );
 
+// The public documents tell people which command to run, so every command they name must exist.
+function commandExists([name, ...rest], options = commands.public_commands) {
+  const subcommands = options.filter((option) => option.type === 1 || option.type === 2);
+  // After a command without subcommands come its arguments, as in `/voice detection on`.
+  if (name === undefined || subcommands.length === 0) return true;
+  const command = subcommands.find((option) => option.name === name);
+  return command !== undefined && commandExists(rest, command.options ?? []);
+}
+for (const document of ['PRIVACY.md', 'TERMS.md', 'README.md']) {
+  const text = readFileSync(resolve(root, document), 'utf8');
+  for (const [, code] of text.matchAll(/`([^`\r\n]+)`/g)) {
+    if (!code.startsWith('/') || /^\/(?:api|tmp)\b/.test(code)) continue;
+    assert(
+      commandExists(code.slice(1).split(' ')),
+      `${document} names a command that does not exist: ${code}`,
+    );
+  }
+  // An exact count goes stale with every new voice: write a rounded one, such as `50+ voices`.
+  assert(
+    !/\d (?:\w+ )?(?:voices|languages)\b/.test(text),
+    `${document} gives an exact number of voices or languages`,
+  );
+}
+
 const schema = readJson('contracts/sqlite-schema.json');
 assert(schema.schema_version === 1, 'SQLite contract schema must be version 1');
 assert(schema.objects?.length > 0, 'SQLite contract must contain objects');
@@ -62,12 +86,23 @@ assert(voiceI18n.schema_version === 1, 'voice response contract schema must be v
 assert(voiceI18n.default_locale === 'en', 'voice response contract must default to English');
 assertUnique(voiceI18n.supported_locales, 'voice response locales');
 assertUnique(voiceI18n.keys, 'voice response keys');
-const voicePreferenceSink = readFileSync(
-  resolve(root, 'crates/vozen-runtime/src/voice_preference_sink.rs'),
-  'utf8',
-);
-for (const [, key] of voicePreferenceSink.matchAll(/"(voice\.[a-zA-Z]+(?:\.[a-zA-Z]+)*)"/g)) {
-  assert(voiceI18n.keys.includes(key), `voice response contract is missing runtime key ${key}`);
+// A key the catalogue lacks renders nothing, without an error, so every key written literally in
+// the bot must exist: those given to the localizer and those in a namespace of the catalogue.
+const notCatalogueKeys = new Set(['tts.db', 'voice.wav', 'vote.create']);
+const voiceNamespaces = new Set(voiceI18n.keys.map((key) => key.split('.')[0]));
+const rustSources = readdirSync(resolve(root, 'crates'), { recursive: true, encoding: 'utf8' });
+for (const path of rustSources.filter((file) => file.endsWith('.rs'))) {
+  const source = readFileSync(resolve(root, 'crates', path), 'utf8');
+  const rendered = [...source.matchAll(/\.(?:render_key|render|message)\(\s*"([^"]+)"/g)];
+  const named = [...source.matchAll(/"(([a-zA-Z]+)(?:\.[a-zA-Z0-9-]+)+)"/g)].filter(
+    ([, key, namespace]) => voiceNamespaces.has(namespace) && !notCatalogueKeys.has(key),
+  );
+  for (const [, key] of [...rendered, ...named]) {
+    assert(
+      voiceI18n.keys.includes(key),
+      `voice response contract is missing runtime key ${key} (crates/${path})`,
+    );
+  }
 }
 for (const locale of voiceI18n.supported_locales) {
   const messages = voiceI18n.messages?.[locale];
@@ -79,6 +114,15 @@ for (const locale of voiceI18n.supported_locales) {
   assert(
     Object.values(messages).every((message) => typeof message === 'string' && message.trim()),
     `voice response locale ${locale} contains an empty message`,
+  );
+  // Prices are published only on the site, so a message can never disagree with them.
+  assert(
+    Object.values(messages).every((message) => !/€|\d[.,]\d{2}(?!\d)/.test(message)),
+    `voice response locale ${locale} quotes a price`,
+  );
+  assert(
+    Object.values(messages).every((message) => !/google hd/i.test(message)),
+    `voice response locale ${locale} offers the retired Google HD voice`,
   );
 }
 

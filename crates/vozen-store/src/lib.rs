@@ -74,7 +74,7 @@ pub use guild_departed::DEPARTURE_GRACE_MS;
 pub use kofi_pending::{KofiPendingGrant, KofiPendingGrantInput, KofiPendingPlan};
 pub use premium::{
     ActivateResult, ActivateStatus, EntitlementGrant, EntitlementSyncResult, GuildPassOwner,
-    PremiumKind, PremiumPass, PremiumPassStatus, PremiumStatusView,
+    PremiumKind, PremiumPass, PremiumPassStatus, PremiumStatusView, STRIPE_RENEWAL_GRACE_MS,
 };
 pub use premium_code::{
     PremiumCode, PremiumCodeInput, PremiumCodePlan, RedeemCodeResult, RedeemCodeStatus,
@@ -106,7 +106,7 @@ pub use translation::{
     TranslationMapping, TranslationPreference, TranslationPreferencePatch, TranslationReservation,
     TranslationReservationDenial,
 };
-pub use user_profile::{Birthday, is_valid_birthday};
+pub use user_profile::{Birthday, is_birthday_on, is_valid_birthday};
 pub use user_voice::{MAX_RECENT_VOICES, MAX_VOICE_FAVORITES, UserEngine, UserVoice};
 pub use voice_effect::VoiceEffect;
 pub use voice_presence::VoicePresence;

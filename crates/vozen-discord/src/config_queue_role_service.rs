@@ -13,6 +13,8 @@ pub enum ConfigQueueRoleOutcome {
         role_id: Option<String>,
     },
     Conflict,
+    /// @everyone was chosen. Discord never lists it in a member's roles, so it would match nobody.
+    Everyone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,10 @@ impl ConfigQueueRoleService {
         let Some(guild_id) = invocation.guild_id else {
             return Err(ConfigQueueRoleFailure::GuildRequired);
         };
+        // The @everyone role has the server's own id.
+        if command.role_id.as_deref() == Some(guild_id) {
+            return Ok(ConfigQueueRoleOutcome::Everyone);
+        }
         let store = self
             .store
             .lock()
@@ -94,6 +100,47 @@ impl ConfigQueueRoleService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyone_is_refused_for_both_queue_roles() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let service = ConfigQueueRoleService::new(store.clone());
+        let invocation = ConfigQueueRoleInvocation {
+            guild_id: Some("900"),
+            can_manage_guild: true,
+        };
+        for (setting, role_id) in [
+            (ConfigQueueRoleSetting::Priority, "123"),
+            (ConfigQueueRoleSetting::Blocked, "456"),
+        ] {
+            service
+                .execute(
+                    invocation,
+                    ConfigQueueRoleCommand {
+                        setting,
+                        role_id: Some(role_id.into()),
+                    },
+                )
+                .expect("save");
+            assert_eq!(
+                service.execute(
+                    invocation,
+                    ConfigQueueRoleCommand {
+                        setting,
+                        role_id: Some("900".into())
+                    }
+                ),
+                Ok(ConfigQueueRoleOutcome::Everyone)
+            );
+        }
+        let config = store
+            .lock()
+            .expect("store")
+            .guild_config("900")
+            .expect("config");
+        assert_eq!(config.priority_role_id.as_deref(), Some("123"));
+        assert_eq!(config.blocked_role_id.as_deref(), Some("456"));
+    }
 
     #[test]
     fn enforces_cross_field_conflict_and_preserves_independent_fields() {

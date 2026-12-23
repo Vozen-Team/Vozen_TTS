@@ -16,8 +16,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serenity::{
@@ -54,6 +57,28 @@ const MAX_SESSION_SECONDS: u64 = 20;
 const MAX_QUEUED_UTTERANCES: usize = 4;
 // A member who drops and rejoins within this window is not announced again.
 const JOIN_NOTICE_COOLDOWN_MS: i64 = 60_000;
+/// Servers that can have a session open at the same time. They all share one Whisper worker.
+pub const DEFAULT_MAX_SESSIONS: usize = 5;
+// A session with nothing to transcribe gives its place to another server after this long.
+const SESSION_IDLE_MINUTES: u64 = 10;
+// Whisper is broken rather than unlucky after this many errors without a success in between.
+const MAX_FAILURES_IN_A_ROW: u32 = 3;
+// Whisper has to work on noise like on speech, so only this much of it is free per person and day.
+const MAX_NOISE_REFUND_MS: i64 = 5 * 60 * 1_000;
+
+/// The languages every Whisper model can be told to expect.
+const WHISPER_LANGUAGES: &[&str] = &[
+    "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da",
+    "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he",
+    "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la",
+    "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl",
+    "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so",
+    "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz",
+    "vi", "yi", "yo", "zh",
+];
+
+/// Time already given back for noise, by UTC day and user.
+type NoiseRefunds = BTreeMap<(String, String), i64>;
 
 fn session_should_stop(bot_left: bool, humans_empty: bool, no_consent: bool) -> bool {
     bot_left || humans_empty || no_consent
@@ -78,6 +103,38 @@ fn call_arrivals(
         .collect()
 }
 
+/// Whisper's code for a language or locale: `pt` for `pt-BR`.
+fn whisper_language(locale: &str) -> Option<&'static str> {
+    let locale = locale.trim().to_ascii_lowercase();
+    let code = locale.split(['-', '_']).next()?;
+    WHISPER_LANGUAGES
+        .iter()
+        .copied()
+        .find(|language| *language == code)
+}
+
+/// The language Whisper is told to expect in a session: the chosen one, else the server's. `None`
+/// makes it guess the language of every sentence. An error means that the choice is unknown.
+fn session_language(chosen: Option<&str>, guild_locale: &str) -> Result<Option<&'static str>, ()> {
+    match chosen.map(str::trim).filter(|chosen| !chosen.is_empty()) {
+        Some(chosen) if chosen.eq_ignore_ascii_case("auto") => Ok(None),
+        Some(chosen) => whisper_language(chosen).map(Some).ok_or(()),
+        // English is also what a server has before anybody sets a language.
+        None => Ok(whisper_language(guild_locale).filter(|language| *language != "en")),
+    }
+}
+
+/// How much of a sentence in which Whisper found no words is given back to the speaker.
+fn noise_refund_ms(refunds: &mut NoiseRefunds, day: &str, user_id: &str, ms: i64) -> i64 {
+    refunds.retain(|(refund_day, _), _| refund_day.as_str() >= day);
+    let given_back = refunds
+        .entry((day.to_owned(), user_id.to_owned()))
+        .or_default();
+    let refund = ms.min(MAX_NOISE_REFUND_MS - *given_back);
+    *given_back += refund;
+    refund
+}
+
 fn message_link(guild_id: &str, channel_id: ChannelId, message_id: MessageId) -> String {
     format!("https://discord.com/channels/{guild_id}/{channel_id}/{message_id}")
 }
@@ -88,16 +145,18 @@ struct LiveSession {
     announcement_channel_id: ChannelId,
     announcement_id: MessageId,
     announcement_stop: String,
-    ever_consented: Arc<std::sync::atomic::AtomicBool>,
+    ever_consented: Arc<AtomicBool>,
+    /// When the session started, somebody consented or a sentence was last transcribed.
+    last_active_ms: Arc<AtomicI64>,
     /// Humans in the call at the last voice update; arrivals are announced once.
     present: BTreeSet<String>,
     /// When each member was last announced, for `JOIN_NOTICE_COOLDOWN_MS`.
     noticed_at: BTreeMap<String, i64>,
     /// Whether this session set the voice channel status and must clear it.
     voice_status_set: bool,
-    _slot: OwnedSemaphorePermit,
 }
 
+#[derive(Clone)]
 pub struct LiveTranscriptionGatewaySink {
     store: Arc<Mutex<SqliteStore>>,
     gateway_state: vozen_discord::GatewayState,
@@ -106,7 +165,8 @@ pub struct LiveTranscriptionGatewaySink {
     starting: Arc<Mutex<BTreeSet<String>>>,
     slots: Arc<Semaphore>,
     consent_registry: SttConsentRegistry,
-    localizer: VoiceResponseLocalizer,
+    noise_refunds: Arc<Mutex<NoiseRefunds>>,
+    localizer: Arc<VoiceResponseLocalizer>,
     voice: Option<Arc<crate::core_voice_sink::CoreVoiceGatewaySink>>,
 }
 
@@ -124,20 +184,23 @@ impl LiveTranscriptionGatewaySink {
     pub fn new(
         store: Arc<Mutex<SqliteStore>>,
         gateway_state: vozen_discord::GatewayState,
-        transcriber: AttachmentTranscriber,
-        max_concurrency: usize,
+        transcriber: Arc<AttachmentTranscriber>,
+        max_sessions: usize,
         consent_registry: SttConsentRegistry,
     ) -> Result<Self, GatewayEventDispatchError> {
         Ok(Self {
             store,
             gateway_state,
-            transcriber: Arc::new(transcriber),
+            transcriber,
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             starting: Arc::new(Mutex::new(BTreeSet::new())),
-            slots: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            slots: Arc::new(Semaphore::new(max_sessions.max(1))),
             consent_registry,
-            localizer: VoiceResponseLocalizer::from_generated_contract()
-                .map_err(|_| GatewayEventDispatchError)?,
+            noise_refunds: Arc::default(),
+            localizer: Arc::new(
+                VoiceResponseLocalizer::from_generated_contract()
+                    .map_err(|_| GatewayEventDispatchError)?,
+            ),
             voice: None,
         })
     }
@@ -239,22 +302,20 @@ impl LiveTranscriptionGatewaySink {
     /// guaranteed indicator.
     async fn set_voice_status(
         &self,
-        context: &Context,
+        http: &serenity::http::Http,
         voice_channel_id: &str,
         status: &str,
     ) -> bool {
         let Ok(channel) = voice_channel_id.parse::<u64>() else {
             return false;
         };
-        context
-            .http
-            .edit_voice_status(
-                ChannelId::new(channel),
-                &serde_json::json!({ "status": status }),
-                None,
-            )
-            .await
-            .is_ok()
+        http.edit_voice_status(
+            ChannelId::new(channel),
+            &serde_json::json!({ "status": status }),
+            None,
+        )
+        .await
+        .is_ok()
     }
 
     fn message(
@@ -266,6 +327,17 @@ impl LiveTranscriptionGatewaySink {
         self.localizer
             .render_key(key, interaction_locale, guild_locale, &BTreeMap::new())
             .ok_or(GatewayEventDispatchError)
+    }
+
+    /// A text for everybody in the call, in the server's language.
+    fn server_message(
+        &self,
+        key: &str,
+        guild_key: &str,
+        params: &BTreeMap<&str, String>,
+    ) -> Option<String> {
+        self.localizer
+            .render_key(key, None, Some(&self.guild_locale(guild_key)), params)
     }
 
     fn can_manage(command: &serenity::model::application::CommandInteraction) -> bool {
@@ -366,6 +438,20 @@ impl LiveTranscriptionGatewaySink {
                 )
                 .await;
         }
+        let Ok(language) = session_language(language.as_deref(), &self.guild_locale(&guild_key))
+        else {
+            return self
+                .send_ephemeral(
+                    context,
+                    command,
+                    self.message(
+                        "stt.unknownLanguage",
+                        Some(&command.locale),
+                        command.guild_locale.as_deref(),
+                    )?,
+                )
+                .await;
+        };
         let already_running = self
             .sessions
             .lock()
@@ -453,7 +539,7 @@ impl LiveTranscriptionGatewaySink {
                 guild_id,
                 guild_key.clone(),
                 voice_channel_id,
-                language,
+                language.map(str::to_owned),
                 slot,
             )
             .await;
@@ -506,6 +592,25 @@ impl LiveTranscriptionGatewaySink {
         )?;
         let announcement_stop = self.message(
             "stt.announceStop",
+            Some(&command.locale),
+            command.guild_locale.as_deref(),
+        )?;
+        let idle_notice = self
+            .localizer
+            .render_key(
+                "stt.idleStop",
+                Some(&command.locale),
+                command.guild_locale.as_deref(),
+                &BTreeMap::from([("minutes", SESSION_IDLE_MINUTES.to_string())]),
+            )
+            .ok_or(GatewayEventDispatchError)?;
+        let overload_notice = self.message(
+            "stt.overloaded",
+            Some(&command.locale),
+            command.guild_locale.as_deref(),
+        )?;
+        let failure_notice = self.message(
+            "stt.failedStop",
             Some(&command.locale),
             command.guild_locale.as_deref(),
         )?;
@@ -588,7 +693,11 @@ impl LiveTranscriptionGatewaySink {
                     .await;
             }
         };
-        let ever_consented = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Discord announces who owns an audio stream when that person first speaks, so people who
+        // spoke before this session are only known from the call's own record.
+        songbird_receiver.seed_ssrc_users(&self.gateway_state.known_speakers(&guild_key));
+        let ever_consented = Arc::new(AtomicBool::new(false));
+        let last_active_ms = Arc::new(AtomicI64::new(now_ms()));
         let quota_notified = Arc::new(Mutex::new(BTreeSet::new()));
         let has_existing_consent = self
             .gateway_state
@@ -596,7 +705,7 @@ impl LiveTranscriptionGatewaySink {
             .into_iter()
             .filter_map(|user_id| user_id.parse::<u64>().ok())
             .any(|user_id| self.consent_registry.is_consented(&guild_key, user_id));
-        ever_consented.store(has_existing_consent, std::sync::atomic::Ordering::Release);
+        ever_consented.store(has_existing_consent, Ordering::Release);
         let present = self
             .gateway_state
             .voice_member_ids(&guild_key, &voice_channel_id)
@@ -604,22 +713,15 @@ impl LiveTranscriptionGatewaySink {
             .filter(|user_id| self.gateway_state.bot_user_id().as_deref() != Some(user_id))
             .collect::<BTreeSet<_>>();
         let voice_status_set = self
-            .set_voice_status(context, &voice_channel_id, &voice_status)
+            .set_voice_status(&context.http, &voice_channel_id, &voice_status)
             .await;
         let guild_key_for_notice = guild_key.clone();
-        self.spawn_consumer(
-            command.channel_id,
-            context.http.clone(),
-            rx,
-            language,
-            guild_key.clone(),
-            quota_notified.clone(),
-        );
+        let dropped_turns = songbird_receiver.dropped_turns();
         self.sessions
             .lock()
             .map_err(|_| GatewayEventDispatchError)?
             .insert(
-                guild_key,
+                guild_key.clone(),
                 LiveSession {
                     receiver: songbird_receiver,
                     voice_channel_id,
@@ -627,34 +729,92 @@ impl LiveTranscriptionGatewaySink {
                     announcement_id: announcement.id,
                     announcement_stop,
                     ever_consented,
+                    last_active_ms: last_active_ms.clone(),
                     present,
                     noticed_at: BTreeMap::new(),
                     voice_status_set,
-                    _slot: slot,
                 },
             );
+        // Only a listed session can be stopped, and the consumer keeps its slot until then.
+        self.spawn_consumer(
+            command.channel_id,
+            announcement.id,
+            context.http.clone(),
+            Some(manager),
+            rx,
+            language,
+            guild_key,
+            quota_notified,
+            last_active_ms,
+            dropped_turns,
+            overload_notice,
+            failure_notice,
+            slot,
+        );
+        // Loading the model can take a minute, and sentences are lost while it blocks the queue.
+        self.transcriber.prewarm();
+        self.stop_when_idle(
+            context,
+            &guild_key_for_notice,
+            command.channel_id,
+            announcement.id,
+            idle_notice,
+        );
         self.speak_notice(context, &guild_key_for_notice);
         self.edit_response(context, command, started_content).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_consumer(
         &self,
         channel_id: ChannelId,
+        announcement_id: MessageId,
         http: Arc<serenity::http::Http>,
+        calls: Option<Arc<songbird::Songbird>>,
         mut rx: Receiver<ReceivedUtterance>,
         language: Option<String>,
         guild_key: String,
         quota_notified: Arc<Mutex<BTreeSet<String>>>,
+        last_active_ms: Arc<AtomicI64>,
+        dropped_turns: Arc<AtomicU64>,
+        overload_notice: String,
+        failure_notice: String,
+        slot: OwnedSemaphorePermit,
     ) {
+        let sink = self.clone();
         let transcriber = self.transcriber.clone();
         let store = self.store.clone();
+        let consent_registry = self.consent_registry.clone();
         tokio::spawn(async move {
+            // Held until the queue is empty: what was said before a stop is still transcribed,
+            // and the next session must not compete with it.
+            let _slot = slot;
+            let mut overload_notice = Some(overload_notice);
+            let mut failures_in_a_row = 0;
             while let Some(received) = rx.recv().await {
+                if dropped_turns.load(Ordering::Relaxed) > 0
+                    && let Some(notice) = overload_notice.take()
+                {
+                    let _ = channel_id
+                        .send_message(&http, CreateMessage::new().content(notice))
+                        .await;
+                }
                 let requested_ms = received
                     .utterance
                     .duration_ms
                     .min(MAX_SESSION_SECONDS * 1_000);
                 if requested_ms == 0 {
+                    continue;
+                }
+                // The speaker may have withdrawn consent while this was waiting in the queue.
+                if !consent_registry.is_consented(&guild_key, received.user_id) {
+                    continue;
+                }
+                let Ok(turn) = transcriber.live_turn().await else {
+                    continue;
+                };
+                // That wait can last as long as somebody else's voice message.
+                if !consent_registry.is_consented(&guild_key, received.user_id) {
                     continue;
                 }
                 let user_id = received.user_id.to_string();
@@ -674,17 +834,18 @@ impl LiveTranscriptionGatewaySink {
                         .flatten()
                 };
                 let Some(limit_ms) = limit_ms else {
+                    drop(turn);
                     Self::notify_quota_once(
                         &channel_id,
                         &http,
                         &quota_notified,
                         &user_id,
-                        "Live transcription requires an active Vozen Plus subscription or a Premium server.",
+                        sink.server_message("stt.speakerNotEligible", &guild_key, &BTreeMap::new()),
                     )
                     .await;
                     continue;
                 };
-                let allowed = store
+                let reservation = store
                     .lock()
                     .ok()
                     .and_then(|store| {
@@ -692,27 +853,68 @@ impl LiveTranscriptionGatewaySink {
                             .reserve_stt_audio_ms(&user_id, requested_ms as i64, limit_ms)
                             .ok()
                     })
-                    .is_some_and(|reservation| reservation.allowed);
-                if !allowed {
-                    let minutes = limit_ms / 60_000;
+                    .filter(|reservation| reservation.allowed);
+                let Some(reservation) = reservation else {
+                    drop(turn);
+                    let minutes = (limit_ms / 60_000).to_string();
                     Self::notify_quota_once(
                         &channel_id,
                         &http,
                         &quota_notified,
                         &user_id,
-                        &format!("Your daily live transcription limit ({minutes} minutes) has been reached. It resets on the next server UTC day."),
+                        sink.server_message(
+                            "stt.dailyLimit",
+                            &guild_key,
+                            &BTreeMap::from([("minutes", minutes)]),
+                        ),
                     )
                     .await;
                     continue;
-                }
+                };
+                last_active_ms.store(now_ms(), Ordering::Release);
                 let result = transcriber
-                    .transcribe_pcm(&received.utterance.pcm, requested_ms, language.as_deref())
+                    .transcribe_pcm(
+                        turn,
+                        &received.utterance.pcm,
+                        requested_ms,
+                        language.as_deref(),
+                    )
                     .await;
                 let Ok(transcript) = result else {
-                    continue;
+                    sink.refund(&user_id, &reservation.day, requested_ms as i64);
+                    failures_in_a_row += 1;
+                    if failures_in_a_row < MAX_FAILURES_IN_A_ROW {
+                        continue;
+                    }
+                    if sink.is_current_session(&guild_key, announcement_id)
+                        && matches!(
+                            sink.stop_session(&http, calls.as_deref(), &guild_key, true)
+                                .await,
+                            Ok(true)
+                        )
+                    {
+                        let _ = channel_id
+                            .send_message(&http, CreateMessage::new().content(failure_notice))
+                            .await;
+                    }
+                    break;
                 };
+                failures_in_a_row = 0;
                 let text = clean_transcript(&transcript.text);
                 if text.is_empty() {
+                    let refund = sink.noise_refunds.lock().map_or(0, |mut refunds| {
+                        noise_refund_ms(
+                            &mut refunds,
+                            &reservation.day,
+                            &user_id,
+                            requested_ms as i64,
+                        )
+                    });
+                    sink.refund(&user_id, &reservation.day, refund);
+                    continue;
+                }
+                // Transcribing takes seconds, enough for the speaker to withdraw consent.
+                if !consent_registry.is_consented(&guild_key, received.user_id) {
                     continue;
                 }
                 let speaker = format!("<@{}>", received.user_id);
@@ -729,7 +931,24 @@ impl LiveTranscriptionGatewaySink {
                     )
                     .await;
             }
+            let dropped = dropped_turns.load(Ordering::Relaxed);
+            if dropped > 0 {
+                eprintln!("[transcribe] session ended; {dropped} turns skipped by overload");
+            }
         });
+    }
+
+    fn refund(&self, user_id: &str, day: &str, ms: i64) {
+        if ms <= 0 {
+            return;
+        }
+        let refunded = self
+            .store
+            .lock()
+            .is_ok_and(|store| store.refund_stt_audio_ms(user_id, day, ms).is_ok());
+        if !refunded {
+            eprintln!("[transcribe] unused transcription time was not given back");
+        }
     }
 
     async fn notify_quota_once(
@@ -737,8 +956,11 @@ impl LiveTranscriptionGatewaySink {
         http: &Arc<serenity::http::Http>,
         notified: &Arc<Mutex<BTreeSet<String>>>,
         user_id: &str,
-        message: &str,
+        message: Option<String>,
     ) {
+        let Some(message) = message else {
+            return;
+        };
         let should_send = notified
             .lock()
             .map(|mut users| users.insert(user_id.to_owned()))
@@ -760,39 +982,120 @@ impl LiveTranscriptionGatewaySink {
             .await;
     }
 
-    async fn stop_session(
+    /// Ends the session, and says why, once it has had nothing to transcribe for a while.
+    fn stop_when_idle(
         &self,
         context: &Context,
+        guild_key: &str,
+        channel_id: ChannelId,
+        announcement_id: MessageId,
+        notice: String,
+    ) {
+        let sink = self.clone();
+        let context = context.clone();
+        let guild_key = guild_key.to_owned();
+        tokio::spawn(async move {
+            let idle = Duration::from_secs(SESSION_IDLE_MINUTES * 60);
+            if sink.became_idle(&guild_key, announcement_id, idle).await
+                && matches!(
+                    sink.stop_session(
+                        &context.http,
+                        songbird::get(&context).await.as_deref(),
+                        &guild_key,
+                        true
+                    )
+                    .await,
+                    Ok(true)
+                )
+            {
+                let _ = channel_id
+                    .send_message(&context.http, CreateMessage::new().content(notice))
+                    .await;
+            }
+        });
+    }
+
+    /// Waits until the session has been idle for `idle`. False when it ended before that, even
+    /// if the server has started another one since.
+    async fn became_idle(
+        &self,
+        guild_key: &str,
+        announcement_id: MessageId,
+        idle: Duration,
+    ) -> bool {
+        let mut wait = idle;
+        while !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            let last_active_ms = self.sessions.lock().ok().and_then(|sessions| {
+                sessions
+                    .get(guild_key)
+                    .filter(|session| session.announcement_id == announcement_id)
+                    .map(|session| session.last_active_ms.load(Ordering::Acquire))
+            });
+            let Some(last_active_ms) = last_active_ms else {
+                return false;
+            };
+            let idle_ms = now_ms().saturating_sub(last_active_ms);
+            wait = idle.saturating_sub(Duration::from_millis(idle_ms.max(0).unsigned_abs()));
+        }
+        true
+    }
+
+    /// False when this session has ended, even if the server has started another one since.
+    fn is_current_session(&self, guild_key: &str, announcement_id: MessageId) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions
+                .get(guild_key)
+                .is_some_and(|session| session.announcement_id == announcement_id)
+        })
+    }
+
+    /// Unlists the session and closes its queue. Its slot is free once the queue is empty.
+    fn close_session(
+        &self,
         guild_id: &str,
-        announce: bool,
-    ) -> Result<bool, GatewayEventDispatchError> {
-        let Some(session) = self
+    ) -> Result<Option<LiveSession>, GatewayEventDispatchError> {
+        let session = self
             .sessions
             .lock()
             .map_err(|_| GatewayEventDispatchError)?
-            .remove(guild_id)
-        else {
+            .remove(guild_id);
+        if let Some(session) = &session {
+            session.receiver.stop();
+        }
+        Ok(session)
+    }
+
+    async fn stop_session(
+        &self,
+        http: &Arc<serenity::http::Http>,
+        calls: Option<&songbird::Songbird>,
+        guild_id: &str,
+        announce: bool,
+    ) -> Result<bool, GatewayEventDispatchError> {
+        let Some(session) = self.close_session(guild_id)? else {
             return Ok(false);
         };
-        session.receiver.stop();
         if session.voice_status_set {
             let _ = self
-                .set_voice_status(context, &session.voice_channel_id, "")
+                .set_voice_status(http, &session.voice_channel_id, "")
                 .await;
         }
         if let Ok(parsed) = guild_id.parse::<u64>()
-            && let Some(call) = songbird::get(context)
-                .await
-                .and_then(|manager| manager.get(GuildId::new(parsed)))
+            && let Some(call) = calls.and_then(|calls| calls.get(GuildId::new(parsed)))
         {
             let mut handler = call.lock().await;
-            let _ = handler.deafen(true).await;
+            // Songbird reports the deafen state together with the channel, so on a call that is
+            // still connecting this would tell Discord to hang up. Every join deafens by itself.
+            if handler.current_connection().is_some() {
+                let _ = handler.deafen(true).await;
+            }
         }
         if announce {
             let _ = session
                 .announcement_channel_id
                 .edit_message(
-                    &context.http,
+                    http,
                     session.announcement_id,
                     EditMessage::new()
                         .content(session.announcement_stop)
@@ -801,6 +1104,47 @@ impl LiveTranscriptionGatewaySink {
                 .await;
         }
         Ok(true)
+    }
+
+    /// Stores the consent of somebody who pressed the button and returns the key of the answer.
+    /// Somebody without a plan could never be transcribed, so their consent is not kept.
+    fn record_consent(
+        &self,
+        guild_key: &str,
+        user_id: u64,
+    ) -> Result<&'static str, GatewayEventDispatchError> {
+        let user_key = user_id.to_string();
+        let store = self.store.lock().map_err(|_| GatewayEventDispatchError)?;
+        let limit_ms = store
+            .stt_daily_limit_ms(&user_key, guild_key, now_ms())
+            .map_err(|_| GatewayEventDispatchError)?;
+        if limit_ms.is_none() {
+            return Ok("stt.consentNotEligible");
+        }
+        store
+            .grant_stt_consent(&user_key, guild_key, now_ms())
+            .map_err(|_| GatewayEventDispatchError)?;
+        self.consent_registry.grant(guild_key, user_id);
+        Ok("stt.consentThanks")
+    }
+
+    /// Ends every session before the process exits, so that no announcement goes on saying that
+    /// transcription is on.
+    pub async fn stop_all(&self, http: &Arc<serenity::http::Http>) {
+        let guild_ids = self
+            .sessions
+            .lock()
+            .map(|sessions| sessions.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut stopping = tokio::task::JoinSet::new();
+        for guild_id in guild_ids {
+            let sink = self.clone();
+            let http = http.clone();
+            stopping.spawn(async move {
+                let _ = sink.stop_session(&http, None, &guild_id, true).await;
+            });
+        }
+        while stopping.join_next().await.is_some() {}
     }
 
     async fn handle_component(
@@ -814,39 +1158,66 @@ impl LiveTranscriptionGatewaySink {
         let Some(guild_id) = component.guild_id else {
             return Ok(());
         };
-        let guild_key = guild_id.get().to_string();
-        let Some(session) = self
+        let response = self.consent_response(
+            &guild_id.get().to_string(),
+            component.user.id.get(),
+            &component.locale,
+            component.guild_locale.as_deref(),
+        )?;
+        component
+            .create_response(context, response)
+            .await
+            .map_err(|_| GatewayEventDispatchError)
+    }
+
+    fn consent_response(
+        &self,
+        guild_key: &str,
+        user_id: u64,
+        locale: &str,
+        guild_locale: Option<&str>,
+    ) -> Result<CreateInteractionResponse, GatewayEventDispatchError> {
+        // Read before the sessions: the announcement is up a moment before its session is listed,
+        // and the session is listed before it stops being "starting".
+        let starting = self
+            .starting
+            .lock()
+            .map_err(|_| GatewayEventDispatchError)?
+            .contains(guild_key);
+        let session = self
             .sessions
             .lock()
             .map_err(|_| GatewayEventDispatchError)?
-            .get(&guild_key)
-            .map(|session| session.ever_consented.clone())
-        else {
-            return Ok(());
-        };
-        self.store
-            .lock()
-            .map_err(|_| GatewayEventDispatchError)?
-            .grant_stt_consent(&component.user.id.get().to_string(), &guild_key, now_ms())
-            .map_err(|_| GatewayEventDispatchError)?;
-        self.consent_registry
-            .grant(&guild_key, component.user.id.get());
-        session.store(true, std::sync::atomic::Ordering::Release);
-        component
-            .create_response(
-                context,
-                CreateInteractionResponse::Message(
-                    CreateInteractionResponseMessage::new()
-                        .content(self.message(
-                            "stt.consentThanks",
-                            Some(&component.locale),
-                            component.guild_locale.as_deref(),
-                        )?)
-                        .ephemeral(true),
-                ),
-            )
-            .await
-            .map_err(|_| GatewayEventDispatchError)
+            .get(guild_key)
+            .map(|session| {
+                (
+                    session.ever_consented.clone(),
+                    session.last_active_ms.clone(),
+                )
+            });
+        if session.is_none() && !starting {
+            // The session was lost with a restart, so its announcement still says it is on.
+            let stopped = self
+                .server_message("stt.announceStop", guild_key, &BTreeMap::new())
+                .ok_or(GatewayEventDispatchError)?;
+            return Ok(CreateInteractionResponse::UpdateMessage(
+                CreateInteractionResponseMessage::new()
+                    .content(stopped)
+                    .components(Vec::new()),
+            ));
+        }
+        let answer = self.record_consent(guild_key, user_id)?;
+        if answer == "stt.consentThanks"
+            && let Some((ever_consented, last_active_ms)) = session
+        {
+            ever_consented.store(true, Ordering::Release);
+            last_active_ms.store(now_ms(), Ordering::Release);
+        }
+        Ok(CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new()
+                .content(self.message(answer, Some(locale), guild_locale)?)
+                .ephemeral(true),
+        ))
     }
 }
 
@@ -908,7 +1279,12 @@ impl GatewayEventSink for LiveTranscriptionGatewaySink {
                         .await;
                 }
                 let stopped = self
-                    .stop_session(&context, &guild_id.get().to_string(), true)
+                    .stop_session(
+                        &context.http,
+                        songbird::get(&context).await.as_deref(),
+                        &guild_id.get().to_string(),
+                        true,
+                    )
                     .await?;
                 self.send_ephemeral(
                     &context,
@@ -946,9 +1322,7 @@ impl GatewayEventSink for LiveTranscriptionGatewaySink {
             .map(|session| {
                 (
                     session.voice_channel_id.clone(),
-                    session
-                        .ever_consented
-                        .load(std::sync::atomic::Ordering::Acquire),
+                    session.ever_consented.load(Ordering::Acquire),
                 )
             })
         else {
@@ -987,7 +1361,14 @@ impl GatewayEventSink for LiveTranscriptionGatewaySink {
         let bot_left = bot_user_id.as_deref() == Some(new_user_id.as_str())
             && new.channel_id.map(|id| id.get().to_string()) != Some(voice_channel_id);
         if session_should_stop(bot_left, humans.is_empty(), no_consent) {
-            let _ = self.stop_session(&context, &guild_key, true).await?;
+            let _ = self
+                .stop_session(
+                    &context.http,
+                    songbird::get(&context).await.as_deref(),
+                    &guild_key,
+                    true,
+                )
+                .await?;
             return Ok(());
         }
         let current = humans.into_iter().collect::<BTreeSet<_>>();
@@ -1063,6 +1444,544 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcription_adapter::TranscriptionRuntimeOptions;
+    use std::path::PathBuf;
+
+    fn transcriber(whisper: PathBuf) -> Arc<AttachmentTranscriber> {
+        Arc::new(
+            AttachmentTranscriber::new(TranscriptionRuntimeOptions {
+                python: "/bin/sh".into(),
+                script: whisper,
+                model: None,
+                ffmpeg: "/bin/true".into(),
+                max_concurrency: 1,
+            })
+            .expect("transcriber"),
+        )
+    }
+
+    /// A sink with one slot in which user 7 has Plus and has consented in guild 1.
+    fn sink_with_consent(whisper: PathBuf) -> LiveTranscriptionGatewaySink {
+        sink_with_sessions(whisper, 1)
+    }
+
+    fn sink_with_sessions(whisper: PathBuf, max_sessions: usize) -> LiveTranscriptionGatewaySink {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .grant_user_premium("7", 30, "test", system_now_ms())
+            .expect("plus");
+        let consent_registry = SttConsentRegistry::default();
+        consent_registry.grant("1", 7);
+        LiveTranscriptionGatewaySink::new(
+            Arc::new(Mutex::new(store)),
+            vozen_discord::GatewayState::default(),
+            transcriber(whisper),
+            max_sessions,
+            consent_registry,
+        )
+        .expect("sink")
+    }
+
+    #[test]
+    fn both_sinks_share_one_transcriber() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let transcriber = transcriber("unused".into());
+        let live = LiveTranscriptionGatewaySink::new(
+            store.clone(),
+            vozen_discord::GatewayState::default(),
+            transcriber.clone(),
+            1,
+            SttConsentRegistry::default(),
+        )
+        .expect("live sink");
+        let message = crate::transcription_sink::TranscriptionGatewaySink::new(store, transcriber);
+        assert!(Arc::ptr_eq(&live.transcriber, &message.transcriber));
+    }
+
+    const ANNOUNCEMENT: MessageId = MessageId::new(3);
+
+    /// Lists a session of guild 1 whose announcement is `ANNOUNCEMENT`.
+    fn list_session(
+        sink: &LiveTranscriptionGatewaySink,
+        tx: mpsc::Sender<ReceivedUtterance>,
+        last_active_ms: Arc<AtomicI64>,
+    ) {
+        let receiver = VoiceReceiver::new(FRAME_SAMPLES, Arc::new(|_| false));
+        sink.sessions.lock().expect("sessions").insert(
+            "1".to_owned(),
+            LiveSession {
+                receiver: SongbirdVoiceReceiver::new(receiver, tx, FRAME_SAMPLES),
+                voice_channel_id: "4".to_owned(),
+                announcement_channel_id: ChannelId::new(2),
+                announcement_id: ANNOUNCEMENT,
+                announcement_stop: String::new(),
+                ever_consented: Arc::new(AtomicBool::new(false)),
+                last_active_ms,
+                present: BTreeSet::new(),
+                noticed_at: BTreeMap::new(),
+                voice_status_set: false,
+            },
+        );
+    }
+
+    /// How much of today's time user 7 has used.
+    fn time_used_ms(sink: &LiveTranscriptionGatewaySink) -> i64 {
+        let usage = sink
+            .store
+            .lock()
+            .expect("store")
+            .reserve_stt_audio_ms("7", 1, i64::MAX)
+            .expect("usage");
+        usage.used_ms - 1
+    }
+
+    /// A receiver that has heard user 7 but has not queued the utterance yet.
+    fn receiver_with_speech() -> VoiceReceiver {
+        let mut receiver = VoiceReceiver::new(FRAME_SAMPLES, Arc::new(|_| true));
+        receiver.map_ssrc(4, 7);
+        for _ in 0..15 {
+            assert!(receiver.push_pcm(4, vec![700; FRAME_SAMPLES]).is_none());
+        }
+        receiver
+    }
+
+    /// Starts the consumer against a local stand-in for Discord and returns what it posts.
+    async fn consume(
+        sink: &LiveTranscriptionGatewaySink,
+        rx: Receiver<ReceivedUtterance>,
+    ) -> Arc<Mutex<Vec<String>>> {
+        consume_in(sink, "1", rx, Arc::default(), Arc::default()).await
+    }
+
+    /// A stand-in for Discord that records what is sent to it.
+    async fn fake_discord() -> (Arc<serenity::http::Http>, Arc<Mutex<Vec<String>>>) {
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = posts.clone();
+        let server = axum::Router::new().fallback(move |body: String| {
+            let recorded = recorded.clone();
+            async move {
+                recorded.lock().expect("posts").push(body);
+                axum::Json(serde_json::json!({}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, server).await });
+        let http = serenity::http::HttpBuilder::new("synthetic-token")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+        (Arc::new(http), posts)
+    }
+
+    async fn consume_in(
+        sink: &LiveTranscriptionGatewaySink,
+        guild: &str,
+        rx: Receiver<ReceivedUtterance>,
+        last_active_ms: Arc<AtomicI64>,
+        dropped_turns: Arc<AtomicU64>,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let (http, posts) = fake_discord().await;
+        sink.spawn_consumer(
+            ChannelId::new(2),
+            ANNOUNCEMENT,
+            http,
+            None,
+            rx,
+            None,
+            guild.to_owned(),
+            Arc::new(Mutex::new(BTreeSet::new())),
+            last_active_ms,
+            dropped_turns,
+            "some sentences are missing".to_owned(),
+            "it keeps failing".to_owned(),
+            sink.slots.clone().try_acquire_owned().expect("free slot"),
+        );
+        posts
+    }
+
+    /// The slot becomes free again only when the consumer has finished.
+    async fn consumer_finished(sink: &LiveTranscriptionGatewaySink) {
+        let _slot = tokio::time::timeout(Duration::from_secs(20), sink.slots.acquire())
+            .await
+            .expect("the consumer ends with its session")
+            .expect("open semaphore");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_speaker_with_queued_utterances_posts_nothing_and_uses_no_quota() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let utterance = receiver_with_speech().stop().remove(0);
+        tx.try_send(utterance.clone()).expect("queue");
+        tx.try_send(utterance).expect("queue");
+        sink.consent_registry.revoke("1", 7);
+        drop(tx);
+
+        let posts = consume(&sink, rx).await;
+        consumer_finished(&sink).await;
+        assert!(posts.lock().expect("posts").is_empty());
+        assert_eq!(time_used_ms(&sink), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failing_transcriber_leaves_no_time_used() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let utterance = receiver_with_speech().stop().remove(0);
+        assert!(utterance.utterance.duration_ms > 0);
+        tx.try_send(utterance.clone()).expect("queue");
+        tx.try_send(utterance).expect("queue");
+        drop(tx);
+
+        let posts = consume(&sink, rx).await;
+        consumer_finished(&sink).await;
+        assert!(posts.lock().expect("posts").is_empty());
+        assert_eq!(time_used_ms(&sink), 0);
+    }
+
+    #[tokio::test]
+    async fn three_failures_end_the_session() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let utterance = receiver_with_speech().stop().remove(0);
+        for _ in 0..3 {
+            tx.try_send(utterance.clone()).expect("queue");
+        }
+        list_session(&sink, tx, Arc::default());
+
+        let posts = consume(&sink, rx).await;
+        consumer_finished(&sink).await;
+        assert!(sink.sessions.lock().expect("sessions").is_empty());
+        let posts = posts.lock().expect("posts").clone();
+        // The announcement is switched off, then the channel is told why.
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts[1].contains("it keeps failing"), "{posts:?}");
+        assert_eq!(time_used_ms(&sink), 0);
+    }
+
+    #[tokio::test]
+    async fn failures_of_an_ended_session_do_not_stop_the_next_one() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let utterance = receiver_with_speech().stop().remove(0);
+        for _ in 0..3 {
+            tx.try_send(utterance.clone()).expect("queue");
+        }
+        drop(tx);
+        let (next_tx, _next_rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        list_session(&sink, next_tx, Arc::default());
+        sink.sessions
+            .lock()
+            .expect("sessions")
+            .get_mut("1")
+            .expect("next session")
+            .announcement_id = MessageId::new(9);
+
+        let posts = consume(&sink, rx).await;
+        consumer_finished(&sink).await;
+        assert!(sink.is_current_session("1", MessageId::new(9)));
+        assert!(posts.lock().expect("posts").is_empty());
+    }
+
+    #[test]
+    fn consent_from_an_ineligible_member_is_refused_and_not_stored() {
+        let sink = sink_with_consent("unused".into());
+        let answer = sink.record_consent("1", 8).expect("answer");
+        assert_eq!(answer, "stt.consentNotEligible");
+        assert!(!sink.consent_registry.is_consented("1", 8));
+        let store = sink.store.lock().expect("store");
+        assert!(!store.has_stt_consent("8", "1").expect("consent"));
+    }
+
+    #[test]
+    fn consent_from_an_eligible_member_is_stored() {
+        let sink = sink_with_consent("unused".into());
+        let answer = sink.record_consent("2", 7).expect("answer");
+        assert_eq!(answer, "stt.consentThanks");
+        assert!(sink.consent_registry.is_consented("2", 7));
+        let store = sink.store.lock().expect("store");
+        assert!(store.has_stt_consent("7", "2").expect("consent"));
+    }
+
+    #[test]
+    fn consent_without_a_session_replaces_the_stale_announcement() {
+        let sink = sink_with_consent("unused".into());
+        let press = || {
+            let response = sink.consent_response("1", 7, "de", None);
+            serde_json::to_value(response.expect("response")).expect("json")
+        };
+        let has_consent = || {
+            let store = sink.store.lock().expect("store");
+            store.has_stt_consent("7", "1").expect("consent")
+        };
+
+        let stale = press();
+        assert_eq!(stale["type"], 7);
+        assert_eq!(stale["data"]["components"], serde_json::json!([]));
+        let stopped = sink.message("stt.announceStop", None, Some("en"));
+        assert_eq!(stale["data"]["content"], stopped.expect("text"));
+        assert!(!has_consent());
+
+        // The announcement of a session that is still starting must stay up.
+        sink.starting
+            .lock()
+            .expect("starting")
+            .insert("1".to_owned());
+        assert_eq!(press()["type"], 4);
+        assert!(has_consent());
+    }
+
+    #[tokio::test]
+    async fn stopping_everything_switches_off_the_announcements() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, _rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        list_session(&sink, tx, Arc::default());
+        let (http, posts) = fake_discord().await;
+        sink.stop_all(&http).await;
+        assert!(sink.sessions.lock().expect("sessions").is_empty());
+        let posts = posts.lock().expect("posts").clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("\"components\":[]"), "{posts:?}");
+    }
+
+    #[tokio::test]
+    async fn no_english_literal_is_sent_for_plan_or_quota_refusals() {
+        let sink = sink_with_consent("unused".into());
+        {
+            let store = sink.store.lock().expect("store");
+            let patch = vozen_store::GuildConfigPatch {
+                locale: Some("pt".to_owned()),
+                ..Default::default()
+            };
+            store.update_guild_config("1", patch).expect("locale");
+            assert!(store.revoke_user_premium("7").expect("revoked"));
+        }
+        let speak = || {
+            let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+            tx.try_send(receiver_with_speech().stop().remove(0))
+                .expect("queue");
+            rx
+        };
+        let without_plan = consume(&sink, speak()).await;
+        consumer_finished(&sink).await;
+        let hour_ms = 60 * 60 * 1_000;
+        {
+            let store = sink.store.lock().expect("store");
+            store
+                .grant_user_premium("7", 30, "test", system_now_ms())
+                .expect("plus");
+            let used = store.reserve_stt_audio_ms("7", hour_ms, hour_ms);
+            assert!(used.expect("usage").allowed);
+        }
+        let without_time = consume(&sink, speak()).await;
+        consumer_finished(&sink).await;
+
+        for (posts, notice) in [
+            (without_plan, "Não te posso transcrever. Precisas do"),
+            (without_time, "de hoje (60 min) acabou."),
+        ] {
+            let posts = posts.lock().expect("posts").clone();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].contains("<@7>"), "{posts:?}");
+            assert!(posts[0].contains(notice), "{posts:?}");
+        }
+    }
+
+    #[test]
+    fn noise_is_given_back_only_up_to_the_daily_cap() {
+        let mut refunds = NoiseRefunds::new();
+        let mut give = |day: &str, user: &str, ms| noise_refund_ms(&mut refunds, day, user, ms);
+        assert_eq!(give("2026-12-21", "7", 20_000), 20_000);
+        assert_eq!(give("2026-12-21", "7", MAX_NOISE_REFUND_MS), 280_000);
+        assert_eq!(give("2026-12-21", "7", 20_000), 0);
+        assert_eq!(give("2026-12-21", "8", 20_000), 20_000);
+        assert_eq!(give("2026-12-22", "7", 20_000), 20_000);
+        assert_eq!(refunds.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_overload_notice_is_sent_once_per_session() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let utterance = receiver_with_speech().stop().remove(0);
+        for _ in 0..3 {
+            tx.try_send(utterance.clone()).expect("queue");
+        }
+        drop(tx);
+
+        let dropped_turns = Arc::new(AtomicU64::new(2));
+        let posts = consume_in(&sink, "1", rx, Arc::default(), dropped_turns).await;
+        consumer_finished(&sink).await;
+        let posts = posts.lock().expect("posts").clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("some sentences are missing"), "{posts:?}");
+    }
+
+    /// Writes a stand-in for the Whisper process, which prints a ready line and then answers
+    /// one line per request.
+    #[cfg(target_os = "linux")]
+    fn fake_whisper(name: &str, answer: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("vozen-{name}-{}.sh", std::process::id()));
+        std::fs::write(
+            &path,
+            format!("echo ready\nwhile read -r request; do\n{answer}\necho '{{\"text\":\"hello\"}}'\ndone\n"),
+        )
+        .expect("script");
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stopping_a_session_still_posts_the_last_utterance() {
+        let whisper = fake_whisper("stt-stop", "");
+        let sink = sink_with_consent(whisper.clone());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let receiver = SongbirdVoiceReceiver::new(receiver_with_speech(), tx, FRAME_SAMPLES);
+        let posts = consume(&sink, rx).await;
+        receiver.stop();
+
+        consumer_finished(&sink).await;
+        let posts = posts.lock().expect("posts").clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("**<@7>:** hello"), "{posts:?}");
+        std::fs::remove_file(whisper).expect("cleanup");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sentence_without_words_is_given_back() {
+        let whisper = fake_whisper("stt-noise", "echo '{\"text\":\"\"}'; continue");
+        let sink = sink_with_consent(whisper.clone());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        tx.try_send(receiver_with_speech().stop().remove(0))
+            .expect("queue");
+        drop(tx);
+        let posts = consume(&sink, rx).await;
+        consumer_finished(&sink).await;
+        assert!(posts.lock().expect("posts").is_empty());
+        assert_eq!(time_used_ms(&sink), 0);
+        assert_eq!(sink.noise_refunds.lock().expect("refunds").len(), 1);
+        std::fs::remove_file(whisper).expect("cleanup");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn revoking_while_whisper_works_posts_nothing_and_the_slot_waits_for_it() {
+        let whisper = fake_whisper(
+            "stt-revoke",
+            ": > \"$0.busy\"; while [ ! -e \"$0.go\" ]; do sleep 0.05; done",
+        );
+        let marker = |suffix: &str| PathBuf::from(format!("{}.{suffix}", whisper.display()));
+        let sink = sink_with_consent(whisper.clone());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let receiver = SongbirdVoiceReceiver::new(receiver_with_speech(), tx, FRAME_SAMPLES);
+        let posts = consume(&sink, rx).await;
+        receiver.stop();
+        for _ in 0..200 {
+            if marker("busy").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(marker("busy").exists());
+        assert_eq!(sink.slots.available_permits(), 0);
+
+        sink.consent_registry.revoke("1", 7);
+        std::fs::write(marker("go"), b"").expect("release");
+        consumer_finished(&sink).await;
+        assert!(posts.lock().expect("posts").is_empty());
+        for path in [marker("busy"), marker("go"), whisper] {
+            std::fs::remove_file(path).expect("cleanup");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn two_guilds_can_hold_sessions_at_the_same_time() {
+        let whisper = fake_whisper("stt-guilds", "sleep 0.3");
+        let sink = sink_with_sessions(whisper.clone(), 2);
+        sink.consent_registry.grant("2", 7);
+        let mut running = Vec::new();
+        for guild in ["1", "2"] {
+            let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+            let receiver = SongbirdVoiceReceiver::new(receiver_with_speech(), tx, FRAME_SAMPLES);
+            let last_active_ms = Arc::new(AtomicI64::new(0));
+            let posts = consume_in(&sink, guild, rx, last_active_ms.clone(), Arc::default()).await;
+            running.push((receiver, posts, last_active_ms));
+        }
+        assert_eq!(sink.slots.available_permits(), 0);
+        for (receiver, ..) in &running {
+            receiver.stop();
+        }
+
+        let _all = tokio::time::timeout(Duration::from_secs(20), sink.slots.acquire_many(2))
+            .await
+            .expect("both consumers end")
+            .expect("open semaphore");
+        for (_, posts, last_active_ms) in running {
+            let posts = posts.lock().expect("posts").clone();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].contains("hello"), "{posts:?}");
+            assert!(last_active_ms.load(Ordering::Acquire) > 0);
+        }
+        std::fs::remove_file(whisper).expect("cleanup");
+    }
+
+    #[test]
+    fn the_sixth_session_is_refused() {
+        let sink = sink_with_sessions("unused".into(), DEFAULT_MAX_SESSIONS);
+        let slot = || sink.slots.clone().try_acquire_owned();
+        let open: Vec<_> = (0..5).map(|_| slot().expect("free place")).collect();
+        assert!(slot().is_err());
+        drop(open);
+        assert!(slot().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_session_without_consent_ends_after_the_idle_time() {
+        let sink = sink_with_consent("unused".into());
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_UTTERANCES);
+        let last_active_ms = Arc::new(AtomicI64::new(now_ms()));
+        let posts = consume_in(&sink, "1", rx, last_active_ms.clone(), Arc::default()).await;
+        list_session(&sink, tx, last_active_ms.clone());
+
+        let idle = Duration::from_secs(1);
+        let mut watch = Box::pin(sink.became_idle("1", ANNOUNCEMENT, idle));
+        assert!(tokio::time::timeout(idle / 2, &mut watch).await.is_err());
+        // Somebody consents: the time starts again.
+        last_active_ms.store(now_ms(), Ordering::Release);
+        assert!(
+            tokio::time::timeout(idle * 3 / 4, &mut watch)
+                .await
+                .is_err()
+        );
+        assert!(watch.await);
+        let moment = Duration::from_millis(1);
+        assert!(!sink.became_idle("1", MessageId::new(9), moment).await);
+
+        assert_eq!(sink.slots.available_permits(), 0);
+        assert!(sink.close_session("1").expect("sessions").is_some());
+        consumer_finished(&sink).await;
+        assert!(posts.lock().expect("posts").is_empty());
+        assert!(!sink.became_idle("1", ANNOUNCEMENT, moment).await);
+    }
+
+    #[test]
+    fn the_idle_notice_names_the_time_and_the_command() {
+        let sink = sink_with_consent("unused".into());
+        let minutes = BTreeMap::from([("minutes", SESSION_IDLE_MINUTES.to_string())]);
+        for locale in ["en", "pt", "ar", "ja"] {
+            let notice = sink
+                .localizer
+                .render_key("stt.idleStop", Some(locale), None, &minutes)
+                .expect("notice");
+            assert!(notice.contains("10"), "{locale}: {notice}");
+            assert!(notice.contains("/transcribe start"), "{locale}: {notice}");
+        }
+    }
 
     fn command(payload: &str) -> serenity::model::application::CommandData {
         serde_json::from_str(payload).expect("valid command data")
@@ -1084,6 +2003,26 @@ mod tests {
             parse_transcription_session_command(&revoke).expect("revoke"),
             None
         );
+    }
+
+    #[test]
+    fn the_server_language_is_used_unless_another_is_chosen() {
+        assert_eq!(session_language(None, "pt"), Ok(Some("pt")));
+        assert_eq!(session_language(None, "zh-CN"), Ok(Some("zh")));
+        assert_eq!(session_language(None, "en"), Ok(None));
+        assert_eq!(session_language(Some(" "), "pt"), Ok(Some("pt")));
+        assert_eq!(session_language(Some("en"), "pt"), Ok(Some("en")));
+        assert_eq!(session_language(Some("pt-BR"), "en"), Ok(Some("pt")));
+        assert_eq!(session_language(Some("auto"), "pt"), Ok(None));
+        assert_eq!(session_language(Some("Auto "), "pt"), Ok(None));
+        assert_eq!(session_language(Some("klingon"), "pt"), Err(()));
+        // Every language offered while typing the command is accepted.
+        for language in vozen_discord::JOKE_LANGUAGES {
+            assert_eq!(
+                session_language(Some(language.key), "en"),
+                Ok(Some(language.key))
+            );
+        }
     }
 
     #[test]

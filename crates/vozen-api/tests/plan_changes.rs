@@ -6,16 +6,20 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde_json::{Value, json};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
 };
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use vozen_api::{
-    premium_api::{DiscordIdentity, DiscordIdentityVerifier},
+    premium_api::{DiscordIdentity, DiscordIdentityVerifier, IdentityError},
     stripe_api::{
-        StripeApiConfig, StripePriceIds, StripeSubscriptionLookup,
-        stripe_router_with_subscription_lookup,
+        StripeApiConfig, StripeCheckoutError, StripeLookupError, StripePriceIds,
+        StripeSubscriptionLookup, stripe_router_with_subscription_lookup,
     },
 };
 use vozen_store::{SqliteStore, StripeSubscriptionInput};
@@ -25,9 +29,12 @@ type Posts = Vec<(String, Vec<(String, String)>, String)>;
 struct Identity;
 #[async_trait]
 impl DiscordIdentityVerifier for Identity {
-    async fn resolve_identity(&self, token: &str) -> Result<DiscordIdentity, ()> {
+    async fn resolve_identity(&self, token: &str) -> Result<DiscordIdentity, IdentityError> {
+        if token == "outage" {
+            return Err(IdentityError::Unavailable);
+        }
         if !["owner", "other"].contains(&token) {
-            return Err(());
+            return Err(IdentityError::Invalid);
         }
         Ok(DiscordIdentity {
             id: token.into(),
@@ -39,9 +46,41 @@ impl DiscordIdentityVerifier for Identity {
 }
 struct Provider {
     subscription: Mutex<Value>,
+    /// Subscription ids that Stripe does not answer for, and why.
+    lookup_errors: Mutex<HashMap<String, StripeLookupError>>,
     posts: Mutex<Posts>,
     amount: AtomicI64,
     fail_schedule: Mutex<bool>,
+    /// How many times a schedule is created without its reply arriving.
+    lost_creates: Mutex<usize>,
+    failed_releases: Mutex<usize>,
+    /// While set, a created schedule is announced by `created` and answered after `resume`.
+    hold_create: AtomicBool,
+    created: Notify,
+    resume: Notify,
+    /// Checkout Sessions in the order they were created; session N has the id `cs_test_N`.
+    sessions: Mutex<Vec<Value>>,
+    fail_expire: Mutex<bool>,
+}
+impl Provider {
+    fn session(&self, id: &str) -> Option<usize> {
+        let index = id.strip_prefix("cs_test_")?.parse::<usize>().ok()?;
+        (index < self.sessions.lock().unwrap().len()).then_some(index)
+    }
+    fn session_states(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|session| session["status"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+fn take(left: &Mutex<usize>) -> bool {
+    let mut left = left.lock().unwrap();
+    let taken = *left > 0;
+    *left = left.saturating_sub(1);
+    taken
 }
 #[async_trait]
 impl StripeSubscriptionLookup for Provider {
@@ -59,8 +98,11 @@ impl StripeSubscriptionLookup for Provider {
         "recurring":{"interval":if id.ends_with("year"){"year"}else{"month"},"interval_count":1}}),
         )
     }
-    async fn retrieve(&self, _: &str) -> Result<Value, ()> {
-        Ok(self.subscription.lock().unwrap().clone())
+    async fn retrieve(&self, id: &str) -> Result<Value, StripeLookupError> {
+        match self.lookup_errors.lock().unwrap().get(id) {
+            Some(error) => Err(*error),
+            None => Ok(self.subscription.lock().unwrap().clone()),
+        }
     }
     async fn post(&self, route: &str, form: &[(String, String)], key: &str) -> Result<Value, ()> {
         self.posts
@@ -79,6 +121,28 @@ impl StripeSubscriptionLookup for Provider {
             );
         }
         if route == "subscription_schedules" {
+            // Stripe refuses a second schedule but answers a repeated key with the first one.
+            let calls = self
+                .posts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(sent, _, used)| sent == route && used == key)
+                .count();
+            {
+                let mut sub = self.subscription.lock().unwrap();
+                if !sub["schedule"].is_null() && calls == 1 {
+                    return Err(());
+                }
+                sub["schedule"] = json!("sub_sched_owned");
+            }
+            if take(&self.lost_creates) {
+                return Err(());
+            }
+            if self.hold_create.load(Ordering::SeqCst) {
+                self.created.notify_one();
+                self.resume.notified().await;
+            }
             return Ok(
                 json!({"id":"sub_sched_owned","livemode":false,"subscription":"sub_owned","current_phase":{"start_date":NOW/1000}}),
             );
@@ -87,14 +151,41 @@ impl StripeSubscriptionLookup for Provider {
             if *self.fail_schedule.lock().unwrap() {
                 return Err(());
             }
-            self.subscription.lock().unwrap()["schedule"] = json!("sub_sched_owned");
             return Ok(json!({"id":"sub_sched_owned","livemode":false}));
         }
         if route == "subscription_schedules/sub_sched_owned/release" {
+            if take(&self.failed_releases) {
+                return Err(());
+            }
             self.subscription.lock().unwrap()["schedule"] = Value::Null;
             return Ok(json!({"id":"sub_sched_owned","livemode":false,"status":"released"}));
         }
+        if route == "checkout/sessions" {
+            let mut sessions = self.sessions.lock().unwrap();
+            let id = format!("cs_test_{}", sessions.len());
+            let session = json!({"id":id,"status":"open","subscription":null,
+                "url":format!("https://checkout.stripe.com/c/pay/{id}"),
+                "client_secret":format!("{id}_secret_fixture")});
+            sessions.push(session.clone());
+            return Ok(session);
+        }
+        if let Some(index) = route
+            .strip_prefix("checkout/sessions/")
+            .and_then(|rest| rest.strip_suffix("/expire"))
+            .and_then(|id| self.session(id))
+        {
+            let session = &mut self.sessions.lock().unwrap()[index];
+            if session["status"] != "open" || *self.fail_expire.lock().unwrap() {
+                return Err(());
+            }
+            session["status"] = json!("expired");
+            return Ok(session.clone());
+        }
         Err(())
+    }
+    async fn checkout_session(&self, id: &str) -> Result<Value, StripeCheckoutError> {
+        let index = self.session(id).ok_or(StripeCheckoutError::Rejected)?;
+        Ok(self.sessions.lock().unwrap()[index].clone())
     }
 }
 fn fixture() -> (
@@ -132,9 +223,17 @@ fn fixture_with_purchases(
         subscription: Mutex::new(
             json!({"id":"sub_owned","customer":"cus_owned","livemode":false,"status":"active","collection_method":"charge_automatically","metadata":{"discord_user_id":"owner","plan":"plus","seats":"1"},"items":{"data":[{"id":"si_owned","quantity":1,"current_period_start":NOW/1000,"current_period_end":END,"price":{"id":"price_plus_month","recurring":{"interval":"month"}}}]}}),
         ),
+        lookup_errors: Mutex::new(HashMap::new()),
         posts: Mutex::new(Vec::new()),
         amount: AtomicI64::new(400),
         fail_schedule: Mutex::new(false),
+        lost_creates: Mutex::new(0),
+        failed_releases: Mutex::new(0),
+        hold_create: AtomicBool::new(false),
+        created: Notify::new(),
+        resume: Notify::new(),
+        sessions: Mutex::new(Vec::new()),
+        fail_expire: Mutex::new(false),
     });
     let clock = Arc::new(AtomicI64::new(NOW));
     let now = clock.clone();
@@ -152,6 +251,7 @@ fn fixture_with_purchases(
                 premium_yearly: "price_premium_year".into(),
                 max_monthly: "price_max_month".into(),
                 max_yearly: "price_max_year".into(),
+                retired: Default::default(),
             },
             store: db.clone(),
             identity_verifier: Arc::new(Identity),
@@ -434,6 +534,114 @@ async fn schedule_configuration_failure_releases_only_its_new_schedule() {
     );
 }
 
+/// A quote for a downgrade from the 5-server plan, which starts at the end of the paid period.
+async fn downgrade_quote(app: &Router, provider: &Provider) -> Value {
+    provider.subscription.lock().unwrap()["items"]["data"][0]["price"]["id"] =
+        json!("price_max_month");
+    preview(app, "premium", "monthly").await
+}
+
+#[tokio::test]
+async fn downgrade_finishes_when_the_request_is_dropped() {
+    let (app, _, provider, _) = fixture();
+    let quote = downgrade_quote(&app, &provider).await;
+    provider.hold_create.store(true, Ordering::SeqCst);
+    let body = json!({"token":quote["token"]});
+    tokio::select! {
+        _ = request(&app, "/api/billing/change/confirm", "owner", body) => {
+            panic!("the reply is still held back");
+        }
+        () = provider.created.notified() => {}
+    }
+    // The request is gone. Stripe now answers the first of the two calls.
+    provider.resume.notify_one();
+    let configured = || {
+        provider
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, form, _)| {
+                route == "subscription_schedules/sub_sched_owned"
+                    && has(form, "metadata[vozen_plan_change]", "v1")
+            })
+    };
+    for _ in 0..100 {
+        if configured() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(configured());
+    let posts = provider.posts.lock().unwrap();
+    assert!(
+        !posts
+            .iter()
+            .any(|(route, _, _)| route.ends_with("/release"))
+    );
+}
+
+#[tokio::test]
+async fn lost_create_reply_does_not_leave_an_orphan_schedule() {
+    let (app, _, provider, _) = fixture();
+    let quote = downgrade_quote(&app, &provider).await;
+    *provider.lost_creates.lock().unwrap() = 1;
+    let (status, result) = request(
+        &app,
+        "/api/billing/change/confirm",
+        "owner",
+        json!({"token":quote["token"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "scheduled");
+    let posts = provider.posts.lock().unwrap();
+    let routes = posts
+        .iter()
+        .map(|(route, _, _)| route.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        routes,
+        [
+            "subscription_schedules",
+            "subscription_schedules",
+            "subscription_schedules/sub_sched_owned"
+        ]
+    );
+    assert_eq!(posts[0].2, posts[1].2, "the retry keeps the key");
+}
+
+#[tokio::test]
+async fn a_schedule_release_that_fails_is_tried_once_more() {
+    for (failures, error, left) in [
+        (1, "schedule_unavailable", Value::Null),
+        (2, "schedule_needs_review", json!("sub_sched_owned")),
+    ] {
+        let (app, _, provider, _) = fixture();
+        let quote = downgrade_quote(&app, &provider).await;
+        *provider.fail_schedule.lock().unwrap() = true;
+        *provider.failed_releases.lock().unwrap() = failures;
+        let (status, result) = request(
+            &app,
+            "/api/billing/change/confirm",
+            "owner",
+            json!({"token":quote["token"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(result["error"], error);
+        assert_eq!(provider.subscription.lock().unwrap()["schedule"], left);
+        let posts = provider.posts.lock().unwrap();
+        let releases = posts
+            .iter()
+            .filter(|(route, _, _)| route.ends_with("/release"))
+            .map(|(_, _, key)| key)
+            .collect::<Vec<_>>();
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0], releases[1], "the retry keeps the key");
+    }
+}
+
 #[tokio::test]
 async fn completed_owned_schedule_does_not_lock_customer_out_of_a_paid_upgrade() {
     let (app, _, provider, _) = fixture();
@@ -588,6 +796,124 @@ async fn removing_a_pending_change_rechecks_identity_time_schedule_and_mode() {
     }
 }
 
+#[tokio::test]
+async fn plans_reports_an_outage_instead_of_an_empty_list() {
+    let plans = "/api/billing/plans";
+    let (app, db, provider, _) = fixture();
+    let fail = |id: &str, error| {
+        provider
+            .lookup_errors
+            .lock()
+            .unwrap()
+            .insert(id.into(), error)
+    };
+    fail("sub_owned", StripeLookupError::Unavailable);
+    let (status, value) = request(&app, plans, "owner", json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(value, json!({"error":"billing_unavailable"}));
+    // An account without subscriptions has nothing to look up.
+    let (status, value) = request(&app, plans, "other", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["subscriptions"], json!([]));
+    // An id that Stripe does not have is no outage.
+    fail("sub_owned", StripeLookupError::NotFound);
+    let (status, value) = request(&app, plans, "owner", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["subscriptions"], json!([]));
+
+    provider.lookup_errors.lock().unwrap().clear();
+    db.lock()
+        .unwrap()
+        .upsert_stripe_subscription(&StripeSubscriptionInput {
+            subscription_id: "sub_silent".into(),
+            customer_id: "cus_owned".into(),
+            user_id: "owner".into(),
+            plan: "premium".into(),
+            seats: 2,
+            current_period_end: END * 1000,
+            status: "active".into(),
+            updated_at: NOW,
+        })
+        .unwrap();
+    fail("sub_silent", StripeLookupError::Unavailable);
+    let (status, value) = request(&app, plans, "owner", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["subscriptions"].as_array().unwrap().len(), 1);
+    assert_eq!(value["subscriptions"][0]["id"], "sub_owned");
+}
+
+#[tokio::test]
+async fn plans_says_why_a_subscription_cannot_be_changed() {
+    for (changes, reason) in [
+        (json!({}), Value::Null),
+        (json!({"discounts":[]}), Value::Null),
+        (json!({"discounts":["di_fixture"]}), json!("discount")),
+        (json!({"cancel_at_period_end":true}), json!("cancelling")),
+        (json!({"cancel_at":END}), json!("cancelling")),
+        (
+            json!({"cancel_at_period_end":true,"discounts":["di_fixture"]}),
+            json!("cancelling"),
+        ),
+        (json!({"status":"past_due"}), json!("other")),
+        (json!({"schedule":"sub_sched_other"}), json!("other")),
+    ] {
+        let (app, _, provider, _) = fixture();
+        {
+            let mut sub = provider.subscription.lock().unwrap();
+            sub["qa_schedule"] = json!({"id":"sub_sched_other","metadata":{}});
+            for (key, value) in changes.as_object().unwrap() {
+                sub[key.as_str()] = value.clone();
+            }
+        }
+        let (status, value) = request(&app, "/api/billing/plans", "owner", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{changes}");
+        let listed = &value["subscriptions"][0];
+        assert_eq!(listed["plan"], "plus", "{changes}");
+        assert_eq!(listed["interval"], "monthly", "{changes}");
+        assert_eq!(listed["changeable"], reason.is_null(), "{changes}");
+        assert_eq!(listed["reason"], reason, "{changes}");
+        // The reason only explains the refusal; it does not relax it.
+        let (status, value) = request(
+            &app,
+            "/api/billing/change/preview",
+            "owner",
+            json!({"subscription_id":"sub_owned","plan":"max","interval":"monthly"}),
+        )
+        .await;
+        if reason.is_null() {
+            assert_eq!(status, StatusCode::OK, "{changes}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{changes}");
+            assert_eq!(value["error"], "subscription_not_changeable", "{changes}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn plans_leaves_out_subscriptions_that_have_ended() {
+    let (app, _, provider, _) = fixture();
+    for ended in ["canceled", "incomplete_expired"] {
+        provider.subscription.lock().unwrap()["status"] = json!(ended);
+        let (status, value) = request(&app, "/api/billing/plans", "owner", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{ended}");
+        assert_eq!(value["subscriptions"], json!([]), "{ended}");
+    }
+}
+
+#[tokio::test]
+async fn plans_answers_503_when_the_store_is_unavailable() {
+    let (app, db, _, _) = fixture();
+    let poisoned = std::thread::spawn(move || {
+        let _held = db.lock().unwrap();
+        panic!("fixture: the store lock is lost");
+    })
+    .join();
+    assert!(poisoned.is_err());
+    let (status, value) = request(&app, "/api/billing/plans", "owner", json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(value["error"], "billing_unavailable");
+}
+
 async fn status_from(app: &Router, path: &str, ip: &str) -> (StatusCode, Value, bool) {
     let response = app
         .clone()
@@ -646,36 +972,260 @@ async fn billing_routes_are_rate_limited_per_ip_but_the_stripe_webhook_is_not() 
 }
 
 #[tokio::test]
-async fn checkout_session_creation_is_capped_per_user_before_stripe_is_called() {
-    let (app, _, provider, clock) = fixture();
-    let body = json!({"plan":"plus","interval":"monthly"});
-    // `owner` already pays for Plus, so allowed attempts stop at 409 without reaching Stripe.
-    for burst in 0..3 {
-        for path in [
-            "/api/billing/checkout",
-            "/api/billing/checkout/elements",
-            "/api/billing/checkout",
-            "/api/billing/checkout/elements",
-            "/api/billing/checkout",
-        ] {
-            let (status, value) = request(&app, path, "owner", body.clone()).await;
+async fn billing_answers_503_when_identity_is_unavailable() {
+    let (app, _, provider, _) = fixture();
+    for path in [
+        "/api/billing/checkout",
+        "/api/billing/checkout/elements",
+        "/api/billing/checkout/status",
+        "/api/billing/portal",
+        "/api/billing/plans",
+        "/api/billing/change/preview",
+        "/api/billing/change/confirm",
+        "/api/billing/change/cancel",
+    ] {
+        let (status, value) = request(&app, path, "outage", json!({})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(value["error"], "authorization_unavailable", "{path}");
+        let (status, _) = request(&app, path, "expired", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert!(provider.posts.lock().unwrap().is_empty());
+}
+
+const CHECKOUT_ROUTES: [&str; 2] = ["/api/billing/checkout", "/api/billing/checkout/elements"];
+
+#[tokio::test]
+async fn checkout_refuses_a_second_premium_family_subscription() {
+    for (owned, wanted) in [("premium", "max"), ("max", "premium")] {
+        let (app, db, provider, _) = fixture();
+        db.lock()
+            .unwrap()
+            .upsert_stripe_subscription(&StripeSubscriptionInput {
+                subscription_id: "sub_owned".into(),
+                customer_id: "cus_owned".into(),
+                user_id: "owner".into(),
+                plan: owned.into(),
+                seats: if owned == "max" { 5 } else { 2 },
+                current_period_end: END * 1000,
+                status: "active".into(),
+                updated_at: NOW,
+            })
+            .unwrap();
+        for path in CHECKOUT_ROUTES {
+            for interval in ["monthly", "yearly"] {
+                let body = json!({"plan":wanted,"interval":interval});
+                let (status, value) = request(&app, path, "owner", body).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{owned} then {wanted} {path}");
+                assert_eq!(value["error"], "subscription_exists");
+            }
+        }
+        assert!(provider.posts.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn refused_checkouts_do_not_use_up_the_attempts() {
+    let (app, _, provider, _) = fixture();
+    // `owner` already pays for Plus. More refusals than one burst allows must keep the same answer.
+    for attempt in 0..6 {
+        for path in CHECKOUT_ROUTES {
+            let body = json!({"plan":"plus","interval":"monthly"});
+            let (status, value) = request(&app, path, "owner", body).await;
             assert_eq!(
                 status,
                 StatusCode::CONFLICT,
-                "burst {burst} {path}: {value}"
+                "attempt {attempt} {path}: {value}"
             );
         }
-        let (status, value) = request(&app, "/api/billing/checkout", "owner", body.clone()).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "burst {burst}");
-        assert_eq!(value["error"], "rate_limited");
-        clock.fetch_add(10 * 60 * 1_000 + 1, Ordering::SeqCst);
     }
-    // 3 bursts x 6 counted attempts leave 2 of the daily budget of 20 for a fresh burst window.
-    for _ in 0..2 {
-        let (status, _) = request(&app, "/api/billing/checkout", "owner", body.clone()).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-    }
-    let (status, _) = request(&app, "/api/billing/checkout/elements", "owner", body).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "daily cap");
     assert!(provider.posts.lock().unwrap().is_empty());
+}
+
+/// `other` has no subscription, so it can buy anything.
+async fn buy(app: &Router, path: &str, plan: &str, interval: &str) -> (StatusCode, Value) {
+    let body = json!({"plan":plan,"interval":interval});
+    request(app, path, "other", body).await
+}
+
+#[tokio::test]
+async fn opening_a_second_checkout_expires_the_first() {
+    for first in CHECKOUT_ROUTES {
+        for second in CHECKOUT_ROUTES {
+            let (app, _, provider, _) = fixture();
+            let (status, _) = buy(&app, first, "premium", "monthly").await;
+            assert_eq!(status, StatusCode::OK, "{first}");
+            let (status, value) = buy(&app, second, "max", "yearly").await;
+            assert_eq!(status, StatusCode::OK, "{first} then {second}: {value}");
+            assert_eq!(provider.session_states(), ["expired", "open"]);
+            // Plus can be bought next to Premium, so its checkout leaves the other one open.
+            let (status, _) = buy(&app, second, "plus", "monthly").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(provider.session_states(), ["expired", "open", "open"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_of_another_user_or_one_that_ran_out_is_left_alone() {
+    let (app, _, provider, _) = fixture();
+    let [hosted, _] = CHECKOUT_ROUTES;
+    let body = json!({"plan":"premium","interval":"monthly"});
+    let (status, _) = request(&app, hosted, "owner", body).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = buy(&app, hosted, "premium", "monthly").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(provider.session_states(), ["open", "open"]);
+    provider.sessions.lock().unwrap()[1]["status"] = json!("expired");
+    let (status, _) = buy(&app, hosted, "premium", "monthly").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(provider.session_states(), ["open", "expired", "open"]);
+    assert!(
+        !provider
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(route, _, _)| route.ends_with("/expire"))
+    );
+}
+
+#[tokio::test]
+async fn a_paid_checkout_blocks_a_new_one_before_its_webhook_arrives() {
+    let (app, db, provider, _) = fixture();
+    let (status, _) = buy(&app, CHECKOUT_ROUTES[1], "premium", "monthly").await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let mut sessions = provider.sessions.lock().unwrap();
+        sessions[0]["status"] = json!("complete");
+        sessions[0]["subscription"] = json!("sub_new");
+    }
+    // More refusals than one burst allows must keep the same answer.
+    for attempt in 0..6 {
+        for path in CHECKOUT_ROUTES {
+            let (status, value) = buy(&app, path, "max", "monthly").await;
+            assert_eq!(status, StatusCode::CONFLICT, "attempt {attempt} {path}");
+            assert_eq!(value["error"], "subscription_exists");
+        }
+    }
+    let saved = |status: &str| StripeSubscriptionInput {
+        subscription_id: "sub_new".into(),
+        customer_id: "cus_new".into(),
+        user_id: "other".into(),
+        plan: "premium".into(),
+        seats: 2,
+        current_period_end: 0,
+        status: status.into(),
+        updated_at: NOW,
+    };
+    db.lock()
+        .unwrap()
+        .upsert_stripe_subscription(&saved("active"))
+        .unwrap();
+    let (status, _) = buy(&app, CHECKOUT_ROUTES[0], "max", "monthly").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(provider.session_states(), ["complete"]);
+    // Once that subscription has ended, the same user can buy again.
+    db.lock()
+        .unwrap()
+        .upsert_stripe_subscription(&saved("canceled"))
+        .unwrap();
+    let (status, _) = buy(&app, CHECKOUT_ROUTES[0], "max", "monthly").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(provider.session_states(), ["complete", "open"]);
+}
+
+#[tokio::test]
+async fn no_new_checkout_while_the_earlier_one_cannot_be_closed() {
+    let (app, _, provider, _) = fixture();
+    let (status, _) = buy(&app, CHECKOUT_ROUTES[0], "plus", "monthly").await;
+    assert_eq!(status, StatusCode::OK);
+    *provider.fail_expire.lock().unwrap() = true;
+    for path in CHECKOUT_ROUTES {
+        let (status, value) = buy(&app, path, "plus", "yearly").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{path}");
+        assert_eq!(value["error"], "stripe_unavailable");
+    }
+    assert_eq!(provider.session_states(), ["open"]);
+}
+
+#[tokio::test]
+async fn checkout_fails_closed_when_the_store_is_unavailable() {
+    let (app, db, provider, _) = fixture();
+    let poisoned = std::thread::spawn(move || {
+        let _held = db.lock().unwrap();
+        panic!("fixture: the store lock is lost");
+    })
+    .join();
+    assert!(poisoned.is_err());
+    for path in CHECKOUT_ROUTES {
+        let (status, value) = buy(&app, path, "premium", "monthly").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(value["error"], "billing_unavailable");
+    }
+    assert!(provider.posts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_the_hosted_checkout_sends_return_addresses() {
+    let (app, _, provider, _) = fixture();
+    for path in CHECKOUT_ROUTES {
+        let (status, _) = buy(&app, path, "plus", "monthly").await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+    let posts = provider.posts.lock().unwrap();
+    let forms = posts
+        .iter()
+        .filter(|(route, _, _)| route == "checkout/sessions")
+        .map(|(_, form, _)| form)
+        .collect::<Vec<_>>();
+    assert!(has(
+        forms[0],
+        "success_url",
+        "https://bot.example.com/account/?checkout=return&session_id={CHECKOUT_SESSION_ID}"
+    ));
+    assert!(has(
+        forms[0],
+        "cancel_url",
+        "https://bot.example.com/premium#plans"
+    ));
+    assert!(!forms[1].iter().any(|(key, _)| key.ends_with("_url")));
+}
+
+#[tokio::test]
+async fn the_payment_form_uses_the_site_language_when_stripe_has_it() {
+    for (sent, expected) in [
+        (json!("en"), Some("en")),
+        (json!("pt"), Some("pt")),
+        (json!("fr"), Some("fr")),
+        (json!("es"), Some("es")),
+        (json!("de"), Some("de")),
+        (json!("tr"), Some("tr")),
+        (json!("ar"), None),
+        (json!("zh"), Some("zh-TW")),
+        (json!("ru"), Some("ru")),
+        (json!("ko"), Some("ko")),
+        (json!("xx"), None),
+        (json!("fr&mode=payment"), None),
+        (Value::Null, None),
+    ] {
+        let (app, _, provider, _) = fixture();
+        for path in CHECKOUT_ROUTES {
+            let body = json!({"plan":"plus","interval":"monthly","locale":sent});
+            let (status, value) = request(&app, path, "other", body).await;
+            assert_eq!(status, StatusCode::OK, "{path} {sent}: {value}");
+        }
+        let posts = provider.posts.lock().unwrap();
+        let forms = posts
+            .iter()
+            .filter(|(route, _, _)| route == "checkout/sessions")
+            .map(|(_, form, _)| form);
+        for form in forms {
+            let locale = form
+                .iter()
+                .find(|(key, _)| key == "locale")
+                .map(|(_, value)| value.as_str());
+            assert_eq!(locale, expected, "{sent}");
+        }
+    }
 }

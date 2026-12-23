@@ -4,7 +4,10 @@
 //! ordering: a failed join never overwrites a working recovery hint, while an explicit leave
 //! always removes that hint so an administrator's intent cannot be undone on restart.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -43,6 +46,124 @@ pub trait VoiceSessionTransport: Send + Sync {
         self.join(guild_id, channel_id).await
     }
     async fn leave(&self, guild_id: &str) -> Result<(), VoiceSessionTransportError>;
+}
+
+/// Joins in progress per guild, shared by every path that can start one. An autojoin must leave a
+/// connection alone while another join is setting it up, and a failed join may only clean up after
+/// itself while no newer join has replaced it.
+#[derive(Clone, Default)]
+pub(crate) struct VoiceJoins {
+    guilds: Arc<Mutex<BTreeMap<String, GuildJoins>>>,
+}
+
+#[derive(Default)]
+struct GuildJoins {
+    in_flight: usize,
+    #[cfg(any(feature = "voice-driver", test))]
+    latest: u64,
+    #[cfg(any(feature = "voice-driver", test))]
+    leave_requested: bool,
+}
+
+/// Keeps a guild marked as joining until the join and its bookkeeping are finished.
+pub(crate) struct VoiceJoinMarker {
+    joins: VoiceJoins,
+    guild_id: String,
+}
+
+impl VoiceJoins {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, GuildJoins>> {
+        self.guilds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin(&self, guild_id: &str) -> VoiceJoinMarker {
+        self.lock()
+            .entry(guild_id.to_owned())
+            .or_default()
+            .in_flight += 1;
+        VoiceJoinMarker {
+            joins: self.clone(),
+            guild_id: guild_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn begin_if_idle(&self, guild_id: &str) -> Option<VoiceJoinMarker> {
+        let mut guilds = self.lock();
+        let guild = guilds.entry(guild_id.to_owned()).or_default();
+        if guild.in_flight > 0 {
+            return None;
+        }
+        guild.in_flight = 1;
+        Some(VoiceJoinMarker {
+            joins: self.clone(),
+            guild_id: guild_id.to_owned(),
+        })
+    }
+
+    pub(crate) fn in_flight(&self, guild_id: &str) -> bool {
+        self.lock()
+            .get(guild_id)
+            .is_some_and(|guild| guild.in_flight > 0)
+    }
+
+    /// Whether a join other than the caller's own is still running.
+    #[cfg(any(feature = "voice-driver", test))]
+    pub(crate) fn other_in_flight(&self, guild_id: &str) -> bool {
+        self.lock()
+            .get(guild_id)
+            .is_some_and(|guild| guild.in_flight > 1)
+    }
+
+    /// Numbers the connection request that is about to be sent. Call it with the guild's call
+    /// locked, so the numbers follow the order in which the requests reach Songbird.
+    #[cfg(any(feature = "voice-driver", test))]
+    pub(crate) fn next_attempt(&self, guild_id: &str) -> u64 {
+        let mut guilds = self.lock();
+        let guild = guilds.entry(guild_id.to_owned()).or_default();
+        guild.latest += 1;
+        guild.latest
+    }
+
+    /// The number of the last connection request in this guild.
+    #[cfg(any(feature = "voice-driver", test))]
+    pub(crate) fn latest_attempt(&self, guild_id: &str) -> u64 {
+        self.lock().get(guild_id).map_or(0, |guild| guild.latest)
+    }
+
+    #[cfg(any(feature = "voice-driver", test))]
+    pub(crate) fn is_latest(&self, guild_id: &str, attempt: u64) -> bool {
+        self.lock()
+            .get(guild_id)
+            .is_some_and(|guild| guild.latest == attempt)
+    }
+
+    /// Records that Vozen was told to leave, so that a call being replaced in the background does
+    /// not bring it back.
+    #[cfg(any(feature = "voice-driver", test))]
+    pub(crate) fn note_leave(&self, guild_id: &str) {
+        if let Some(guild) = self.lock().get_mut(guild_id) {
+            guild.leave_requested = true;
+        }
+    }
+
+    #[cfg(any(feature = "voice-driver", test))]
+    pub(crate) fn leave_requested(&self, guild_id: &str) -> bool {
+        self.lock()
+            .get(guild_id)
+            .is_some_and(|guild| guild.leave_requested)
+    }
+}
+
+impl Drop for VoiceJoinMarker {
+    fn drop(&mut self) {
+        let mut guilds = self.joins.lock();
+        if let Some(guild) = guilds.get_mut(&self.guild_id) {
+            guild.in_flight = guild.in_flight.saturating_sub(1);
+            if guild.in_flight == 0 {
+                guilds.remove(&self.guild_id);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +211,7 @@ impl<T: VoiceSessionTransport> VoiceSessionService<T> {
         let Some(channel_id) = self.gateway_state.voice_channel_id(guild_id, user_id) else {
             return JoinVoiceOutcome::NoUserVoiceChannel;
         };
+        let _joining = self.gateway_state.voice_joins().begin(guild_id);
         let joined = self.transport.join(guild_id, &channel_id).await;
         self.finish_join(guild_id, &channel_id, now_ms, joined)
     }
@@ -102,6 +224,9 @@ impl<T: VoiceSessionTransport> VoiceSessionService<T> {
         expected_channel: &str,
         now_ms: i64,
     ) -> JoinVoiceOutcome {
+        let Some(_joining) = self.gateway_state.voice_joins().begin_if_idle(guild_id) else {
+            return JoinVoiceOutcome::PermissionDenied;
+        };
         let still_authorized = || {
             self.gateway_state.bot_voice_channel_id(guild_id).is_none()
                 && self
@@ -288,6 +413,74 @@ mod tests {
             *service.transport.joins.lock().expect("joins"),
             vec![("guild".to_owned(), "voice".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn autojoin_leaves_a_join_already_in_progress_alone() {
+        let (service, _, state) = make_service(FakeTransport {
+            authorization_gate: Some((Notify::new(), Notify::new())),
+            ..FakeTransport::default()
+        });
+        state.remember_bot_user("bot".into());
+        state.update_voice_state("guild", "user", Some("voice".into()));
+        let (started, release) = service.transport.authorization_gate.as_ref().expect("gate");
+        {
+            let first = service.join_for_message("guild", "user", "voice", 42);
+            tokio::pin!(first);
+            tokio::select! {
+                _ = started.notified() => {}
+                result = &mut first => panic!("autojoin finished before its transport: {result:?}"),
+            }
+            assert_eq!(
+                service.join_for_message("guild", "user", "voice", 43).await,
+                JoinVoiceOutcome::PermissionDenied
+            );
+        }
+        assert!(service.transport.joins.lock().expect("joins").is_empty());
+
+        // The abandoned join released its marker, so the next message may try again.
+        release.notify_one();
+        assert_eq!(
+            service.join_for_message("guild", "user", "voice", 44).await,
+            JoinVoiceOutcome::Joined
+        );
+    }
+
+    #[test]
+    fn only_the_newest_join_of_a_guild_may_clean_up() {
+        let joins = VoiceJoins::default();
+        assert!(!joins.in_flight("guild"));
+        let autojoin = joins.begin_if_idle("guild").expect("idle guild");
+        assert!(joins.in_flight("guild"));
+        let first = joins.next_attempt("guild");
+        assert!(joins.is_latest("guild", first));
+        assert!(!joins.other_in_flight("guild"));
+
+        let manual = joins.begin("guild");
+        let second = joins.next_attempt("guild");
+        assert!(joins.other_in_flight("guild"));
+        assert!(!joins.is_latest("guild", first));
+        assert!(joins.is_latest("guild", second));
+
+        drop(manual);
+        assert!(joins.begin_if_idle("guild").is_none());
+        assert!(joins.begin_if_idle("other").is_some());
+        drop(autojoin);
+        assert!(joins.begin_if_idle("guild").is_some());
+    }
+
+    #[test]
+    fn a_leave_only_counts_for_the_joins_it_interrupts() {
+        let joins = VoiceJoins::default();
+        joins.note_leave("guild");
+        let first = joins.begin("guild");
+        assert!(!joins.leave_requested("guild"));
+        joins.note_leave("guild");
+        assert!(joins.leave_requested("guild"));
+        assert!(!joins.leave_requested("other"));
+        drop(first);
+        let _second = joins.begin("guild");
+        assert!(!joins.leave_requested("guild"));
     }
 
     #[tokio::test]

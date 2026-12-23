@@ -4,7 +4,8 @@
 Carrega o modelo faster-whisper UMA vez e transcreve N pedidos — como o sidecar
 kokoro (evita pagar o cold-load por utterance). Protocolo simples de linhas:
 
-  entrada (stdin):  1 LINHA = caminho de um ficheiro WAV a transcrever
+  entrada (stdin):  1 LINHA = caminho de um ficheiro WAV a transcrever, ou JSON
+                    {"path": "...", "lang": "pt", "beam": 1} (lang e beam opcionais)
   saida (stdout):   1 LINHA JSON por pedido -> {"text": "...", "lang": "en"}  ou  {"error": "..."}
   arranque:         emite {"ready": true, "model": "..."} depois de carregar o modelo
 
@@ -35,6 +36,21 @@ NO_SPEECH_MAX = 0.6
 AVG_LOGPROB_MIN = -1.0
 
 
+def parse_request(line: str, default_beam: int) -> tuple[str, str, int]:
+    """Devolve (caminho, lingua, beam) de uma linha de entrada; caminho vazio = ignorar."""
+    request = line.strip()
+    if not request.startswith("{"):
+        return request, "", default_beam
+    try:
+        payload = json.loads(request)
+        path = str(payload.get("path", "")).strip()
+        lang = str(payload.get("lang", "")).strip().lower()
+        beam = max(1, int(payload.get("beam", default_beam)))
+    except (TypeError, ValueError):
+        return "", "", default_beam
+    return path, lang, beam
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     # O Rust passa WHISPER_MODEL pelo ambiente. Mantemos ``base`` como fallback
@@ -63,25 +79,16 @@ def main() -> None:
     print(json.dumps({"ready": True, "model": args.model, "lang": forced or "auto"}), flush=True)
 
     for line in sys.stdin:
-        request = line.strip()
-        request_lang = ""
-        if request.startswith("{"):
-            try:
-                payload = json.loads(request)
-                path = str(payload.get("path", "")).strip()
-                request_lang = str(payload.get("lang", "")).strip().lower()
-            except (TypeError, ValueError):
-                path = ""
-        else:
-            path = request
+        path, request_lang, request_beam = parse_request(line, beam_size)
         if not path:
             continue
         try:
             forced_for_request = request_lang or forced
             kwargs = dict(
                 # Mensagens gravadas podem pagar alguns ms extra por uma
-                # transcrição substancialmente mais estável que greedy (1).
-                beam_size=beam_size,
+                # transcrição substancialmente mais estável que greedy (1); as longas e
+                # a fala ao vivo pedem beam 1 para acabarem dentro do tempo que o bot espera.
+                beam_size=request_beam,
                 temperature=0.0,
                 vad_filter=True,
                 # Sem isto, o Whisper repete/arrasta texto de segmentos anteriores (loops).

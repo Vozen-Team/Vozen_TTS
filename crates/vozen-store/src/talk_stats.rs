@@ -215,6 +215,17 @@ impl SqliteStore {
         Ok(entries)
     }
 
+    /// Returns the longest live streak held by any single member of a guild. Unlike
+    /// `guild_talk_streak`, days on which only other members spoke do not extend it.
+    pub fn top_active_streak(&self, guild_id: &str, local_day: &str) -> Result<i64, StoreError> {
+        Ok(self
+            .talk_rows(guild_id, local_day)?
+            .iter()
+            .map(|row| row.streak)
+            .max()
+            .unwrap_or(0))
+    }
+
     fn talk_rows(&self, guild_id: &str, local_day: &str) -> Result<Vec<TalkRow>, StoreError> {
         let day = parse_day(local_day)?;
         let mut statement = self.connection().prepare(
@@ -374,6 +385,33 @@ mod tests {
                 best_streak: 2
             }
         );
+    }
+
+    #[test]
+    fn top_active_streak_belongs_to_one_member_and_not_to_the_guild() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for (user_id, day) in [
+            ("a", "2026-07-20"),
+            ("b", "2026-07-21"),
+            ("c", "2026-07-22"),
+            ("a", "2026-07-23"),
+            ("b", "2026-07-24"),
+            ("c", "2026-07-25"),
+        ] {
+            store.bump_talk("guild", user_id, day).unwrap();
+            store.bump_guild_talk("guild", day).unwrap();
+        }
+        let guild = store.guild_talk_streak("guild", "2026-07-25").unwrap();
+        assert_eq!(guild.streak, 6);
+        assert_eq!(store.top_active_streak("guild", "2026-07-25").unwrap(), 1);
+
+        for day in ["2026-07-23", "2026-07-24", "2026-07-25"] {
+            store.bump_talk("steady", "member", day).unwrap();
+        }
+        assert_eq!(store.top_active_streak("steady", "2026-07-25").unwrap(), 3);
+        // Three days without speaking end the streak.
+        assert_eq!(store.top_active_streak("steady", "2026-07-28").unwrap(), 0);
+        assert_eq!(store.top_active_streak("empty", "2026-07-25").unwrap(), 0);
     }
 
     #[test]

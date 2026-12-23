@@ -469,22 +469,12 @@ impl AuxNetwork {
         let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
         if let Some(dave_protocol_version) = NonZeroU16::new(protocol_version) {
-            let user_id = self.info.user_id.0.into();
-            let channel_id = self.info.channel_id.0.into();
-
-            let key_package =
-                if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-                    dave_session.reinit(dave_protocol_version, user_id, channel_id, None)?;
-                    dave_session.create_key_package()?
-                } else {
-                    let mut dave_session =
-                        davey::DaveSession::new(dave_protocol_version, user_id, channel_id, None)?;
-                    let key_package = dave_session.create_key_package()?;
-
-                    *self.dave_session.write().unwrap() = Some(dave_session);
-
-                    key_package
-                };
+            let key_package = renew_dave_session(
+                &self.dave_session,
+                dave_protocol_version,
+                self.info.user_id.0.into(),
+                self.info.channel_id.0.into(),
+            )?;
 
             self.ws_client
                 .send_binary(&GatewayEvent::DaveMlsKeyPackage(DaveMlsKeyPackage {
@@ -520,6 +510,31 @@ impl AuxNetwork {
     }
 }
 
+/// Renews the DAVE session, or creates it when a call without one starts encrypting,
+/// and returns the key package to announce.
+///
+/// The lock is taken once: a guard in an `if let` lives until the end of its `else`,
+/// so taking it again there would block this task and then the mixer.
+fn renew_dave_session(
+    session: &RwLock<Option<davey::DaveSession>>,
+    protocol_version: NonZeroU16,
+    user_id: u64,
+    channel_id: u64,
+) -> Result<Vec<u8>, DaveReinitError> {
+    let mut guard = session.write().unwrap();
+
+    if let Some(dave_session) = guard.as_mut() {
+        dave_session.reinit(protocol_version, user_id, channel_id, None)?;
+        return Ok(dave_session.create_key_package()?);
+    }
+
+    let mut dave_session = davey::DaveSession::new(protocol_version, user_id, channel_id, None)?;
+    let key_package = dave_session.create_key_package()?;
+    *guard = Some(dave_session);
+
+    Ok(key_package)
+}
+
 #[instrument(skip(interconnect, aux))]
 pub(crate) async fn runner(mut interconnect: Interconnect, mut aux: AuxNetwork) {
     trace!("WS thread started.");
@@ -553,5 +568,33 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
             debug!("Error sending/receiving ws {:?}.", e);
             true
         },
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    #[test]
+    fn a_call_that_starts_encrypting_creates_its_session_without_blocking() {
+        let session = Arc::new(RwLock::new(None));
+        let version = NonZeroU16::new(davey::DAVE_PROTOCOL_VERSION).unwrap();
+        let (done, finished) = mpsc::channel();
+        let shared = session.clone();
+        thread::spawn(move || {
+            // The first round creates the session and the second one renews it.
+            for _ in 0..2 {
+                let key_package = renew_dave_session(&shared, version, 1, 2).unwrap();
+                done.send(key_package).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let key_package = finished
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the session waited for its own lock");
+            assert!(!key_package.is_empty());
+        }
+        assert!(session.read().unwrap().is_some());
     }
 }

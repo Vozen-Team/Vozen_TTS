@@ -5,7 +5,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::premium::{grant_guild_pass_on, grant_user_premium_on};
+use crate::premium::{grant_guild_pass_on, grant_user_premium_on, stripe_access_until};
 use crate::{SqliteStore, StoreError};
 
 type PremiumCodeRow = (
@@ -68,6 +68,8 @@ pub enum RedeemCodeStatus {
     NotFound,
     Used,
     Expired,
+    /// The user already pays for what the code gives. The code stays unused.
+    AlreadyPaid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +133,10 @@ impl SqliteStore {
             Some(code) if code.input.expires_at.is_some_and(|expiry| expiry <= now) => {
                 RedeemCodeResult::unavailable(RedeemCodeStatus::Expired)
             }
+            // The granted days would run out unseen underneath the paid plan.
+            Some(code) if paid_plan_covers(&transaction, user_id, &code.input, now)? => {
+                RedeemCodeResult::unavailable(RedeemCodeStatus::AlreadyPaid)
+            }
             Some(code) => {
                 let claimed = transaction.execute(
                     "UPDATE premium_code SET redeemed_by = ?1, redeemed_at = ?2
@@ -170,6 +176,28 @@ impl SqliteStore {
         transaction.commit()?;
         Ok(result)
     }
+}
+
+/// Only a paid subscription counts: a code adds its days to other gifts and to owner grants. A
+/// Premium code for more servers than the paid plan still adds servers, so it stays redeemable.
+fn paid_plan_covers(
+    connection: &Connection,
+    user_id: &str,
+    code: &PremiumCodeInput,
+    now: i64,
+) -> Result<bool, StoreError> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM stripe_paid_entitlement p WHERE p.user_id=?1 AND {}>?2
+                 AND ((?3='plus' AND p.plan='plus')
+                 OR (?3='premium' AND p.plan IN ('premium','max') AND p.seats>=?4)))",
+                stripe_access_until()
+            ),
+            params![user_id, now, code.plan.as_str(), code.seats],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
 }
 
 fn premium_code_from(
@@ -301,6 +329,94 @@ mod tests {
                 .redeemed_by,
             None
         );
+    }
+
+    fn pay(store: &SqliteStore, plan: &str, seats: i64, status: &str, end: i64) {
+        store
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO stripe_subscription
+                 VALUES ('sub', 'cus', 'recipient', ?1, ?2, ?3, ?4, ?5)",
+                params![plan, seats, end, status, NOW],
+            )
+            .expect("subscription");
+        store
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO stripe_paid_entitlement
+                 VALUES ('sub', 'recipient', 'invoice', ?1, ?1, ?2, ?3, ?4)",
+                params![NOW, end, plan, seats],
+            )
+            .expect("paid");
+    }
+
+    fn redeem(store: &SqliteStore, code: &PremiumCodeInput, now: i64) -> RedeemCodeStatus {
+        store
+            .redeem_premium_code(&code.code, "recipient", now)
+            .expect("redeem")
+            .status
+    }
+
+    #[test]
+    fn redeem_keeps_the_code_unused_while_the_same_plan_is_paid() {
+        for (gift, paid, seats) in [
+            (PremiumCodePlan::Plus, "plus", 1),
+            (PremiumCodePlan::Premium, "max", 5),
+        ] {
+            let store = SqliteStore::open_in_memory().expect("store");
+            let input = code(gift);
+            store.insert_premium_code(&input).expect("insert");
+            let end = NOW + 60_000;
+            pay(&store, paid, seats, "active", end);
+            // The second time falls while the renewal is still being charged.
+            for now in [NOW, end + 1] {
+                assert_eq!(redeem(&store, &input, now), RedeemCodeStatus::AlreadyPaid);
+                let stored = store.premium_code(&input.code).expect("read");
+                assert_eq!(stored.expect("code").redeemed_by, None);
+            }
+            assert_eq!(
+                store
+                    .connection()
+                    .query_row(
+                        "SELECT (SELECT COUNT(*) FROM premium_user)
+                              + (SELECT COUNT(*) FROM premium_pass)",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .expect("grants"),
+                0
+            );
+            pay(&store, paid, seats, "canceled", end);
+            assert_eq!(redeem(&store, &input, end), RedeemCodeStatus::Redeemed);
+        }
+    }
+
+    #[test]
+    fn redeem_works_when_the_paid_plan_is_different_or_expired() {
+        for (gift, paid, seats, now) in [
+            (PremiumCodePlan::Plus, "max", 5, NOW),
+            (PremiumCodePlan::Premium, "plus", 1, NOW),
+            // The code covers 3 servers and the paid plan only 2.
+            (PremiumCodePlan::Premium, "premium", 2, NOW),
+            (PremiumCodePlan::Plus, "plus", 1, NOW + 60_000),
+        ] {
+            let store = SqliteStore::open_in_memory().expect("store");
+            let input = code(gift);
+            store.insert_premium_code(&input).expect("insert");
+            pay(&store, paid, seats, "canceled", NOW + 60_000);
+            assert_eq!(redeem(&store, &input, now), RedeemCodeStatus::Redeemed);
+        }
+    }
+
+    #[test]
+    fn owner_grants_and_other_gifts_do_not_block_a_code() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let input = code(PremiumCodePlan::Plus);
+        store.insert_premium_code(&input).expect("insert");
+        store
+            .grant_user_premium("recipient", 90, "manual", NOW)
+            .expect("grant");
+        assert_eq!(redeem(&store, &input, NOW), RedeemCodeStatus::Redeemed);
     }
 
     #[test]

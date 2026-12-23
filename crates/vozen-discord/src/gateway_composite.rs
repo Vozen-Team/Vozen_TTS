@@ -12,7 +12,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serenity::{client::Context, model::application::Interaction};
+use serenity::{
+    client::Context,
+    model::{application::Interaction, gateway::ShardInfo},
+};
 
 use crate::{GatewayEventDispatchError, GatewayEventSink};
 
@@ -27,16 +30,20 @@ impl CompositeGatewayEventSink {
     }
 }
 
+fn failure_line(hook: &str, sink: &str) -> String {
+    format!("[gateway] sink {sink} failed in {hook}")
+}
+
 /// Records one sink's result without stopping the dispatch. Errors are content-free, so only the
-/// hook name and the sink position are logged.
+/// hook name and the sink name are logged.
 fn note(
     hook: &'static str,
-    index: usize,
+    sink: &dyn GatewayEventSink,
     result: Result<(), GatewayEventDispatchError>,
     failed: &mut bool,
 ) {
     if result.is_err() {
-        eprintln!("[gateway] sink {index} failed in {hook}");
+        eprintln!("{}", failure_line(hook, sink.name()));
         *failed = true;
     }
 }
@@ -53,9 +60,22 @@ fn settle(failed: bool) -> Result<(), GatewayEventDispatchError> {
 impl GatewayEventSink for CompositeGatewayEventSink {
     async fn on_ready(&self, context: Context) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink.on_ready(context.clone()).await;
-            note("on_ready", index, result, &mut failed);
+            note("on_ready", sink.as_ref(), result, &mut failed);
+        }
+        settle(failed)
+    }
+
+    async fn on_ready_guilds(
+        &self,
+        shard: ShardInfo,
+        guild_ids: &[String],
+    ) -> Result<(), GatewayEventDispatchError> {
+        let mut failed = false;
+        for sink in &self.sinks {
+            let result = sink.on_ready_guilds(shard, guild_ids).await;
+            note("on_ready_guilds", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
@@ -65,18 +85,18 @@ impl GatewayEventSink for CompositeGatewayEventSink {
         context: Context,
     ) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink.on_entitlement_change(context.clone()).await;
-            note("on_entitlement_change", index, result, &mut failed);
+            note("on_entitlement_change", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
 
     async fn on_guild_create(&self, guild_id: &str) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink.on_guild_create(guild_id).await;
-            note("on_guild_create", index, result, &mut failed);
+            note("on_guild_create", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
@@ -87,11 +107,16 @@ impl GatewayEventSink for CompositeGatewayEventSink {
         guild: serenity::model::guild::Guild,
     ) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink
                 .on_guild_create_details(context.clone(), guild.clone())
                 .await;
-            note("on_guild_create_details", index, result, &mut failed);
+            note(
+                "on_guild_create_details",
+                sink.as_ref(),
+                result,
+                &mut failed,
+            );
         }
         settle(failed)
     }
@@ -102,24 +127,9 @@ impl GatewayEventSink for CompositeGatewayEventSink {
         message: serenity::model::channel::Message,
     ) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink.on_message(context.clone(), message.clone()).await;
-            note("on_message", index, result, &mut failed);
-        }
-        settle(failed)
-    }
-
-    async fn on_reaction_add(
-        &self,
-        context: Context,
-        reaction: serenity::model::channel::Reaction,
-    ) -> Result<(), GatewayEventDispatchError> {
-        let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
-            let result = sink
-                .on_reaction_add(context.clone(), reaction.clone())
-                .await;
-            note("on_reaction_add", index, result, &mut failed);
+            note("on_message", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
@@ -130,11 +140,11 @@ impl GatewayEventSink for CompositeGatewayEventSink {
         interaction: Interaction,
     ) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink
                 .on_interaction(context.clone(), interaction.clone())
                 .await;
-            note("on_interaction", index, result, &mut failed);
+            note("on_interaction", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
@@ -146,20 +156,33 @@ impl GatewayEventSink for CompositeGatewayEventSink {
         new: serenity::model::voice::VoiceState,
     ) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink
                 .on_voice_state_update(context.clone(), old.clone(), new.clone())
                 .await;
-            note("on_voice_state_update", index, result, &mut failed);
+            note("on_voice_state_update", sink.as_ref(), result, &mut failed);
+        }
+        settle(failed)
+    }
+
+    async fn on_guild_role_delete(
+        &self,
+        guild_id: &str,
+        role_id: &str,
+    ) -> Result<(), GatewayEventDispatchError> {
+        let mut failed = false;
+        for sink in &self.sinks {
+            let result = sink.on_guild_role_delete(guild_id, role_id).await;
+            note("on_guild_role_delete", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
 
     async fn on_guild_delete(&self, guild_id: &str) -> Result<(), GatewayEventDispatchError> {
         let mut failed = false;
-        for (index, sink) in self.sinks.iter().enumerate() {
+        for sink in &self.sinks {
             let result = sink.on_guild_delete(guild_id).await;
-            note("on_guild_delete", index, result, &mut failed);
+            note("on_guild_delete", sink.as_ref(), result, &mut failed);
         }
         settle(failed)
     }
@@ -233,6 +256,17 @@ mod tests {
         assert!(composite.on_guild_create("1").await.is_err());
         assert_eq!(failing.calls.load(Ordering::SeqCst), 2);
         assert_eq!(later.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failed_sink_is_reported_by_name() {
+        let sink: Arc<dyn GatewayEventSink> = Recorder::new(true);
+        let line = failure_line("on_interaction", sink.name());
+        assert!(line.contains("gateway_composite"), "{line}");
+        assert!(
+            line.ends_with("Recorder failed in on_interaction"),
+            "{line}"
+        );
     }
 
     #[tokio::test]

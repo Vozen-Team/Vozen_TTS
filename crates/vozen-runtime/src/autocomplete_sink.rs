@@ -13,8 +13,9 @@ use std::{
 use serenity::{
     builder::{AutocompleteChoice, CreateAutocompleteResponse, CreateInteractionResponse},
     client::Context,
-    model::application::{
-        CommandDataOption, CommandDataOptionValue, CommandInteraction, Interaction,
+    model::{
+        Permissions,
+        application::{CommandDataOption, CommandDataOptionValue, CommandInteraction, Interaction},
     },
 };
 use vozen_discord::{
@@ -47,7 +48,9 @@ pub(crate) struct AutocompleteRuntimeOptions {
     pub(crate) game_play: bool,
     pub(crate) transcription_live: bool,
     pub(crate) voice_preferences: bool,
+    pub(crate) kokoro_languages: Option<Vec<String>>,
     pub(crate) config_default_voice: bool,
+    pub(crate) config_blockword: bool,
     pub(crate) config_language: bool,
     pub(crate) translation_preferences: bool,
     pub(crate) pronunciation: bool,
@@ -97,6 +100,7 @@ impl AutocompleteGatewaySink {
                 subcommand == Some("start") && self.options.transcription_live
             }
             ("config", "locale") => subcommand == Some("language") && self.options.config_language,
+            ("config", "word") => subcommand == Some("remove") && self.options.config_blockword,
             ("translate", "locale") => {
                 subcommand == Some("speak-language") && self.options.translation_preferences
             }
@@ -114,17 +118,36 @@ impl AutocompleteGatewaySink {
                 locale,
                 &self.displays,
             ),
-            ("voice", "engine") => {
-                filter_voice_engines(&self.options.available_models, &command.data.options, query)
-            }
+            ("voice", "engine") => filter_voice_engines(
+                &self.options.available_models,
+                self.options.kokoro_languages.as_deref(),
+                &command.data.options,
+                query,
+            ),
             ("game", "game") => filter_games(query, locale, &self.localizer),
             ("game", "language") => filter_word_chain_languages(query),
+            ("transcribe", "language") => filter_transcription_languages(query),
             (
-                "joke" | "rizz" | "8-ball" | "fortune" | "fact" | "wyr" | "randomizer"
-                | "transcribe",
+                "joke" | "rizz" | "8-ball" | "fortune" | "fact" | "wyr" | "randomizer",
                 "language",
             ) => filter_joke_languages(query),
             ("config" | "translate", "locale") => filter_locales(query),
+            ("config", "word") => {
+                // A server can open /config to other roles, but the list itself stays private.
+                let can_manage_guild = command
+                    .member
+                    .as_ref()
+                    .and_then(|member| member.permissions)
+                    .is_some_and(|permissions| permissions.contains(Permissions::MANAGE_GUILD));
+                let words = command
+                    .guild_id
+                    .filter(|_| can_manage_guild)
+                    .and_then(|guild| {
+                        let store = self.store.lock().ok()?;
+                        store.get_blocklist(&guild.get().to_string()).ok()
+                    });
+                filter_blocked_words(words.unwrap_or_default(), query)
+            }
             ("pronunciation" | "server-pronunciation", "term") => {
                 let entries = self.store.lock().ok().and_then(|store| {
                     if command.data.name == "pronunciation" {
@@ -199,6 +222,7 @@ impl GatewayEventSink for AutocompleteGatewaySink {
 
 fn filter_voice_engines(
     models: &[String],
+    kokoro_languages: Option<&[String]>,
     options: &[CommandDataOption],
     query: &str,
 ) -> Vec<Choice> {
@@ -217,7 +241,7 @@ fn filter_voice_engines(
         return Vec::new();
     }
     let query = query.trim().to_lowercase();
-    voice_engines_for_model(model)
+    voice_engines_for_model(model, kokoro_languages)
         .map(|engine| Choice {
             name: match engine {
                 UserEngine::Google | UserEngine::Gcloud => "Default (Google TTS)",
@@ -273,6 +297,22 @@ fn filter_joke_languages(query: &str) -> Vec<Choice> {
             })
             .collect(),
     )
+}
+
+/// The spoken languages, after a choice that detects the language of each sentence.
+fn filter_transcription_languages(query: &str) -> Vec<Choice> {
+    let mut choices = filter_joke_languages(query);
+    if "auto".contains(&query.trim().to_lowercase()) {
+        choices.insert(
+            0,
+            Choice {
+                name: "Auto".to_owned(),
+                value: "auto".to_owned(),
+            },
+        );
+        choices.truncate(25);
+    }
+    choices
 }
 
 fn filter_word_chain_languages(query: &str) -> Vec<Choice> {
@@ -350,6 +390,24 @@ fn filter_pronunciations(entries: Vec<(String, String)>, query: &str) -> Vec<Cho
     )
 }
 
+fn filter_blocked_words(words: Vec<String>, query: &str) -> Vec<Choice> {
+    let query = query.trim().to_lowercase();
+    sanitize(
+        words
+            .into_iter()
+            .filter(|word| {
+                // A longer word would be cut to Discord's limit and then not be found.
+                word.chars().count() <= 100 && word.to_lowercase().contains(&query)
+            })
+            .take(25)
+            .map(|word| Choice {
+                name: word.clone(),
+                value: word,
+            })
+            .collect(),
+    )
+}
+
 fn sanitize(mut choices: Vec<Choice>) -> Vec<Choice> {
     choices.truncate(25);
     choices
@@ -383,8 +441,10 @@ mod tests {
             "de_DE-thorsten-medium",
             "en_US-amy-medium",
             "uk_UA-google-medium",
+            "fr_FR-siwis-medium",
         ]
         .map(str::to_owned);
+        let kokoro_languages = ["en".to_owned()];
         let suggestions = |model: Option<&str>, query: &str| {
             let mut options = vec![serde_json::json!({
                 "name": "engine", "type": 3, "value": query, "focused": true
@@ -396,7 +456,7 @@ mod tests {
                 {"name": "set", "type": 1, "options": options}
             ]))
             .expect("Discord autocomplete options");
-            filter_voice_engines(&models, &options, query)
+            filter_voice_engines(&models, Some(&kokoro_languages), &options, query)
                 .into_iter()
                 .map(|choice| choice.value)
                 .collect::<Vec<_>>()
@@ -409,9 +469,82 @@ mod tests {
         );
         assert_eq!(suggestions(Some(&models[1]), "premium"), ["kokoro"]);
         assert_eq!(suggestions(Some(&models[2]), ""), ["google"]);
+        assert_eq!(suggestions(Some(&models[3]), ""), ["google", "piper"]);
         assert!(suggestions(Some(&models[0]), "kokoro").is_empty());
         assert!(suggestions(Some("de_DE"), "").is_empty());
         assert!(suggestions(None, "").is_empty());
+    }
+
+    #[test]
+    fn transcription_languages_start_with_automatic_detection() {
+        let all = filter_transcription_languages("");
+        assert_eq!(all.len(), 25);
+        assert_eq!(all[0].value, "auto");
+        assert_eq!(filter_transcription_languages("AUT")[0].value, "auto");
+        let portuguese = filter_transcription_languages("portu");
+        assert_eq!(portuguese.len(), 1);
+        assert_eq!(portuguese[0].value, "pt");
+    }
+
+    #[test]
+    fn blocked_words_are_offered_only_to_managers() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        for index in 0..30 {
+            store
+                .add_blockword("2", &format!("spam{index:02}"))
+                .expect("add");
+        }
+        store.add_blockword("2", "Other").expect("add");
+        store.add_blockword("3", "elsewhere").expect("add");
+        let sink = AutocompleteGatewaySink::new(
+            Arc::new(Mutex::new(store)),
+            AutocompleteRuntimeOptions {
+                available_models: Vec::new(),
+                core_voice: false,
+                game_play: false,
+                transcription_live: false,
+                voice_preferences: false,
+                config_default_voice: false,
+                config_blockword: true,
+                config_language: false,
+                translation_preferences: false,
+                pronunciation: false,
+                kokoro_languages: None,
+            },
+        )
+        .expect("sink");
+        let command = |action: &str, permissions: &str| -> CommandInteraction {
+            let user = serde_json::json!({"id": "4", "username": "user", "discriminator": "0"});
+            let payload = serde_json::json!({
+                "id": "1", "application_id": "1", "token": "token", "version": 1,
+                "guild_id": "2", "channel_id": "3", "user": user,
+                "member": {
+                    "user": user, "roles": [], "deaf": false, "mute": false, "flags": 0,
+                    "permissions": permissions
+                },
+                "data": {"id": "1", "name": "config", "type": 1, "options": [
+                    {"name": "block-word", "type": 2, "options": [
+                        {"name": action, "type": 1, "options": [
+                            {"name": "word", "type": 3, "value": "", "focused": true}
+                        ]}
+                    ]}
+                ]},
+                "app_permissions": null, "locale": "en-US", "guild_locale": null,
+                "entitlements": [], "authorizing_integration_owners": {}, "context": null,
+                "attachment_size_limit": 0
+            });
+            serde_json::from_str(&payload.to_string()).expect("Discord autocomplete payload")
+        };
+
+        let manager = command("remove", "32");
+        assert!(sink.owns(&manager, "word"));
+        assert!(!sink.owns(&command("add", "32"), "word"));
+        assert_eq!(sink.choices(&manager, "word", "").len(), 25);
+        let found = sink.choices(&manager, "word", "other");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].value, "Other");
+        assert!(sink.choices(&manager, "word", "elsewhere").is_empty());
+        assert!(sink.choices(&command("remove", "0"), "word", "").is_empty());
     }
 
     #[test]

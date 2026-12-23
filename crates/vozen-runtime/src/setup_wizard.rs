@@ -111,12 +111,18 @@ impl PendingSetup {
         match action {
             "cancel" => true,
             "existing" | "new" => self.page == SetupPage::Start && !self.options_open,
-            "back" | "options" => self.page != SetupPage::Start,
+            "back" | "options_open" | "options_close" => self.page != SetupPage::Start,
             "autojoin" | "quiet" => self.page != SetupPage::Start && self.options_open,
             "channel" | "confirm" => self.page == SetupPage::Existing && !self.options_open,
             "category" | "create" => self.page == SetupPage::Create && !self.options_open,
             _ => false,
         }
+    }
+
+    /// Each action names the screen it shows, so clicking twice before the panel redraws shows that
+    /// screen again instead of going back.
+    fn show_options(&mut self, action: &str) {
+        self.options_open = action == "options_open";
     }
 
     fn config_patch(&self, channel_id: ChannelId) -> GuildConfigPatch {
@@ -161,10 +167,10 @@ pub fn welcome_components(
             CreateButton::new(OPEN_ID)
                 .style(ButtonStyle::Danger)
                 .label(setup_text(localizer, locale, "wizard.title")),
-            CreateButton::new_link("https://vozen.org/docs/").label(setup_text(
+            CreateButton::new_link("https://vozen.org/commands/").label(setup_text(
                 localizer,
                 locale,
-                "welcome.docs",
+                "welcome.commands",
             )),
         ]),
     ]
@@ -204,7 +210,8 @@ fn action_id(id: &str) -> Option<(&str, &str)> {
                 | "existing"
                 | "new"
                 | "back"
-                | "options"
+                | "options_open"
+                | "options_close"
         ))
     .then_some((nonce, action))
 }
@@ -227,6 +234,28 @@ fn existing_chat(
 
 fn is_setup_check(id: &str) -> bool {
     action_id(id).is_some_and(|(_, action)| matches!(action, "test" | "diagnose"))
+}
+
+/// The answer to a click that has no usable session. The check buttons stay on a public message, so
+/// a member who cannot run /setup is told why instead of being sent to run it again.
+fn missing_session_key(action: &str, permissions: Option<Permissions>) -> &'static str {
+    let cannot_set_up =
+        permissions.is_some_and(|permissions| !permissions.contains(Permissions::MANAGE_GUILD));
+    if matches!(action, "test" | "diagnose") && cannot_set_up {
+        "error.needManageGuild"
+    } else {
+        "wizard.reopen"
+    }
+}
+
+/// What would happen to a message this member writes now. When Autojoin covers that message, Vozen
+/// joins the call before reading it, so not being in the call yet is no obstacle.
+fn reading_decision(
+    store: &SqliteStore,
+    mut facts: vozen_discord::DiscordMessageFacts<'_>,
+) -> Result<vozen_core::MessageSpeechDecision, vozen_store::StoreError> {
+    facts.autojoined_for_author = vozen_discord::should_attempt_autojoin(store, facts)?;
+    vozen_discord::admit_discord_message(store, facts)
 }
 
 fn setup_component_response(id: &str) -> CreateInteractionResponse {
@@ -336,7 +365,7 @@ fn wizard_components(
                     )),
             ]),
             CreateActionRow::Buttons(vec![
-                CreateButton::new(id("options"))
+                CreateButton::new(id("options_close"))
                     .style(ButtonStyle::Primary)
                     .label(session.text(localizer, "wizard.backToChat")),
                 CreateButton::new(id("cancel"))
@@ -387,7 +416,7 @@ fn wizard_components(
         CreateButton::new(id("back"))
             .style(ButtonStyle::Secondary)
             .label(session.text(localizer, "wizard.back")),
-        CreateButton::new(id("options"))
+        CreateButton::new(id("options_open"))
             .style(ButtonStyle::Secondary)
             .label(session.text(localizer, "wizard.options")),
         CreateButton::new(id("cancel"))
@@ -617,20 +646,27 @@ impl SetupGatewaySink {
         {
             return Err(text("wizard.reopen"));
         }
+        let missing_session = missing_session_key(
+            action,
+            component
+                .member
+                .as_ref()
+                .and_then(|member| member.permissions),
+        );
         let mut session = self
             .sessions
             .lock()
             .map_err(|_| text("error.generic"))?
             .get(nonce)
             .cloned()
-            .ok_or_else(|| text("wizard.reopen"))?;
+            .ok_or_else(|| text(missing_session))?;
         let guild_id = component.guild_id.ok_or_else(|| text("wizard.reopen"))?;
         if !session.permits(
             guild_id.get(),
             component.user.id.get(),
             crate::system_now_ms(),
         ) {
-            return Err(text("wizard.reopen"));
+            return Err(text(missing_session));
         }
         session.locale = component.locale.clone();
         if !session.allows_action(action) {
@@ -712,7 +748,7 @@ impl SetupGatewaySink {
                 session.page = SetupPage::Start;
                 session.options_open = false;
             }
-            "options" => session.options_open = !session.options_open,
+            "options_open" | "options_close" => session.show_options(action),
             "autojoin" => session.autojoin = !session.autojoin,
             "quiet" => session.quiet = !session.quiet,
             "test" | "diagnose" => {
@@ -788,7 +824,7 @@ impl SetupGatewaySink {
                         .map(ToString::to_string)
                         .collect::<Vec<_>>();
                     let bot_voice = self.gateway.bot_voice_channel_id(&guild_id.to_string());
-                    let decision = vozen_discord::admit_discord_message(
+                    let decision = reading_decision(
                         &*self.store.lock().map_err(|_| text("error.generic"))?,
                         vozen_discord::DiscordMessageFacts {
                             guild_id: &guild_id.to_string(),
@@ -1251,6 +1287,62 @@ mod tests {
     }
 
     #[test]
+    fn a_member_without_a_setup_session_gets_a_useful_check_reply() {
+        let member = Some(Permissions::SEND_MESSAGES);
+        let manager = Some(Permissions::SEND_MESSAGES | Permissions::MANAGE_GUILD);
+        for action in ["test", "diagnose"] {
+            assert_eq!(missing_session_key(action, member), "error.needManageGuild");
+            assert_eq!(missing_session_key(action, manager), "wizard.reopen");
+            assert_eq!(missing_session_key(action, None), "wizard.reopen");
+        }
+        // The other buttons are only on the private panel of the person who opened /setup.
+        assert_eq!(missing_session_key("confirm", member), "wizard.reopen");
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        assert!(!setup_text(&localizer, "pt-PT", "error.needManageGuild").contains("/setup"));
+    }
+
+    #[test]
+    fn check_reading_accepts_autojoin_when_vozen_is_not_in_the_call() {
+        use vozen_core::{MessageSpeechDecision, MessageSpeechDenial};
+        let store = SqliteStore::open_in_memory().unwrap();
+        let facts = vozen_discord::DiscordMessageFacts {
+            guild_id: "7",
+            channel_id: "77",
+            author_id: "42",
+            author_is_bot: false,
+            mentioned_bot: false,
+            replied_to_bot: false,
+            author_voice_channel_id: Some("5"),
+            bot_voice_channel_id: None,
+            member_role_ids: Some(&[]),
+            autojoined_for_author: false,
+        };
+        let not_in_call = MessageSpeechDecision::Denied {
+            reason: MessageSpeechDenial::NotInSameVoice,
+        };
+        let mut session = PendingSetup::new(7, 42, 100);
+        store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert_eq!(reading_decision(&store, facts).unwrap(), not_in_call);
+
+        session.autojoin = true;
+        store
+            .update_guild_config("7", session.config_patch(ChannelId::new(77)))
+            .unwrap();
+        assert!(matches!(
+            reading_decision(&store, facts).unwrap(),
+            MessageSpeechDecision::Allowed { .. }
+        ));
+        // Autojoin never moves Vozen out of a call it is already in.
+        let elsewhere = vozen_discord::DiscordMessageFacts {
+            bot_voice_channel_id: Some("6"),
+            ..facts
+        };
+        assert_eq!(reading_decision(&store, elsewhere).unwrap(), not_in_call);
+    }
+
+    #[test]
     fn setup_preserves_custom_settings_and_quiet_mode_is_explicit() {
         let store = SqliteStore::open_in_memory().unwrap();
         store
@@ -1559,7 +1651,15 @@ mod tests {
         assert_eq!(buttons[0]["url"], "https://vozen.org/account/");
         assert_eq!(buttons[1]["label"], "Terms of Service");
         assert_eq!(buttons[2]["label"], "Privacy Policy");
-        assert_eq!(buttons[4]["label"], "Documentation");
+        assert_eq!(buttons[4]["label"], "Commands");
+        assert_eq!(buttons[4]["url"], "https://vozen.org/commands/");
+        assert!(
+            buttons
+                .iter()
+                .filter_map(|button| button["url"].as_str())
+                .all(|url| !url.contains("/docs")),
+            "the site has no documentation pages"
+        );
         assert_eq!(
             buttons.iter().filter(|button| button["style"] == 5).count(),
             4
@@ -1621,9 +1721,9 @@ mod tests {
     fn options_are_separate_and_hidden_controls_cannot_be_submitted() {
         let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
         let mut session = PendingSetup::new(7, 42, 100);
-        assert!(!session.allows_action("options") && !session.allows_action("autojoin"));
+        assert!(!session.allows_action("options_open") && !session.allows_action("autojoin"));
         session.page = SetupPage::Existing;
-        assert!(session.allows_action("options") && !session.allows_action("quiet"));
+        assert!(session.allows_action("options_open") && !session.allows_action("quiet"));
         session.options_open = true;
         assert!(session.allows_action("quiet") && session.allows_action("autojoin"));
         assert!(!session.allows_action("confirm") && !session.allows_action("channel"));
@@ -1644,11 +1744,39 @@ mod tests {
         assert_eq!(rows[1]["components"][0]["label"], "Back to chat");
         session.confirmed = true;
         for action in [
-            "new", "existing", "back", "options", "quiet", "confirm", "create",
+            "new",
+            "existing",
+            "back",
+            "options_open",
+            "options_close",
+            "quiet",
+            "confirm",
+            "create",
         ] {
             assert!(!session.allows_action(action));
         }
         assert!(session.allows_action("test") && session.allows_action("diagnose"));
+    }
+
+    #[test]
+    fn a_repeated_more_options_click_keeps_the_options_open() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut session = PendingSetup::new(7, 42, 100);
+        session.page = SetupPage::Existing;
+        for (button, label, open) in [(2_usize, "More options", true), (0, "Back to chat", false)] {
+            let rows =
+                serde_json::to_value(wizard_components(nonce, &session, &localizer)).unwrap();
+            let clicked = &rows[1]["components"][button];
+            assert_eq!(clicked["label"], label);
+            let (_, action) = action_id(clicked["custom_id"].as_str().unwrap()).unwrap();
+            // The second click was made on the same button, before the panel was redrawn.
+            for _ in 0..2 {
+                assert!(session.allows_action(action));
+                session.show_options(action);
+                assert_eq!(session.options_open, open);
+            }
+        }
     }
 
     #[test]

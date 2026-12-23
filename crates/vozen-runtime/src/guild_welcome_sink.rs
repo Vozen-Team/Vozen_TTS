@@ -51,7 +51,7 @@ impl GuildWelcomeGatewaySink {
                 text("welcome.description"),
                 text("welcome.aiVoices")
             ))
-            .footer(CreateEmbedFooter::new(text("error.needManageGuild")))
+            .footer(CreateEmbedFooter::new(text("welcome.footer")))
     }
 
     fn can_post(guild: &Guild, channel: &GuildChannel, member: &Member) -> bool {
@@ -186,6 +186,25 @@ mod tests {
             crate::setup_wizard::OPEN_ID
         );
         println!("WELCOME_PREVIEW={payload}");
+    }
+
+    /// Discord shows an embed footer as plain text.
+    #[test]
+    fn welcome_footer_has_no_markdown() {
+        let sink = GuildWelcomeGatewaySink::new(Arc::new(Mutex::new(
+            SqliteStore::open_in_memory().unwrap(),
+        )))
+        .unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/voice-response-i18n.json"))
+                .unwrap();
+        for locale in catalog["supported_locales"].as_array().unwrap() {
+            let locale = locale.as_str().unwrap();
+            let embed = serde_json::to_value(sink.welcome_embed(locale)).unwrap();
+            let footer = embed["footer"]["text"].as_str().unwrap();
+            assert!(!footer.is_empty(), "{locale}");
+            assert!(!footer.contains(['*', '_', '`']), "{locale}: {footer}");
+        }
     }
 
     #[test]

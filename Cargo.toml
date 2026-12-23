@@ -6,6 +6,7 @@ members = [
   "crates/vozen-api",
   "crates/vozen-discord",
   "crates/vozen-tts",
+  "crates/vozen-entitlementd",
   "crates/vozen-runtime",
 ]
 resolver = "3"

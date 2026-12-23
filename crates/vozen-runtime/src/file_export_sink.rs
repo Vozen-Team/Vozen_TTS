@@ -14,14 +14,15 @@ use std::{
 use serenity::{
     builder::{CreateAttachment, EditInteractionResponse},
     client::Context,
-    model::application::Interaction,
+    model::application::{AuthorizingIntegrationOwner, CommandInteraction, Interaction},
 };
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, TtsFileExportInvocation, TtsFileExportOutcome,
-    TtsFileExportService, VoiceResponseLocalizer, mark_ai_generated_wav, parse_tts_file_command,
-    synthesize_prepared_tts_file,
+    TtsFileExportService, VoiceDisplayCatalog, VoiceResponseLocalizer, mark_ai_generated_wav,
+    parse_tts_file_command, synthesize_prepared_tts_file,
 };
 use vozen_store::SqliteStore;
+use vozen_tts::VoiceEffects;
 
 use crate::{
     TtsFileRuntimeOptions, engine_router::PerUserCommandSynthesizer,
@@ -107,11 +108,48 @@ fn export_response_kind(
     }
 }
 
+/// Discord sends the server id even when only the member installed Vozen. That server has no
+/// Vozen settings and nobody can save a voice there, so the export counts as private.
+fn installed_guild_id(command: &CommandInteraction) -> Option<String> {
+    let owners = &command.authorizing_integration_owners.0;
+    let only_the_member_installed = owners
+        .iter()
+        .any(|owner| matches!(owner, AuthorizingIntegrationOwner::UserInstall(_)))
+        && !owners
+            .iter()
+            .any(|owner| matches!(owner, AuthorizingIntegrationOwner::GuildInstall(_)));
+    command
+        .guild_id
+        .filter(|_| !only_the_member_installed)
+        .map(|id| id.get().to_string())
+}
+
+/// Tells the member which voice was used when files cannot use the saved one.
+fn other_voice_notice(
+    localizer: &VoiceResponseLocalizer,
+    displays: &VoiceDisplayCatalog,
+    available_models: &[String],
+    model: &str,
+    interaction_locale: &str,
+    guild_locale: Option<&str>,
+) -> Option<String> {
+    let voice = displays.voice_name(Some(interaction_locale), available_models, model);
+    localizer.render_key(
+        "ttsFile.otherVoice",
+        Some(interaction_locale),
+        guild_locale,
+        &BTreeMap::from([("voice", voice)]),
+    )
+}
+
 pub struct TtsFileGatewaySink {
     service: TtsFileExportService<PerUserCommandSynthesizer>,
     localizer: VoiceResponseLocalizer,
+    displays: VoiceDisplayCatalog,
+    available_models: Vec<String>,
     piper_path: PathBuf,
     models_dir: PathBuf,
+    effects: VoiceEffects,
     export_slots: tokio::sync::Semaphore,
 }
 
@@ -120,6 +158,7 @@ impl TtsFileGatewaySink {
         store: Arc<Mutex<SqliteStore>>,
         options: TtsFileRuntimeOptions,
     ) -> Result<Self, GatewayEventDispatchError> {
+        let effects = VoiceEffects::new(options.ffmpeg);
         let synthesizer =
             PerUserCommandSynthesizer::piper_only(PiperCommandSynthesizer::production(
                 options.piper_path.clone(),
@@ -127,9 +166,13 @@ impl TtsFileGatewaySink {
                 options.cache_dir,
                 options.piper_concurrency,
                 EXPORT_SYNTHESIS_TIMEOUT,
-            ));
+            ))
+            .with_effects(effects.clone());
         let localizer = VoiceResponseLocalizer::from_generated_contract()
             .map_err(|_| GatewayEventDispatchError)?;
+        let displays = VoiceDisplayCatalog::from_generated_contract()
+            .map_err(|_| GatewayEventDispatchError)?;
+        let available_models = options.settings.available_models.clone();
         Ok(Self {
             service: TtsFileExportService::new(
                 store,
@@ -138,8 +181,11 @@ impl TtsFileGatewaySink {
                 Arc::new(system_now_ms),
             ),
             localizer,
+            displays,
+            available_models,
             piper_path: options.piper_path,
             models_dir: options.models_dir,
+            effects,
             export_slots: tokio::sync::Semaphore::new(options.piper_concurrency),
         })
     }
@@ -210,19 +256,19 @@ impl GatewayEventSink for TtsFileGatewaySink {
             .defer_ephemeral(&context)
             .await
             .map_err(|_| GatewayEventDispatchError)?;
-        let guild_id = command.guild_id.map(|id| id.get().to_string());
+        let guild_id = installed_guild_id(&command);
         let preference_scope = guild_id.as_deref().unwrap_or("@user-app");
         let user_id = command.user.id.get().to_string();
         let guild_locale = command.guild_locale.as_deref();
         // Validate and rate-limit before touching the shared export capacity, then fail fast when
         // every slot is taken instead of queueing an unbounded number of deferred interactions.
-        let request = match self.service.prepare(TtsFileExportInvocation {
+        let prepared = match self.service.prepare(TtsFileExportInvocation {
             guild_id: guild_id.as_deref(),
             preference_scope,
             user_id: &user_id,
             raw: &parsed.text,
         }) {
-            Ok(request) => request,
+            Ok(prepared) => prepared,
             Err(outcome) => {
                 let content = self.outcome_message(&outcome, &command.locale, guild_locale)?;
                 command
@@ -264,9 +310,24 @@ impl GatewayEventSink for TtsFileGatewaySink {
                 workspace.path.clone(),
                 1,
                 EXPORT_SYNTHESIS_TIMEOUT,
-            ));
-        let outcome = synthesize_prepared_tts_file(&request, &synthesizer).await;
-        let content = self.outcome_message(&outcome, &command.locale, guild_locale)?;
+            ))
+            .with_effects(self.effects.clone());
+        let outcome = synthesize_prepared_tts_file(&prepared.request, &synthesizer).await;
+        let mut content = self.outcome_message(&outcome, &command.locale, guild_locale)?;
+        if prepared.saved_voice_replaced
+            && matches!(outcome, TtsFileExportOutcome::Ready(_))
+            && let Some(notice) = other_voice_notice(
+                &self.localizer,
+                &self.displays,
+                &self.available_models,
+                &prepared.request.model,
+                &command.locale,
+                guild_locale,
+            )
+        {
+            content.push('\n');
+            content.push_str(&notice);
+        }
         let response = match outcome {
             TtsFileExportOutcome::Ready(path) => {
                 // Read the private temporary audio into memory and remove it before delivery.
@@ -346,6 +407,38 @@ mod tests {
                     .is_some_and(|text| !text.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn a_server_that_did_not_install_vozen_counts_as_private() {
+        let guild_id = |owners: &str| {
+            let command: CommandInteraction = serde_json::from_str(
+                &r#"{"id":"1","application_id":"1","data":{"id":"1","name":"tts-file","type":1,"options":[{"name":"text","type":3,"value":"hello"}]},"guild_id":"2","channel_id":"3","member":null,"user":{"id":"4","username":"user","discriminator":"0"},"token":"token","version":1,"app_permissions":null,"locale":"en-US","guild_locale":null,"entitlements":[],"authorizing_integration_owners":OWNERS,"context":null,"attachment_size_limit":0}"#
+                    .replace("OWNERS", owners),
+            )
+            .expect("command");
+            installed_guild_id(&command)
+        };
+        assert_eq!(guild_id(r#"{"1":"4"}"#), None);
+        assert_eq!(guild_id(r#"{"0":"2"}"#).as_deref(), Some("2"));
+        assert_eq!(guild_id(r#"{"0":"2","1":"4"}"#).as_deref(), Some("2"));
+        assert_eq!(guild_id("{}").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn the_replacement_voice_is_named_in_the_language_of_the_member() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("contract");
+        let displays = VoiceDisplayCatalog::from_generated_contract().expect("display contract");
+        let models = ["en_US-amy-medium".to_owned()];
+        let notice = |locale| {
+            other_voice_notice(&localizer, &displays, &models, &models[0], locale, None)
+                .expect("notice")
+        };
+        assert_eq!(
+            notice("en-US"),
+            "Your saved voice is not available for audio files, so this one uses **English — Amy** (Piper)."
+        );
+        assert!(notice("pt-BR").contains("**Inglês — Amy**"));
     }
 
     #[tokio::test]

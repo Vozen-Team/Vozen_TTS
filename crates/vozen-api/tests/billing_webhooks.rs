@@ -15,13 +15,13 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use tower::ServiceExt;
 use vozen_api::{
-    premium_api::{DiscordIdentity, DiscordIdentityVerifier},
+    premium_api::{DiscordIdentity, DiscordIdentityVerifier, IdentityError},
     stripe_api::{
-        StripeApiConfig, StripePriceIds, StripeSubscriptionLookup,
-        stripe_router_with_subscription_lookup,
+        RetiredPriceIds, StripeApiConfig, StripeLookupError, StripePriceIds,
+        StripeSubscriptionLookup, stripe_router_with_subscription_lookup,
     },
 };
-use vozen_store::SqliteStore;
+use vozen_store::{STRIPE_RENEWAL_GRACE_MS, SqliteStore};
 
 const NOW: i64 = 1_800_000_000_000;
 const DAY: i64 = 86_400_000;
@@ -30,8 +30,8 @@ const SECRET: &str = "whsec_isolated_qa_fixture_only";
 struct NoIdentity;
 #[async_trait]
 impl DiscordIdentityVerifier for NoIdentity {
-    async fn resolve_identity(&self, _: &str) -> Result<DiscordIdentity, ()> {
-        Err(())
+    async fn resolve_identity(&self, _: &str) -> Result<DiscordIdentity, IdentityError> {
+        Err(IdentityError::Invalid)
     }
 }
 
@@ -41,10 +41,10 @@ struct Lookup {
 }
 #[async_trait]
 impl StripeSubscriptionLookup for Lookup {
-    async fn retrieve(&self, _: &str) -> Result<Value, ()> {
+    async fn retrieve(&self, _: &str) -> Result<Value, StripeLookupError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
-        self.value.clone().ok_or(())
+        self.value.clone().ok_or(StripeLookupError::Unavailable)
     }
 }
 
@@ -87,6 +87,10 @@ fn fixture_with_clock(
                 premium_yearly: "price_premium_yearly".into(),
                 max_monthly: "price_max_monthly".into(),
                 max_yearly: "price_max_yearly".into(),
+                retired: RetiredPriceIds {
+                    premium: vec!["price_premium_old".into()],
+                    ..Default::default()
+                },
             },
             store: store.clone(),
             identity_verifier: Arc::new(NoIdentity),
@@ -298,6 +302,150 @@ async fn all_paid_upgrades_and_period_end_downgrades_reconcile_exact_seats() {
     }
 }
 
+/// One paid month of `plan` with a server on it, and then the given subscription status.
+async fn paid_month(plan: &str, status: &str) -> Arc<Mutex<SqliteStore>> {
+    let (app, store) = fixture();
+    assert_eq!(send(&app, checkout()).await, StatusCode::OK);
+    let paid = priced_invoice("in_month", plan, NOW, NOW + 30 * DAY);
+    assert_eq!(send(&app, paid).await, StatusCode::OK);
+    if plan != "plus" {
+        store
+            .lock()
+            .unwrap()
+            .activate_seat("user_qa", "guild_qa", NOW)
+            .unwrap();
+    }
+    if status != "active" {
+        let kind = if status == "canceled" {
+            "customer.subscription.deleted"
+        } else {
+            "customer.subscription.updated"
+        };
+        let changed = event(
+            "evt_status",
+            kind,
+            json!({"id":"sub_qa","status":status,"current_period_end":(NOW+30*DAY)/1000}),
+        );
+        assert_eq!(send(&app, changed).await, StatusCode::OK);
+        let db = store.lock().unwrap();
+        let subscription = db.stripe_subscription("sub_qa").unwrap().unwrap();
+        assert_eq!(subscription.status, status);
+    }
+    store
+}
+
+fn has_access(store: &Mutex<SqliteStore>, plan: &str, now: i64) -> bool {
+    let db = store.lock().unwrap();
+    let status = db.premium_status("user_qa", now).unwrap();
+    if plan == "plus" {
+        assert_eq!(
+            status.plus_active,
+            db.is_user_premium("user_qa", now).unwrap()
+        );
+        assert_eq!(status.plus_expires_at, Some(NOW + 30 * DAY));
+        return status.plus_active;
+    }
+    let pass = status.pass.unwrap();
+    assert_eq!(pass.active, db.is_guild_premium("guild_qa", now).unwrap());
+    assert_eq!(
+        pass.active,
+        db.resolve_guild_pass_owner("guild_qa", now)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(pass.used, i64::from(pass.active));
+    assert_eq!(pass.expires_at, NOW + 30 * DAY);
+    if pass.active {
+        let subscription = db.stripe_subscription("sub_qa").unwrap().unwrap();
+        let grace = match subscription.status.as_str() {
+            "active" | "trialing" | "past_due" => STRIPE_RENEWAL_GRACE_MS,
+            _ => 0,
+        };
+        assert_eq!(
+            db.guild_premium_paid_until("guild_qa", now).unwrap(),
+            Some(NOW + 30 * DAY)
+        );
+        assert_eq!(
+            db.effective_guild_premium_expiry("guild_qa", now).unwrap(),
+            Some(NOW + 30 * DAY + grace)
+        );
+    }
+    pass.active
+}
+
+#[tokio::test]
+async fn live_subscription_keeps_access_until_the_renewal_is_charged() {
+    let end = NOW + 30 * DAY;
+    for plan in ["plus", "premium", "max"] {
+        for status in ["active", "trialing", "past_due"] {
+            let store = paid_month(plan, status).await;
+            assert!(has_access(&store, plan, NOW), "{plan} {status}");
+            assert!(
+                has_access(&store, plan, end + 30 * 60 * 1_000),
+                "{plan} {status} renewing"
+            );
+            assert!(
+                has_access(&store, plan, end + STRIPE_RENEWAL_GRACE_MS - 1),
+                "{plan} {status} last moment"
+            );
+            assert!(
+                !has_access(&store, plan, end + STRIPE_RENEWAL_GRACE_MS),
+                "{plan} {status} after the grace"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscription_that_is_not_live_ends_exactly_at_the_paid_period() {
+    let end = NOW + 30 * DAY;
+    for plan in ["plus", "premium", "max"] {
+        for status in ["canceled", "unpaid", "paused"] {
+            let store = paid_month(plan, status).await;
+            assert!(has_access(&store, plan, end - 1), "{plan} {status}");
+            assert!(!has_access(&store, plan, end), "{plan} {status} at the end");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_revocation_is_not_revived_by_the_renewal_grace() {
+    let store = paid_month("plus", "active").await;
+    {
+        let db = store.lock().unwrap();
+        assert!(db.revoke_user_premium("user_qa").unwrap());
+        assert!(!db.is_user_premium("user_qa", 1).unwrap());
+    }
+    let store = paid_month("max", "active").await;
+    let db = store.lock().unwrap();
+    assert!(db.revoke_guild_pass("user_qa").unwrap());
+    assert_eq!(db.premium_pass("user_qa").unwrap().unwrap().expires_at, 0);
+}
+
+#[tokio::test]
+async fn renewal_invoice_after_the_period_end_continues_from_the_stored_date() {
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let (app, store, _) = fixture_with_clock(Some(provider_subscription()), clock.clone());
+    assert_eq!(send(&app, checkout()).await, StatusCode::OK);
+    let end = NOW + 30 * DAY;
+    let first = priced_invoice("in_first", "max", NOW, end);
+    assert_eq!(send(&app, first).await, StatusCode::OK);
+    let charged_at = end + 60 * 60 * 1_000;
+    clock.store(charged_at, Ordering::SeqCst);
+    // A smaller plan starts with the renewal, so it must not be refused as an early downgrade.
+    let renewal = priced_invoice("in_renewal", "premium", end, end + 30 * DAY);
+    assert_eq!(send_at(&app, renewal, charged_at).await, StatusCode::OK);
+    let pass = store
+        .lock()
+        .unwrap()
+        .premium_pass_at("user_qa", charged_at)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pass.seats, 2);
+    assert_eq!(pass.paid_until, end + 30 * DAY);
+    assert_eq!(pass.expires_at, end + 30 * DAY + STRIPE_RENEWAL_GRACE_MS);
+}
+
 #[tokio::test]
 async fn failed_upgrade_and_early_paid_downgrade_do_not_change_access() {
     let (app, store) = fixture();
@@ -334,6 +482,74 @@ async fn failed_upgrade_and_early_paid_downgrade_do_not_change_access() {
         5
     );
     assert!(!db.stripe_event_processed("evt_in_early_downgrade").unwrap());
+}
+
+#[tokio::test]
+async fn renewal_on_a_retired_price_still_grants_its_plan() {
+    let mut subscription = provider_subscription();
+    subscription["metadata"]["plan"] = json!("premium");
+    subscription["metadata"]["seats"] = json!("2");
+    subscription["items"]["data"][0]["price"]["id"] = json!("price_premium_old");
+    for checkout_first in [true, false] {
+        let (app, store, _) = fixture_with_lookup(Some(subscription.clone()));
+        if checkout_first {
+            assert_eq!(send(&app, checkout()).await, StatusCode::OK);
+        }
+        let mut renewal = priced_invoice("in_renewal", "premium", NOW, NOW + 30 * DAY);
+        renewal["data"]["object"]["lines"]["data"][0]["pricing"]["price_details"]["price"] =
+            json!("price_premium_old");
+        assert_eq!(send(&app, renewal).await, StatusCode::OK);
+        let db = store.lock().unwrap();
+        let pass = db.premium_status("user_qa", NOW).unwrap().pass.unwrap();
+        assert!(pass.active, "checkout first: {checkout_first}");
+        assert_eq!(pass.seats, 2);
+    }
+}
+
+#[tokio::test]
+async fn invoice_with_proration_and_next_period_selects_the_next_period() {
+    let renewal = priced_invoice("in_renewal", "premium", NOW, NOW + 30 * DAY);
+    let next = renewal["data"]["object"]["lines"]["data"][0].clone();
+    let mut proration = next.clone();
+    proration["amount"] = json!(230);
+    proration["pricing"]["price_details"]["price"] = json!("price_max_monthly");
+    proration["period"] = json!({"start":(NOW - 10 * DAY) / 1000,"end":NOW / 1000});
+    for lines in [
+        json!([proration.clone(), next.clone()]),
+        json!([next.clone(), proration.clone()]),
+    ] {
+        let (app, store) = fixture();
+        assert_eq!(send(&app, checkout()).await, StatusCode::OK);
+        let mut paid = renewal.clone();
+        paid["data"]["object"]["lines"]["data"] = lines;
+        assert_eq!(send(&app, paid).await, StatusCode::OK);
+        let db = store.lock().unwrap();
+        let subscription = db.stripe_subscription("sub_qa").unwrap().unwrap();
+        assert_eq!(subscription.plan, "premium");
+        assert_eq!(subscription.current_period_end, NOW + 30 * DAY);
+        assert_eq!(
+            db.premium_status("user_qa", NOW)
+                .unwrap()
+                .pass
+                .unwrap()
+                .seats,
+            2
+        );
+    }
+    // Two plans for the same period do not say which one was bought.
+    proration["period"] = next["period"].clone();
+    let (app, store) = fixture();
+    assert_eq!(send(&app, checkout()).await, StatusCode::OK);
+    let mut paid = renewal.clone();
+    paid["data"]["object"]["lines"]["data"] = json!([proration, next]);
+    assert_eq!(send(&app, paid).await, StatusCode::BAD_REQUEST);
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .stripe_event_processed("evt_in_renewal")
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -398,7 +614,7 @@ async fn independent_grants_survive_plan_changes_without_lending_expired_seats()
         5
     );
     assert_eq!(
-        db.premium_status("user_qa", NOW + 31 * DAY)
+        db.premium_status("user_qa", NOW + 30 * DAY + STRIPE_RENEWAL_GRACE_MS)
             .unwrap()
             .pass
             .unwrap()

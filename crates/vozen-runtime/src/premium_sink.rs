@@ -21,16 +21,42 @@ use vozen_discord::{
     parse_premium_command,
 };
 use vozen_store::{
-    ActivateStatus, EntitlementGrant, PremiumKind, SqliteStore, VOTE_REDEMPTION_SECRET_MIN_LENGTH,
+    ActivateResult, ActivateStatus, EntitlementGrant, PremiumKind, SqliteStore,
+    VOTE_REDEMPTION_SECRET_MIN_LENGTH,
 };
 
 const ACTIVATION_TTL_SECONDS: i64 = 30;
+const ACCOUNT_URL: &str = "https://vozen.org/account/";
+const MAX_LISTED_SERVERS: usize = 10;
+const MAX_SERVER_NAME_UTF16: usize = 60;
+
+type GuildNameResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 fn activation_within_limit(activations: &[String], seats: i64, guild_id: &str) -> bool {
     activations
         .iter()
         .take(usize::try_from(seats).unwrap_or(0))
         .any(|id| id == guild_id)
+}
+
+/// Server names are written by other people: no formatting, no mention and no long text.
+fn safe_server_name(name: &str) -> String {
+    let mut safe = String::new();
+    let mut units = 0;
+    for character in name.trim().chars() {
+        let piece = match character {
+            '\\' | '*' | '_' | '~' | '`' | '|' | '<' | '[' => format!("\\{character}"),
+            '@' => "@\u{200B}".to_owned(),
+            _ => character.to_string(),
+        };
+        units += piece.encode_utf16().count();
+        if units > MAX_SERVER_NAME_UTF16 {
+            safe.push('…');
+            break;
+        }
+        safe.push_str(&piece);
+    }
+    safe
 }
 
 #[derive(Clone)]
@@ -43,6 +69,7 @@ pub struct PremiumGatewaySink {
     guild_sku_id: Option<u64>,
     user_sku_id: Option<u64>,
     localizer: VoiceResponseLocalizer,
+    guild_name: GuildNameResolver,
     entitlement_sync_state: Arc<Mutex<EntitlementSyncState>>,
 }
 
@@ -66,8 +93,49 @@ impl PremiumGatewaySink {
             user_sku_id,
             localizer: VoiceResponseLocalizer::from_generated_contract()
                 .map_err(|_| GatewayEventDispatchError)?,
+            guild_name: Arc::new(|_: &str| None),
             entitlement_sync_state: Arc::new(Mutex::new(EntitlementSyncState::default())),
         })
+    }
+
+    /// Lets the replies show server names. Without it, or for a server where only another Vozen
+    /// bot is present, they show the ID.
+    pub fn with_guild_names(mut self, guild_name: GuildNameResolver) -> Self {
+        self.guild_name = guild_name;
+        self
+    }
+
+    /// Resolves names, so callers must release the store lock first.
+    fn server_list(&self, guild_ids: &[String]) -> String {
+        let mut servers = guild_ids
+            .iter()
+            .take(MAX_LISTED_SERVERS)
+            .map(|guild_id| {
+                let name = (self.guild_name)(guild_id.as_str())
+                    .map(|name| safe_server_name(&name))
+                    .filter(|name| !name.is_empty());
+                match name {
+                    Some(name) => format!("**{name}**"),
+                    None => format!("`{guild_id}`"),
+                }
+            })
+            .collect::<Vec<_>>();
+        if guild_ids.len() > MAX_LISTED_SERVERS {
+            servers.push(format!("+{}", guild_ids.len() - MAX_LISTED_SERVERS));
+        }
+        servers.join(", ")
+    }
+
+    fn no_seats_parameters(
+        &self,
+        total: i64,
+        guild_ids: &[String],
+    ) -> BTreeMap<&'static str, String> {
+        BTreeMap::from([
+            ("total", total.to_string()),
+            ("servers", self.server_list(guild_ids)),
+            ("link", ACCOUNT_URL.to_owned()),
+        ])
     }
 
     fn message(
@@ -86,6 +154,37 @@ impl PremiumGatewaySink {
             .ok_or(GatewayEventDispatchError)
     }
 
+    /// A line with a paid-through date. Access continues while Stripe charges a renewal, so an
+    /// active plan can have a date in the past; the line then says that it is renewing.
+    fn paid_until_line(
+        &self,
+        key: &str,
+        locale: &str,
+        guild_locale: Option<&str>,
+        mut parameters: BTreeMap<&str, String>,
+        paid_until: i64,
+        now: i64,
+    ) -> Result<String, GatewayEventDispatchError> {
+        parameters.insert("date", discord_date(paid_until));
+        let line = self
+            .localizer
+            .render_key(key, Some(locale), guild_locale, &parameters)
+            .ok_or(GatewayEventDispatchError)?;
+        if paid_until > now {
+            return Ok(line);
+        }
+        let renewing = self
+            .localizer
+            .render_key(
+                "premium.renewing",
+                Some(locale),
+                guild_locale,
+                &BTreeMap::new(),
+            )
+            .ok_or(GatewayEventDispatchError)?;
+        Ok(format!("{line} {renewing}"))
+    }
+
     fn response(
         &self,
         command: &serenity::model::application::CommandInteraction,
@@ -101,7 +200,7 @@ impl PremiumGatewaySink {
                     .is_guild_premium(&guild_id, now)
                     .map_err(|_| GatewayEventDispatchError)?;
                 let expiry = store
-                    .effective_guild_premium_expiry(&guild_id, now)
+                    .guild_premium_paid_until(&guild_id, now)
                     .map_err(|_| GatewayEventDispatchError)?;
                 Ok::<_, GatewayEventDispatchError>((active, expiry))
             })
@@ -110,12 +209,25 @@ impl PremiumGatewaySink {
         let status = store
             .premium_status(&user_id, now)
             .map_err(|_| GatewayEventDispatchError)?;
+        let paid_until_line = |key: &str, parameters: BTreeMap<&str, String>, paid_until: i64| {
+            self.paid_until_line(
+                key,
+                &command.locale,
+                command.guild_locale.as_deref(),
+                parameters,
+                paid_until,
+                now,
+            )
+        };
         let mut lines = Vec::new();
+        drop(store);
         if command.guild_id.is_some() {
             if guild_active.0 {
-                let mut parameters = BTreeMap::new();
-                parameters.insert("date", discord_date(guild_active.1.unwrap_or(now)));
-                lines.push(self.message("premium.lineServerActive", command, &parameters)?);
+                lines.push(paid_until_line(
+                    "premium.lineServerActive",
+                    BTreeMap::new(),
+                    guild_active.1.unwrap_or(now),
+                )?);
             } else {
                 lines.push(self.message("premium.lineServerFree", command, &BTreeMap::new())?);
             }
@@ -125,18 +237,24 @@ impl PremiumGatewaySink {
             let mut parameters = BTreeMap::new();
             parameters.insert("used", pass.used.to_string());
             parameters.insert("total", pass.seats.to_string());
-            parameters.insert("date", discord_date(pass.expires_at));
-            lines.push(self.message("premium.linePass", command, &parameters)?);
+            lines.push(paid_until_line(
+                "premium.linePass",
+                parameters,
+                pass.expires_at,
+            )?);
             if !pass.guilds.is_empty() {
                 let mut parameters = BTreeMap::new();
-                parameters.insert("servers", pass.guilds.join(", "));
+                parameters.insert("servers", self.server_list(&pass.guilds));
+                parameters.insert("link", ACCOUNT_URL.to_owned());
                 lines.push(self.message("premium.passServers", command, &parameters)?);
             }
         }
         if status.plus_active {
-            let mut parameters = BTreeMap::new();
-            parameters.insert("date", discord_date(status.plus_expires_at.unwrap_or(now)));
-            lines.push(self.message("premium.lineUserActive", command, &parameters)?);
+            lines.push(paid_until_line(
+                "premium.lineUserActive",
+                BTreeMap::new(),
+                status.plus_expires_at.unwrap_or(now),
+            )?);
         } else {
             lines.push(self.message("premium.lineUserFree", command, &BTreeMap::new())?);
         }
@@ -145,7 +263,7 @@ impl PremiumGatewaySink {
             lines.push(String::new());
             lines.push(self.message("premium.enginePerks", command, &BTreeMap::new())?);
         } else if !self.payments_enabled {
-            lines.push("Payments are currently disabled. Stripe checkout is coming soon.".into());
+            lines.push(self.message("premium.paymentsDisabled", command, &BTreeMap::new())?);
         } else {
             lines.push(self.message("premium.pitch", command, &BTreeMap::new())?);
             lines.push(String::new());
@@ -157,7 +275,10 @@ impl PremiumGatewaySink {
             if let Some(secret) = self.redemption_secret.as_deref()
                 && secret.len() >= VOTE_REDEMPTION_SECRET_MIN_LENGTH
             {
-                let eligible = store
+                let eligible = self
+                    .store
+                    .lock()
+                    .map_err(|_| GatewayEventDispatchError)?
                     .vote_reward_status(&user_id, secret, now)
                     .map_err(|_| GatewayEventDispatchError)?
                     .eligible;
@@ -378,7 +499,11 @@ impl PremiumGatewaySink {
             else {
                 if !self.payments_enabled {
                     return Ok(CreateInteractionResponseMessage::new()
-                        .content("Payments are currently disabled. Stripe checkout is coming soon.")
+                        .content(self.message(
+                            "premium.paymentsDisabled",
+                            command,
+                            &BTreeMap::new(),
+                        )?)
                         .ephemeral(true));
                 }
                 let mut p = BTreeMap::new();
@@ -390,7 +515,11 @@ impl PremiumGatewaySink {
             if pass.expires_at <= now {
                 if !self.payments_enabled {
                     return Ok(CreateInteractionResponseMessage::new()
-                        .content("Payments are currently disabled. Stripe checkout is coming soon.")
+                        .content(self.message(
+                            "premium.paymentsDisabled",
+                            command,
+                            &BTreeMap::new(),
+                        )?)
                         .ephemeral(true));
                 }
                 let mut p = BTreeMap::new();
@@ -407,10 +536,21 @@ impl PremiumGatewaySink {
                     .content(self.message("premium.alreadyActive", command, &BTreeMap::new())?)
                     .ephemeral(true));
             }
+            if store
+                .is_guild_premium(&guild_id, now)
+                .map_err(|_| GatewayEventDispatchError)?
+            {
+                return Ok(CreateInteractionResponseMessage::new()
+                    .content(self.message(
+                        "premium.serverAlreadyPremium",
+                        command,
+                        &BTreeMap::new(),
+                    )?)
+                    .ephemeral(true));
+            }
             if activations.len() as i64 >= pass.seats {
-                let mut p = BTreeMap::new();
-                p.insert("total", pass.seats.to_string());
-                p.insert("servers", activations.join(", "));
+                drop(store);
+                let p = self.no_seats_parameters(pass.seats, &activations);
                 return Ok(CreateInteractionResponseMessage::new()
                     .content(self.message("premium.noSeats", command, &p)?)
                     .ephemeral(true));
@@ -436,6 +576,42 @@ impl PremiumGatewaySink {
             .content(content)
             .components(vec![row])
             .ephemeral(true))
+    }
+
+    /// Another seat on such a server would add nothing. A seat the user already has there is not
+    /// spent again, so that case keeps its own reply.
+    fn is_premium_without_own_seat(server_premium: bool, own_seat: bool) -> bool {
+        server_premium && !own_seat
+    }
+
+    /// Checks the server and uses the seat under one store lock, because another owner can make
+    /// it Premium while the question is open. `None` means that this happened: no seat was used.
+    fn use_seat(
+        &self,
+        user_id: &str,
+        guild_id: &str,
+    ) -> Result<Option<ActivateResult>, GatewayEventDispatchError> {
+        let now = now_ms();
+        let store = self.store.lock().map_err(|_| GatewayEventDispatchError)?;
+        let pass = store
+            .premium_pass_at(user_id, now)
+            .map_err(|_| GatewayEventDispatchError)?
+            .filter(|pass| pass.expires_at > now);
+        let activations = store
+            .pass_activations(user_id)
+            .map_err(|_| GatewayEventDispatchError)?;
+        let own_seat =
+            pass.is_some_and(|pass| activation_within_limit(&activations, pass.seats, guild_id));
+        let server_premium = store
+            .is_guild_premium(guild_id, now)
+            .map_err(|_| GatewayEventDispatchError)?;
+        if Self::is_premium_without_own_seat(server_premium, own_seat) {
+            return Ok(None);
+        }
+        store
+            .activate_seat(user_id, guild_id, now)
+            .map(Some)
+            .map_err(|_| GatewayEventDispatchError)
     }
 
     async fn activate(
@@ -669,20 +845,21 @@ impl GatewayEventSink for PremiumGatewaySink {
                         &component,
                         &BTreeMap::new(),
                     )?
-                } else {
-                    let result = self
-                        .store
-                        .lock()
-                        .map_err(|_| GatewayEventDispatchError)?
-                        .activate_seat(user, guild, now_ms())
-                        .map_err(|_| GatewayEventDispatchError)?;
+                } else if let Some(result) = self.use_seat(user, guild)? {
+                    let now = now_ms();
                     match result.status {
                         ActivateStatus::Ok => {
                             let mut p = BTreeMap::new();
-                            p.insert("date", discord_date(result.expires_at.unwrap_or(0)));
                             p.insert("used", result.used.unwrap_or_default().to_string());
                             p.insert("total", result.seats.unwrap_or_default().to_string());
-                            self.component_message("premium.activateOk", &component, &p)?
+                            self.paid_until_line(
+                                "premium.activateOk",
+                                &component.locale,
+                                component.guild_locale.as_deref(),
+                                p,
+                                result.expires_at.unwrap_or(now),
+                                now,
+                            )?
                         }
                         ActivateStatus::Already => self.component_message(
                             "premium.alreadyActive",
@@ -690,23 +867,25 @@ impl GatewayEventSink for PremiumGatewaySink {
                             &BTreeMap::new(),
                         )?,
                         ActivateStatus::NoSeats => {
-                            let mut p = BTreeMap::new();
-                            p.insert("total", result.seats.unwrap_or_default().to_string());
-                            p.insert(
-                                "servers",
-                                self.store
-                                    .lock()
-                                    .map_err(|_| GatewayEventDispatchError)?
-                                    .pass_activations(user)
-                                    .map_err(|_| GatewayEventDispatchError)?
-                                    .join(", "),
+                            let activations = self
+                                .store
+                                .lock()
+                                .map_err(|_| GatewayEventDispatchError)?
+                                .pass_activations(user)
+                                .map_err(|_| GatewayEventDispatchError)?;
+                            let p = self.no_seats_parameters(
+                                result.seats.unwrap_or_default(),
+                                &activations,
                             );
                             self.component_message("premium.noSeats", &component, &p)?
                         }
                         ActivateStatus::NoPass | ActivateStatus::Expired => {
                             if !self.payments_enabled {
-                                "Payments are currently disabled. Stripe checkout is coming soon."
-                                    .into()
+                                self.component_message(
+                                    "premium.paymentsDisabled",
+                                    &component,
+                                    &BTreeMap::new(),
+                                )?
                             } else {
                                 let mut p = BTreeMap::new();
                                 p.insert("link", self.premium_url.clone());
@@ -714,6 +893,12 @@ impl GatewayEventSink for PremiumGatewaySink {
                             }
                         }
                     }
+                } else {
+                    self.component_message(
+                        "premium.serverAlreadyPremium",
+                        &component,
+                        &BTreeMap::new(),
+                    )?
                 };
                 component
                     .create_response(
@@ -758,6 +943,182 @@ fn now_seconds() -> i64 {
 mod tests {
     use super::*;
 
+    fn sink() -> PremiumGatewaySink {
+        PremiumGatewaySink::new(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            "https://vozen.org/premium#plans".into(),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("sink")
+    }
+
+    /// `/premium activate` from a server manager.
+    fn activate_command(
+        user_id: &str,
+        guild_id: &str,
+    ) -> serenity::model::application::CommandInteraction {
+        let user = serde_json::json!({"id": user_id, "username": "user", "discriminator": "0"});
+        let payload = serde_json::json!({
+            "id": "1", "application_id": "1", "token": "token", "version": 1,
+            "guild_id": guild_id, "channel_id": "3", "user": user,
+            "member": {
+                "user": user, "roles": [], "deaf": false, "mute": false, "flags": 0,
+                "permissions": "32"
+            },
+            "data": {"id": "1", "name": "premium", "type": 1, "options": [
+                {"name": "activate", "type": 1, "options": []}
+            ]},
+            "app_permissions": null, "locale": "en-US", "guild_locale": null,
+            "entitlements": [], "authorizing_integration_owners": {}, "context": null,
+            "attachment_size_limit": 0
+        });
+        serde_json::from_str(&payload.to_string()).expect("Discord command payload")
+    }
+
+    fn reply(response: &CreateInteractionResponseMessage) -> String {
+        let value = serde_json::to_value(response).expect("reply");
+        value["content"].as_str().expect("content").to_owned()
+    }
+
+    #[test]
+    fn premium_replies_show_server_names_and_fall_back_to_ids() {
+        let sink = sink().with_guild_names(Arc::new(|guild_id: &str| match guild_id {
+            "21" => Some("Casa dos Amigos".to_owned()),
+            "23" => Some("*<@9>* @everyone `x`".to_owned()),
+            _ => None,
+        }));
+        {
+            let store = sink.store.lock().expect("store");
+            store
+                .grant_guild_pass("11", 3, 30, "test", now_ms())
+                .expect("pass");
+            for (guild_id, activated_at) in [("21", 1), ("22", 2), ("23", 3)] {
+                store
+                    .activate_seat("11", guild_id, activated_at)
+                    .expect("seat");
+            }
+        }
+        let servers = "**Casa dos Amigos**, `22`, \
+             **\\*\\<@\u{200B}9>\\* @\u{200B}everyone \\`x\\`**";
+        let command = activate_command("11", "24");
+        let (info, _) = sink.response(&command).expect("info");
+        assert!(
+            info.contains(&format!("↳ In use on: {servers}\n")),
+            "{info}"
+        );
+        assert!(info.contains(ACCOUNT_URL), "{info}");
+        let no_seats = reply(&sink.activate_response(&command).expect("no seats"));
+        assert!(
+            no_seats.starts_with(&format!(
+                "All your **3** Premium licences are in use ({servers})."
+            )),
+            "{no_seats}"
+        );
+        assert!(no_seats.ends_with(ACCOUNT_URL), "{no_seats}");
+    }
+
+    #[test]
+    fn premium_replies_fit_one_message_with_many_long_server_names() {
+        let sink = sink().with_guild_names(Arc::new(|_: &str| Some("*".repeat(100))));
+        let now = now_ms();
+        {
+            let store = sink.store.lock().expect("store");
+            store
+                .grant_guild_pass("11", 12, 30, "test", now)
+                .expect("pass");
+            store
+                .grant_user_premium("11", 30, "test", now)
+                .expect("plus");
+            for guild_id in 101..=112 {
+                store
+                    .activate_seat("11", &guild_id.to_string(), now)
+                    .expect("seat");
+            }
+        }
+        for locale in ["en-US", "cy", "tr", "fr", "el", "sw"] {
+            let mut command = activate_command("11", "101");
+            command.locale = locale.into();
+            let (info, _) = sink.response(&command).expect("info");
+            assert!(info.contains("…**, +2"), "{info}");
+            assert!(info.encode_utf16().count() <= 2_000, "{locale}: {info}");
+            let mut command = activate_command("11", "200");
+            command.locale = locale.into();
+            let no_seats = reply(&sink.activate_response(&command).expect("no seats"));
+            assert!(no_seats.contains("…**, +2"), "{no_seats}");
+            assert!(
+                no_seats.encode_utf16().count() <= 2_000,
+                "{locale}: {no_seats}"
+            );
+        }
+    }
+
+    #[test]
+    fn activate_does_not_spend_a_seat_on_a_server_already_premium() {
+        let sink = sink();
+        let now = now_ms();
+        for owner in ["11", "12"] {
+            sink.store
+                .lock()
+                .expect("store")
+                .grant_guild_pass(owner, 2, 30, "test", now)
+                .expect("pass");
+        }
+        let seats_used = |owner| {
+            sink.store
+                .lock()
+                .expect("store")
+                .active_seat_count(owner)
+                .expect("seats")
+        };
+        let used = |owner| {
+            sink.use_seat(owner, "2")
+                .expect("activation")
+                .map(|result| result.status)
+        };
+        let question = sink
+            .activate_response(&activate_command("12", "2"))
+            .expect("question");
+        assert!(reply(&question).starts_with("Use **1 of your 2 Premium licences**"));
+
+        // The other owner answers first, while this question is still open.
+        assert_eq!(used("11"), Some(ActivateStatus::Ok));
+        assert_eq!(used("12"), None);
+        assert_eq!(seats_used("12"), 0);
+        let refusal = sink
+            .activate_response(&activate_command("12", "2"))
+            .expect("refusal");
+        assert_eq!(
+            reply(&refusal),
+            "This server already has Premium, so none of your licences was used."
+        );
+
+        assert_eq!(used("11"), Some(ActivateStatus::Already));
+        let repeat = sink
+            .activate_response(&activate_command("11", "2"))
+            .expect("repeat");
+        assert_eq!(
+            reply(&repeat),
+            "This server already has one of your Premium licences. Nothing to do."
+        );
+        assert_eq!(seats_used("11"), 1);
+
+        for (server_premium, own_seat, expected) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                PremiumGatewaySink::is_premium_without_own_seat(server_premium, own_seat),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn entitlement_mapping_preserves_paid_targets_and_expiry_rules() {
         assert_eq!(
@@ -795,6 +1156,36 @@ mod tests {
             .map(|grant| (grant.kind, grant.id)),
             Some((PremiumKind::User, "user".into()))
         );
+    }
+
+    #[test]
+    fn a_past_paid_through_date_is_shown_as_renewing() {
+        let sink = PremiumGatewaySink::new(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap())),
+            "https://example.com/premium".into(),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let line = |locale: &str, now: i64| {
+            sink.paid_until_line(
+                "premium.lineServerActive",
+                locale,
+                None,
+                BTreeMap::new(),
+                2_000_000,
+                now,
+            )
+            .unwrap()
+        };
+        assert!(line("en-US", 1_999_999).ends_with("Premium until <t:2000:D>"));
+        assert!(
+            line("en-US", 2_000_000).ends_with("Premium until <t:2000:D> (renewal in progress)")
+        );
+        assert!(line("fr", 2_000_000).ends_with("<t:2000:D> (renouvellement en cours)"));
     }
 
     #[test]

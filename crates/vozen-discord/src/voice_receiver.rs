@@ -47,6 +47,14 @@ impl VoiceReceiver {
         self.ssrc_users.insert(ssrc, user_id);
     }
 
+    /// Adds speakers Discord announced before this receiver existed. A mapping the receiver has
+    /// already heard about itself is newer and stays.
+    pub fn seed_ssrc_users(&mut self, users: &BTreeMap<u32, u64>) {
+        for (ssrc, user_id) in users {
+            self.ssrc_users.entry(*ssrc).or_insert(*user_id);
+        }
+    }
+
     /// Handles one decoded frame. The frame is dropped immediately when the speaker is unknown
     /// or no longer consented.
     pub fn push_pcm(&mut self, ssrc: u32, pcm: Vec<i16>) -> Option<ReceivedUtterance> {
@@ -108,19 +116,118 @@ impl VoiceReceiver {
 
 #[cfg(feature = "voice-driver")]
 mod songbird_adapter {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc, Mutex, MutexGuard, PoisonError, Weak,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
 
     use async_trait::async_trait;
     use songbird::events::{CoreEvent, Event, EventContext, EventHandler};
-    use tokio::sync::mpsc::Sender;
+    use tokio::sync::mpsc::{Sender, error::TrySendError};
 
     use super::{ReceivedUtterance, VoiceReceiver};
+
+    type SpeakerMap = Arc<Mutex<BTreeMap<u32, u64>>>;
+
+    /// Who owns each audio stream of the calls Vozen is in, recorded from the moment it joins.
+    /// Discord announces the owner when a person first speaks, which can be long before a
+    /// transcription starts. It holds stream numbers and user IDs only, in memory, never audio.
+    #[derive(Clone, Default)]
+    pub struct CallSpeakers {
+        calls: Arc<Mutex<BTreeMap<String, TrackedCall>>>,
+    }
+
+    struct TrackedCall {
+        /// Songbird keeps event handlers for the life of a call, so they are added once to each.
+        call: Weak<tokio::sync::Mutex<songbird::Call>>,
+        speakers: SpeakerMap,
+    }
+
+    impl CallSpeakers {
+        fn lock(&self) -> MutexGuard<'_, BTreeMap<String, TrackedCall>> {
+            self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Starts recording the speakers of `call`, whose locked contents are `handler`. Must run
+        /// before the call connects: the first announcements arrive right after that.
+        pub(crate) fn track(
+            &self,
+            guild_id: &str,
+            call: &Arc<tokio::sync::Mutex<songbird::Call>>,
+            handler: &mut songbird::Call,
+        ) {
+            let call = Arc::downgrade(call);
+            let mut calls = self.lock();
+            if calls
+                .get(guild_id)
+                .is_some_and(|tracked| tracked.call.ptr_eq(&call))
+            {
+                return;
+            }
+            calls.retain(|_, tracked| tracked.call.strong_count() > 0);
+            let speakers = SpeakerMap::default();
+            let recorder = SpeakerRecorder(speakers.clone());
+            handler.add_global_event(
+                Event::Core(CoreEvent::SpeakingStateUpdate),
+                recorder.clone(),
+            );
+            handler.add_global_event(Event::Core(CoreEvent::ClientDisconnect), recorder.clone());
+            handler.add_global_event(Event::Core(CoreEvent::DriverDisconnect), recorder);
+            calls.insert(guild_id.to_owned(), TrackedCall { call, speakers });
+        }
+
+        /// Forgets the speakers of a call that is about to end or change channel. Never call it
+        /// once the next connection is up: its announcements would be lost.
+        pub(crate) fn clear(&self, guild_id: &str) {
+            if let Some(tracked) = self.lock().get(guild_id) {
+                lock_speakers(&tracked.speakers).clear();
+            }
+        }
+
+        pub(crate) fn snapshot(&self, guild_id: &str) -> BTreeMap<u32, u64> {
+            self.lock()
+                .get(guild_id)
+                .map(|tracked| lock_speakers(&tracked.speakers).clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn lock_speakers(speakers: &SpeakerMap) -> MutexGuard<'_, BTreeMap<u32, u64>> {
+        speakers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[derive(Clone)]
+    struct SpeakerRecorder(SpeakerMap);
+
+    #[async_trait]
+    impl EventHandler for SpeakerRecorder {
+        async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+            let mut speakers = lock_speakers(&self.0);
+            match context {
+                EventContext::SpeakingStateUpdate(update) => {
+                    if let Some(user) = update.user_id {
+                        speakers.insert(update.ssrc, user.0);
+                    }
+                }
+                EventContext::ClientDisconnect(disconnect) => {
+                    speakers.retain(|_, user_id| *user_id != disconnect.user_id.0);
+                }
+                EventContext::DriverDisconnect(_) => speakers.clear(),
+                _ => {}
+            }
+            None
+        }
+    }
 
     /// Event handler installed on a Songbird call when the live STT canary is enabled.
     #[derive(Clone)]
     pub struct SongbirdVoiceReceiver {
         state: Arc<Mutex<Option<ActiveReceiver>>>,
         frame_samples: usize,
+        dropped_turns: Arc<AtomicU64>,
     }
 
     struct ActiveReceiver {
@@ -137,7 +244,14 @@ mod songbird_adapter {
             Self {
                 state: Arc::new(Mutex::new(Some(ActiveReceiver { receiver, output }))),
                 frame_samples: frame_samples.max(1),
+                dropped_turns: Arc::default(),
             }
+        }
+
+        /// Counts the turns lost because the consumer was still busy with earlier ones.
+        #[must_use]
+        pub fn dropped_turns(&self) -> Arc<AtomicU64> {
+            self.dropped_turns.clone()
         }
 
         /// Registers only the receive events needed by the router. The handler itself performs no
@@ -147,6 +261,16 @@ mod songbird_adapter {
             call.add_global_event(Event::Core(CoreEvent::SpeakingStateUpdate), handler.clone());
             call.add_global_event(Event::Core(CoreEvent::VoiceTick), handler.clone());
             call.add_global_event(Event::Core(CoreEvent::ClientDisconnect), handler);
+        }
+
+        /// Hands over the speakers known before the session. Take the snapshot after
+        /// `install_on_call`, so an announcement reaches the receiver one way or the other.
+        pub fn seed_ssrc_users(&self, users: &BTreeMap<u32, u64>) {
+            if let Ok(mut state) = self.state.lock()
+                && let Some(active) = state.as_mut()
+            {
+                active.receiver.seed_ssrc_users(users);
+            }
         }
 
         /// Seals every installed clone and closes the consumer after flushing pre-stop audio.
@@ -160,17 +284,20 @@ mod songbird_adapter {
                 }
             };
             if let Some(mut active) = state.take() {
-                Self::emit(&active.output, active.receiver.stop());
+                self.emit(&active.output, active.receiver.stop());
             }
         }
 
         fn emit(
+            &self,
             output: &Sender<ReceivedUtterance>,
             utterances: impl IntoIterator<Item = ReceivedUtterance>,
         ) {
             for utterance in utterances {
                 // Never block Songbird's audio thread; overload drops this turn immediately.
-                let _ = output.try_send(utterance);
+                if matches!(output.try_send(utterance), Err(TrySendError::Full(_))) {
+                    self.dropped_turns.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -221,7 +348,7 @@ mod songbird_adapter {
                     .collect(),
                 _ => Vec::new(),
             };
-            Self::emit(&active.output, output);
+            self.emit(&active.output, output);
             None
         }
     }
@@ -240,6 +367,96 @@ mod songbird_adapter {
                 assert!(receiver.push_pcm(9, vec![500; 1_920]).is_none());
             }
             receiver
+        }
+
+        fn speaking(ssrc: u32, user_id: &str) -> EventContext<'static> {
+            EventContext::SpeakingStateUpdate(
+                serde_json::from_value(
+                    serde_json::json!({"speaking": 1, "ssrc": ssrc, "user_id": user_id, "delay": 0}),
+                )
+                .unwrap(),
+            )
+        }
+
+        async fn track_new_call(
+            speakers: &CallSpeakers,
+        ) -> (Arc<tokio::sync::Mutex<songbird::Call>>, SpeakerRecorder) {
+            let call = Arc::new(tokio::sync::Mutex::new(songbird::Call::standalone(
+                serenity::model::id::GuildId::new(1),
+                serenity::model::id::UserId::new(2),
+            )));
+            speakers.track("1", &call, &mut *call.lock().await);
+            let recorder = SpeakerRecorder(speakers.lock()["1"].speakers.clone());
+            (call, recorder)
+        }
+
+        #[tokio::test]
+        async fn a_second_session_keeps_the_speaker_map() {
+            let speakers = CallSpeakers::default();
+            let (_call, recorder) = track_new_call(&speakers).await;
+            assert!(recorder.act(&speaking(9, "7")).await.is_none());
+
+            for _ in 0..2 {
+                let (tx, mut rx) = mpsc::channel(4);
+                let session = SongbirdVoiceReceiver::new(
+                    VoiceReceiver::new(1_920, Arc::new(|_| true)),
+                    tx,
+                    1_920,
+                );
+                session.seed_ssrc_users(&speakers.snapshot("1"));
+                {
+                    let mut state = session.state.lock().unwrap();
+                    let receiver = &mut state.as_mut().unwrap().receiver;
+                    for _ in 0..15 {
+                        assert!(receiver.push_pcm(9, vec![500; 1_920]).is_none());
+                    }
+                }
+                session.stop();
+                assert_eq!(rx.recv().await.unwrap().user_id, 7);
+            }
+        }
+
+        #[tokio::test]
+        async fn disconnected_user_is_removed_from_the_shared_map() {
+            let speakers = CallSpeakers::default();
+            let (_call, recorder) = track_new_call(&speakers).await;
+            recorder.act(&speaking(9, "7")).await;
+            recorder.act(&speaking(10, "8")).await;
+            let disconnect = EventContext::ClientDisconnect(
+                serde_json::from_value(serde_json::json!({"user_id": "7"})).unwrap(),
+            );
+            recorder.act(&disconnect).await;
+            assert_eq!(speakers.snapshot("1"), BTreeMap::from([(10, 8)]));
+            speakers.clear("1");
+            assert!(speakers.snapshot("1").is_empty());
+        }
+
+        #[tokio::test]
+        async fn moving_vozen_forgets_the_speakers_of_the_old_channel() {
+            let state = crate::GatewayState::default();
+            state.remember_bot_user("2".into());
+            state.update_voice_state("1", "2", Some("5".into()));
+            let (_call, recorder) = track_new_call(state.call_speakers()).await;
+            recorder.act(&speaking(9, "7")).await;
+            state.update_voice_state("1", "2", Some("5".into()));
+            state.update_voice_state("1", "7", Some("6".into()));
+            assert_eq!(state.known_speakers("1"), BTreeMap::from([(9, 7)]));
+
+            state.update_voice_state("1", "2", Some("6".into()));
+            assert!(state.known_speakers("1").is_empty());
+        }
+
+        #[tokio::test]
+        async fn speakers_belong_to_one_call_and_survive_a_repeated_join() {
+            let speakers = CallSpeakers::default();
+            let (call, recorder) = track_new_call(&speakers).await;
+            recorder.act(&speaking(9, "7")).await;
+            speakers.track("1", &call, &mut *call.lock().await);
+            assert_eq!(speakers.snapshot("1"), BTreeMap::from([(9, 7)]));
+
+            let (_next_call, _) = track_new_call(&speakers).await;
+            recorder.act(&speaking(11, "7")).await;
+            assert!(speakers.snapshot("1").is_empty());
         }
 
         #[tokio::test]
@@ -306,16 +523,27 @@ mod songbird_adapter {
         fn overload_drops_turns_without_blocking_the_audio_callback() {
             let (tx, mut rx) = mpsc::channel(1);
             let utterance = receiver().stop().pop().unwrap();
-            SongbirdVoiceReceiver::emit(&tx, [utterance.clone(), utterance.clone()]);
+            let adapter = SongbirdVoiceReceiver::new(receiver(), tx.clone(), 1_920);
+            let dropped_turns = adapter.clone().dropped_turns();
+            adapter.emit(&tx, [utterance.clone()]);
+            assert_eq!(dropped_turns.load(Ordering::Relaxed), 0);
+            adapter.emit(&tx, [utterance.clone(), utterance.clone()]);
+            assert_eq!(dropped_turns.load(Ordering::Relaxed), 2);
             assert_eq!(rx.try_recv().unwrap(), utterance);
             assert!(matches!(
                 rx.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
             ));
+            // A closed queue means that the session ended, not that it fell behind.
+            drop(rx);
+            adapter.emit(&tx, [utterance]);
+            assert_eq!(dropped_turns.load(Ordering::Relaxed), 2);
         }
     }
 }
 
+#[cfg(feature = "voice-driver")]
+pub(crate) use songbird_adapter::CallSpeakers;
 #[cfg(feature = "voice-driver")]
 pub use songbird_adapter::PublicSongbirdVoiceReceiver as SongbirdVoiceReceiver;
 
@@ -343,6 +571,31 @@ mod tests {
         consent.store(true, Ordering::Relaxed);
         assert!(receiver.push_pcm(10, frame(600)).is_none());
         assert_eq!(receiver.pending_speakers(), 1);
+    }
+
+    #[test]
+    fn a_receiver_seeded_with_existing_speakers_transcribes_them() {
+        let mut receiver = VoiceReceiver::new(1_920, Arc::new(|_| true));
+        receiver.map_ssrc(5, 50);
+        receiver.seed_ssrc_users(&BTreeMap::from([(4, 99), (5, 1)]));
+        assert_eq!(receiver.mapped_user(5), Some(50));
+        for _ in 0..15 {
+            assert!(receiver.push_pcm(4, frame(700)).is_none());
+        }
+        let output = receiver.stop();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].user_id, 99);
+    }
+
+    #[test]
+    fn unconsented_user_is_still_dropped_when_the_map_is_seeded() {
+        let mut receiver = VoiceReceiver::new(1_920, Arc::new(|user_id| user_id == 7));
+        receiver.seed_ssrc_users(&BTreeMap::from([(4, 99)]));
+        for _ in 0..15 {
+            assert!(receiver.push_pcm(4, frame(700)).is_none());
+        }
+        assert_eq!(receiver.pending_speakers(), 0);
+        assert!(receiver.stop().is_empty());
     }
 
     #[test]

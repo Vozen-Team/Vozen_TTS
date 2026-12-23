@@ -235,12 +235,22 @@ async fn admin_request(
                 &state,
             ),
         },
-        ("/api/admin/metrics", Method::GET) => response(
-            StatusCode::OK,
-            serde_json::to_value(state.api.system_metrics())
-                .unwrap_or_else(|_| json!({"error":"internal"})),
-            &state,
-        ),
+        ("/api/admin/metrics", Method::GET) => {
+            // The reading walks folders and starts a process, so it never runs on an async thread.
+            let api = state.api.clone();
+            match tokio::task::spawn_blocking(move || api.system_metrics()).await {
+                Ok(metrics) => response(
+                    StatusCode::OK,
+                    serde_json::to_value(metrics).unwrap_or_else(|_| json!({"error":"internal"})),
+                    &state,
+                ),
+                Err(_) => response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error":"internal"}),
+                    &state,
+                ),
+            }
+        }
         ("/api/admin/growth", Method::GET) => {
             let Ok((from_day, to_day)) = growth_range(&uri, (state.now)()) else {
                 return response(
@@ -628,6 +638,33 @@ mod tests {
     }
 
     fn router_with_store(giveaway_guild: Option<String>, store: Arc<Mutex<SqliteStore>>) -> Router {
+        router_with_metrics(giveaway_guild, store, || AdminSystemMetrics {
+            product_bytes: 98_765,
+            database_bytes: 12_345,
+            volume_total_bytes: Some(100_000),
+            volume_used_bytes: Some(25_000),
+            volume_available_bytes: Some(75_000),
+            active_voice_sessions: 3,
+            active_voice_servers: vec![AdminActiveVoiceServer {
+                name: "Servidor de teste".into(),
+            }],
+            database_history: vec![AdminDatabaseUsageSample {
+                day: "2026-07-23".into(),
+                product_bytes: 98_765,
+                database_bytes: 12_345,
+                volume_total_bytes: Some(100_000),
+                volume_used_bytes: Some(25_000),
+            }],
+            supabase: None,
+            postgres_outbox: None,
+        })
+    }
+
+    fn router_with_metrics(
+        giveaway_guild: Option<String>,
+        store: Arc<Mutex<SqliteStore>>,
+        system_metrics: impl Fn() -> AdminSystemMetrics + Send + Sync + 'static,
+    ) -> Router {
         let api = Arc::new(AdminApi::new(AdminApiConfig {
             store,
             resolver: Arc::new(Resolver),
@@ -640,26 +677,7 @@ mod tests {
             resolve_guilds: None,
             resolve_talker_profiles: None,
             local_day: Arc::new(|| "2026-07-23".into()),
-            system_metrics: Some(Arc::new(|| AdminSystemMetrics {
-                product_bytes: 98_765,
-                database_bytes: 12_345,
-                volume_total_bytes: Some(100_000),
-                volume_used_bytes: Some(25_000),
-                volume_available_bytes: Some(75_000),
-                active_voice_sessions: 3,
-                active_voice_servers: vec![AdminActiveVoiceServer {
-                    name: "Servidor de teste".into(),
-                }],
-                database_history: vec![AdminDatabaseUsageSample {
-                    day: "2026-07-23".into(),
-                    product_bytes: 98_765,
-                    database_bytes: 12_345,
-                    volume_total_bytes: Some(100_000),
-                    volume_used_bytes: Some(25_000),
-                }],
-                supabase: None,
-                postgres_outbox: None,
-            })),
+            system_metrics: Some(Arc::new(system_metrics)),
         }));
         admin_router(AdminRouterConfig {
             origin: "https://admin.example.com".into(),
@@ -704,7 +722,7 @@ mod tests {
         let bearer = format!("Bearer {}", login["token"].as_str().unwrap());
         let draft = json!({
             "action":"save","request_id":"ea01298f-a728-489a-9639-856befd711cc","channel_id":"234567890123456789",
-            "plan":"premium","seats":3,"days":30,"winner_count":2,"starts_at":0,"ends_at":NOW+3_600_000,
+            "plan":"premium","seats":2,"days":30,"winner_count":2,"starts_at":0,"ends_at":NOW+3_600_000,
             "claim_hours":48,"title":"Fixture","description":""
         });
         for _ in 0..2 {
@@ -722,6 +740,19 @@ mod tests {
                 .unwrap();
             assert_eq!(saved.status(), StatusCode::OK);
         }
+        let retried = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/giveaways")
+                    .header("authorization", &bearer)
+                    .body(Body::from(r#"{"action":"retry","id":999}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.status(), StatusCode::CONFLICT);
         let listed = app
             .oneshot(
                 Request::builder()
@@ -848,6 +879,59 @@ mod tests {
         assert_eq!(growth["usedGuilds"], 0);
         assert_eq!(growth["votes"], 0);
         assert_eq!(growth["daily"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn metrics_run_off_the_async_threads_and_a_failure_is_a_server_error() {
+        for fails in [false, true] {
+            let async_thread = std::thread::current().id();
+            let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+            let app = router_with_metrics(None, store, move || {
+                assert!(!fails, "synthetic metrics failure");
+                AdminSystemMetrics {
+                    active_voice_sessions: u64::from(std::thread::current().id() != async_thread),
+                    ..AdminSystemMetrics::default()
+                }
+            });
+            let login = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/login")
+                        .header("authorization", "Bearer owner-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("login");
+            let login: serde_json::Value =
+                serde_json::from_slice(&to_bytes(login.into_body(), BODY_MAX_BYTES).await.unwrap())
+                    .unwrap();
+            let metrics = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/admin/metrics")
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", login["token"].as_str().unwrap()),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("metrics");
+            if fails {
+                assert_eq!(metrics.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                continue;
+            }
+            assert_eq!(metrics.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(
+                &to_bytes(metrics.into_body(), BODY_MAX_BYTES).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["activeVoiceSessions"], 1);
+        }
     }
 
     #[tokio::test]

@@ -6,9 +6,11 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::{SqliteStore, StoreError};
+use crate::{STRIPE_RENEWAL_GRACE_MS, SqliteStore, StoreError};
 
 const ADMIN_STRIPE_PURCHASE_SCAN_CAP: i64 = 200;
+/// How long a completed checkout counts as paid while its first `invoice.paid` is still missing.
+const CHECKOUT_INVOICE_WAIT_MS: i64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StripeSubscription {
@@ -213,15 +215,41 @@ impl SqliteStore {
         plan: &str,
         now: i64,
     ) -> Result<bool, StoreError> {
+        Ok(self
+            .other_live_stripe_subscription(user_id, plan, "", now)?
+            .is_some())
+    }
+
+    /// A live Stripe subscription of the user for `plan`, other than `subscription_id`. It stays
+    /// live during the renewal grace, while the invoice of the next period is still being charged.
+    /// A checkout that has just completed is stored without a period end until its first invoice
+    /// arrives, and counts as live for that time.
+    pub fn other_live_stripe_subscription(
+        &self,
+        user_id: &str,
+        plan: &str,
+        subscription_id: &str,
+        now: i64,
+    ) -> Result<Option<String>, StoreError> {
         self.connection()
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM stripe_subscription
-                   WHERE user_id = ?1 AND plan = ?2
-                     AND status IN ('active', 'trialing', 'past_due')
-                     AND current_period_end > ?3)",
-                params![user_id, plan, now],
+                "SELECT subscription_id FROM stripe_subscription
+                 WHERE user_id = ?1 AND plan = ?2 AND subscription_id <> ?3
+                   AND ((status IN ('active', 'trialing', 'past_due')
+                         AND current_period_end > 0 AND current_period_end + ?6 > ?4)
+                        OR (status = 'active' AND current_period_end = 0 AND updated_at > ?5))
+                 LIMIT 1",
+                params![
+                    user_id,
+                    plan,
+                    subscription_id,
+                    now,
+                    now - CHECKOUT_INVOICE_WAIT_MS,
+                    STRIPE_RENEWAL_GRACE_MS
+                ],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(StoreError::from)
     }
 
@@ -421,9 +449,10 @@ impl SqliteStore {
                 }
             }
             StripeEventInput::InvoiceFailed { subscription_id } => {
+                // A late failure must not revive a subscription that has already ended.
                 transaction.execute(
                     "UPDATE stripe_subscription SET status='past_due', updated_at=?2
-                     WHERE subscription_id=?1",
+                     WHERE subscription_id=?1 AND status IN ('active', 'trialing', 'past_due')",
                     params![subscription_id, now],
                 )?;
             }
@@ -782,11 +811,20 @@ mod tests {
                 .has_live_stripe_subscription("user_test", "premium", NOW)
                 .unwrap()
         );
-        assert!(
-            !store
-                .has_live_stripe_subscription("user_test", "plus", NOW + 60_001)
-                .unwrap()
-        );
+        let paid_until = NOW + 60_000;
+        for (now, blocked) in [
+            (paid_until + 1, true),
+            (paid_until + STRIPE_RENEWAL_GRACE_MS - 1, true),
+            (paid_until + STRIPE_RENEWAL_GRACE_MS, false),
+        ] {
+            assert_eq!(
+                store
+                    .has_live_stripe_subscription("user_test", "plus", now)
+                    .unwrap(),
+                blocked,
+                "at {now}"
+            );
+        }
         store
             .upsert_stripe_subscription(&subscription(
                 "sub_a",
@@ -801,6 +839,53 @@ mod tests {
                 .has_live_stripe_subscription("user_test", "plus", NOW)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn just_completed_checkout_blocks_a_second_one_before_its_invoice() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .apply_stripe_event_once("checkout", &checkout(), NOW)
+            .unwrap();
+        let blocked = |plan: &str, now: i64| {
+            store
+                .has_live_stripe_subscription("user_test", plan, now)
+                .unwrap()
+        };
+        assert!(blocked("plus", NOW));
+        assert!(blocked("plus", NOW + CHECKOUT_INVOICE_WAIT_MS - 1));
+        assert!(!blocked("premium", NOW));
+        assert!(
+            !blocked("plus", NOW + CHECKOUT_INVOICE_WAIT_MS),
+            "a checkout that was never charged must not block purchases for good"
+        );
+        store
+            .apply_stripe_event_once(
+                "deleted",
+                &StripeEventInput::SubscriptionUpdated {
+                    subscription_id: "sub_test".into(),
+                    period_end: None,
+                    status: Some("canceled".into()),
+                },
+                NOW + 1,
+            )
+            .unwrap();
+        assert!(!blocked("plus", NOW + 1));
+    }
+
+    #[test]
+    fn a_duplicate_subscription_is_found_without_counting_itself() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .upsert_stripe_subscription(&subscription("sub_a", "cus_a", "premium", "active", NOW))
+            .unwrap();
+        let other = |id: &str| {
+            store
+                .other_live_stripe_subscription("user_test", "premium", id, NOW)
+                .unwrap()
+        };
+        assert_eq!(other("sub_a"), None);
+        assert_eq!(other("sub_b").as_deref(), Some("sub_a"));
     }
 
     #[test]
@@ -851,6 +936,50 @@ mod tests {
                 .status,
             "canceled"
         );
+    }
+
+    #[test]
+    fn late_failed_invoice_never_revives_a_canceled_subscription() {
+        for status in ["canceled", "unpaid", "paused", "incomplete_expired"] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            store
+                .apply_stripe_event_once("checkout", &checkout(), NOW)
+                .unwrap();
+            store
+                .apply_stripe_event_once(
+                    "ended",
+                    &StripeEventInput::SubscriptionUpdated {
+                        subscription_id: "sub_test".into(),
+                        period_end: Some(NOW + 60_000),
+                        status: Some(status.into()),
+                    },
+                    NOW + 1,
+                )
+                .unwrap();
+            store
+                .apply_stripe_event_once(
+                    "late_failure",
+                    &StripeEventInput::InvoiceFailed {
+                        subscription_id: "sub_test".into(),
+                    },
+                    NOW + 2,
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .stripe_subscription("sub_test")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                status
+            );
+            assert!(
+                !store
+                    .has_live_stripe_subscription("user_test", "plus", NOW + 2)
+                    .unwrap(),
+                "{status} must not block a new purchase"
+            );
+        }
     }
 
     #[test]

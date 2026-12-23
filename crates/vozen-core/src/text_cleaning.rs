@@ -22,6 +22,12 @@ static RE_USER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<@!?(\d+)>").expect("valid user regex"));
 static RE_CHANNEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<#(\d+)>").expect("valid channel regex"));
+static RE_TIMESTAMP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<t:-?\d+(?::[A-Za-z])?>").expect("valid timestamp regex"));
+static RE_COMMAND: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"</([^:<>]+):\d+>").expect("valid command mention regex"));
+static RE_GUIDE_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<id:[^<>]+>").expect("valid guide link regex"));
 static RE_CUSTOM_EMOJI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<a?:(\w+):\d+>").expect("valid custom emoji regex"));
 static RE_EXTENDED_PICTOGRAPHIC: LazyLock<Regex> =
@@ -58,6 +64,13 @@ pub fn clean_text(raw: &str, options: &CleanTextOptions<'_>) -> String {
             (options.resolve_channel)(&captures[1])
         })
         .into_owned();
+    text = RE_TIMESTAMP.replace_all(&text, " ").into_owned();
+    text = RE_COMMAND
+        .replace_all(&text, |captures: &Captures<'_>| {
+            format!(" {} ", &captures[1])
+        })
+        .into_owned();
+    text = RE_GUIDE_LINK.replace_all(&text, " ").into_owned();
     text = RE_CUSTOM_EMOJI
         .replace_all(&text, |captures: &Captures<'_>| {
             format!(" {} ", captures[1].replace('_', " "))
@@ -74,6 +87,25 @@ pub fn clean_text(raw: &str, options: &CleanTextOptions<'_>) -> String {
     text = text.nfkc().collect();
     let collapsed = collapse_repetitions(&text);
     truncate_utf16(&collapse_whitespace(&collapsed), options.max_chars)
+}
+
+/// Text used to guess the language of a raw message: only what the member wrote. The names, ids and
+/// addresses inside links and Discord markup say nothing about the language of the sentence.
+pub(crate) fn detection_text(raw: &str) -> String {
+    let mut text = strip_protected(&normalize_input(raw));
+    for pattern in [
+        &*RE_URL,
+        &*RE_ROLE,
+        &*RE_USER,
+        &*RE_CHANNEL,
+        &*RE_TIMESTAMP,
+        &*RE_COMMAND,
+        &*RE_GUIDE_LINK,
+        &*RE_CUSTOM_EMOJI,
+    ] {
+        text = pattern.replace_all(&text, " ").into_owned();
+    }
+    text
 }
 
 /// Collects URL announcements after excluding spoilers and code, in the same order as `clean_text`.
@@ -114,7 +146,7 @@ pub fn collect_markdown_media(raw: &str) -> Vec<MediaKind> {
 
 /// Drops invisible format characters and folds compatibility forms before any pattern runs, so
 /// neither a full-width URL nor a zero-width space inside a blocked word slips past a filter.
-fn normalize_input(raw: &str) -> String {
+pub(crate) fn normalize_input(raw: &str) -> String {
     raw.chars()
         .filter(|character| !is_invisible_format(*character))
         .collect::<String>()
@@ -254,6 +286,23 @@ mod tests {
             clean_text("before ```<@8>``` then `npm install`", &options(200)),
             "before then"
         );
+    }
+
+    #[test]
+    fn discord_timestamps_commands_and_guide_links_are_not_read_as_codes() {
+        assert_eq!(
+            clean_text(
+                "starts <t:1700000000:R> use </play:123456789012345678>",
+                &options(200),
+            ),
+            "starts use play"
+        );
+        assert_eq!(
+            clean_text("</voice engine:1> then <id:customize> now", &options(200)),
+            "voice engine then now"
+        );
+        assert!(clean_text("<t:-1700000000>", &options(200)).is_empty());
+        assert_eq!(clean_text("a <t:soon> b", &options(200)), "a <t:soon> b");
     }
 
     #[test]

@@ -28,6 +28,15 @@ lockfile are restored on exit, and existing locked packages must remain unchange
 These tests use no Discord credentials or external media downloads. Full CI and
 production checks remain release requirements.
 
+Two further corrections concern long calls, and neither changes normal playback. When
+a call that started without encryption turns it on, the session is created under a
+single lock; the published code took the same lock twice, which blocked the voice task
+and then the audio thread that it shares with other servers. A voice websocket that
+ends, or is closed without a status code, is now reported as closed and resumable
+instead of as "no message yet", which made a join or resume loop without a pause. No
+log shows that either has happened in production. Test both in a real call before
+release.
+
 ## Experimental MLS dependency upgrade
 
 Davey 0.1.4 is also copied from its published package, with the MIT license and

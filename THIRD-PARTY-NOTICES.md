@@ -47,3 +47,10 @@ work). **`assets/sfx/rizz.wav` has no known source**: it has been in the reposit
 first commit (`86003d2`, 2026-07-22) with no origin recorded. Its only metadata is the encoder tag
 `Lavf60.16.100` (FFmpeg); it is 1.05 s of 22.05 kHz mono audio. Until its origin and licence are
 confirmed, treat it as unlicensed: replace it with a generated or CC0 clip, or record the source.
+
+## Word Chain word lists (`crates/vozen-discord/assets/wordlists/`)
+
+Derived from [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords) and
+compiled into the bot under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See
+`crates/vozen-discord/assets/wordlists/NOTICE.txt` for the changes made.

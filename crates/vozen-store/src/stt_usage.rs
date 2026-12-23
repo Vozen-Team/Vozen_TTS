@@ -8,14 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
 
-use crate::{SqliteStore, StoreError, utc_day_key_from_unix_millis};
+use crate::{
+    SqliteStore, StoreError, translation::rolling_window_start, utc_day_key_from_unix_millis,
+};
 
 pub const PLUS_STT_DAILY_LIMIT_MS: i64 = 60 * 60 * 1_000;
 pub const PREMIUM_STT_DAILY_LIMIT_MS: i64 = 30 * 60 * 1_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SttUsageReservation {
     pub allowed: bool,
+    /// The UTC day that was charged. A refund needs it, because the day may have changed since.
+    pub day: String,
     pub used_ms: i64,
     pub remaining_ms: i64,
 }
@@ -90,9 +94,23 @@ impl SqliteStore {
             .unwrap_or(0);
         Ok(SttUsageReservation {
             allowed: changed != 0,
+            day: day.to_owned(),
             used_ms,
             remaining_ms: (limit_ms - used_ms).max(0),
         })
+    }
+
+    /// Gives back time that was reserved on `day` for audio nobody got a transcript of.
+    pub fn refund_stt_audio_ms(&self, user_id: &str, day: &str, ms: i64) -> Result<(), StoreError> {
+        if !is_valid_day(day) || user_id.trim().is_empty() || ms <= 0 {
+            return Err(StoreError::InvalidSttUsageInput);
+        }
+        self.connection().execute(
+            "UPDATE stt_daily_usage SET audio_ms = MAX(0, audio_ms - ?3)
+             WHERE day = ?1 AND user_id = ?2",
+            params![day, user_id, ms],
+        )?;
+        Ok(())
     }
 }
 
@@ -104,6 +122,31 @@ fn is_valid_day(day: &str) -> bool {
             .bytes()
             .enumerate()
             .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+}
+
+impl SqliteStore {
+    /// Deletes the daily counters that no limit reads any more: transcription rows older than
+    /// yesterday, kept one extra day for work that crosses midnight, and translation rows from
+    /// before the rolling quota window. `today` is a UTC day key. Returns the rows removed.
+    pub fn purge_old_usage_counters(&self, today: &str) -> Result<usize, StoreError> {
+        if !is_valid_day(today) {
+            return Err(StoreError::InvalidSttUsageInput);
+        }
+        let window_start = rolling_window_start(today)?;
+        let transaction = self.connection().unchecked_transaction()?;
+        let mut removed = transaction.execute(
+            "DELETE FROM stt_daily_usage WHERE day < date(?1, '-1 day')",
+            [today],
+        )?;
+        for table in ["translation_daily_usage", "translation_user_daily_usage"] {
+            removed += transaction.execute(
+                &format!("DELETE FROM {table} WHERE day < ?1"),
+                [&window_start],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +175,7 @@ mod tests {
             reserve(&store, "2026-07-30", "user", 1_000, 3_000),
             SttUsageReservation {
                 allowed: true,
+                day: "2026-07-30".into(),
                 used_ms: 1_000,
                 remaining_ms: 2_000
             }
@@ -140,6 +184,7 @@ mod tests {
             reserve(&store, "2026-07-30", "user", 2_001, 3_000),
             SttUsageReservation {
                 allowed: false,
+                day: "2026-07-30".into(),
                 used_ms: 1_000,
                 remaining_ms: 2_000
             }
@@ -148,6 +193,7 @@ mod tests {
             reserve(&store, "2026-07-30", "user", 2_000, 3_000),
             SttUsageReservation {
                 allowed: true,
+                day: "2026-07-30".into(),
                 used_ms: 3_000,
                 remaining_ms: 0
             }
@@ -161,6 +207,52 @@ mod tests {
         assert!(!reserve(&store, "2026-07-30", "user", 2_000, 3_000).allowed);
         assert!(reserve(&store, "2026-07-31", "user", 2_000, 3_000).allowed);
         assert!(reserve(&store, "2026-07-30", "other", 2_000, 3_000).allowed);
+    }
+
+    #[test]
+    fn old_usage_counters_are_purged_but_the_rolling_window_is_kept() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO stt_daily_usage (day, user_id, audio_ms) VALUES
+                   ('2026-12-20', 'user', 1), ('2026-12-21', 'user', 1), ('2026-12-22', 'user', 1);
+                 INSERT INTO translation_daily_usage (day, guild_id, chars) VALUES
+                   ('2026-11-22', 'guild', 1), ('2026-11-23', 'guild', 1),
+                   ('2026-12-22', 'guild', 1);
+                 INSERT INTO translation_user_daily_usage (day, guild_id, user_id, chars) VALUES
+                   ('2026-11-22', 'guild', 'user', 1), ('2026-11-23', 'guild', 'user', 1),
+                   ('2026-12-22', 'guild', 'user', 1);",
+            )
+            .expect("counters");
+        let days = |table: &str| -> Vec<String> {
+            store
+                .connection()
+                .prepare(&format!("SELECT day FROM {table} ORDER BY day"))
+                .expect("query")
+                .query_map([], |row| row.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("days")
+        };
+
+        for invalid in ["", "today", "2026-13-40"] {
+            assert!(store.purge_old_usage_counters(invalid).is_err());
+        }
+        assert_eq!(days("stt_daily_usage").len(), 3);
+
+        assert_eq!(
+            store.purge_old_usage_counters("2026-12-22").expect("purge"),
+            3
+        );
+        assert_eq!(days("stt_daily_usage"), ["2026-12-21", "2026-12-22"]);
+        for table in ["translation_daily_usage", "translation_user_daily_usage"] {
+            assert_eq!(days(table), ["2026-11-23", "2026-12-22"], "{table}");
+        }
+        assert_eq!(
+            store.purge_old_usage_counters("2026-12-22").expect("again"),
+            0
+        );
     }
 
     #[test]
@@ -188,6 +280,33 @@ mod tests {
             .count();
         assert_eq!(allowed, 3);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn refund_restores_time_and_never_goes_negative() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let yesterday = reserve(&store, "2026-07-30", "user", 3_000, 3_000);
+        assert!(reserve(&store, "2026-07-31", "user", 1_000, 3_000).allowed);
+        assert!(!reserve(&store, "2026-07-30", "user", 1_000, 3_000).allowed);
+
+        // After midnight the time goes back to the day it was taken from.
+        store
+            .refund_stt_audio_ms("user", &yesterday.day, 1_000)
+            .expect("refund");
+        let restored = reserve(&store, "2026-07-30", "user", 1_000, 3_000);
+        assert!(restored.allowed);
+        assert_eq!(restored.used_ms, 3_000);
+
+        store
+            .refund_stt_audio_ms("user", "2026-07-30", 9_000)
+            .expect("refund");
+        assert_eq!(reserve(&store, "2026-07-30", "user", 1, 3_000).used_ms, 1);
+        assert_eq!(
+            reserve(&store, "2026-07-31", "user", 1, 3_000).used_ms,
+            1_001
+        );
+        assert!(store.refund_stt_audio_ms("user", "2026-07-30", -1).is_err());
+        assert!(store.refund_stt_audio_ms("user", "yesterday", 1).is_err());
     }
 
     #[test]

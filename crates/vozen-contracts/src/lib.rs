@@ -363,6 +363,22 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_descriptions_name_both_plans_within_discord_limits() {
+        let catalog = DiscordCommandCatalog::from_json(CURRENT_COMMANDS).expect("valid contract");
+        let paths: [&[&str]; 2] = [&[], &["start"]];
+        for path in paths {
+            let description = catalog
+                .resolve_command("transcribe", 1, path)
+                .expect("transcribe command")
+                .description
+                .as_deref()
+                .expect("description");
+            assert!(description.contains("Plus or Premium"), "{description}");
+            assert!(description.chars().count() <= 100, "{description}");
+        }
+    }
+
+    #[test]
     fn preserves_every_public_registration_field() {
         let catalog = DiscordCommandCatalog::from_json(CURRENT_COMMANDS).expect("valid contract");
         let source: serde_json::Value =

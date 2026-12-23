@@ -14,6 +14,10 @@ a unified catalog. Public-site new-checkout availability is a separate policy.
   the oldest saved links up to its limit, ordered by activation time and guild ID.
   Excess links are saved but not authorized. Independent benefits keep their own
   expiry and legacy financial aggregates are not reassigned to another subscription.
+- Stripe charges a renewal about an hour after the paid period ends. Paid access
+  therefore continues for up to 72 hours (`STRIPE_RENEWAL_GRACE_MS`) while the
+  subscription is `active`, `trialing` or `past_due`. The stored paid-through date
+  does not move. Canceled, unpaid, paused and owner-revoked plans get no extra time.
 - A completed schedule created by this flow can be released when confirming another
   change. An owned pending change can instead be removed explicitly with its own
   short-lived signed token. That releases only the schedule, not the subscription,
@@ -28,6 +32,19 @@ stored/provider ownership. Preview performs no subscription write. A five-minute
 signed token binds the current item, period, target Price, quote and identity;
 confirmation rechecks them. Stripe request idempotency is token-specific. On an
 uncertain network outcome, check billing for a pending payment before retrying.
+
+A lower tier needs two Stripe calls: create the schedule, then configure it. Both run
+to the end even when the browser disconnects, and a failed create or release is sent
+once more with the same key. If the release still fails, the log names the subscription
+and the schedule; release that schedule in Stripe. A process restart between the two
+calls also leaves an unconfigured schedule, which blocks further changes until it is
+released in Stripe by hand.
+
+`plans` leaves out subscriptions that have ended. When Stripe or the store does not
+answer and no other subscription was read, it returns 503 `billing_unavailable`, so
+an outage never looks like an account without a subscription. A subscription that
+cannot be changed is listed with a `reason`: `cancelling` (renewal already cancelled),
+`discount` or `other`.
 
 ## Data and rollback
 

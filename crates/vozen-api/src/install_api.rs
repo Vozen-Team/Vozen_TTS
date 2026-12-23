@@ -22,10 +22,11 @@ use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use vozen_store::SqliteStore;
+use vozen_store::{SqliteStore, StoreError};
 
 type HmacSha256 = Hmac<Sha256>;
-const STATE_TTL_MS: i64 = 10 * 60 * 1_000;
+// Signing in to Discord, 2FA and creating a server all happen before the callback.
+const STATE_TTL_MS: i64 = 30 * 60 * 1_000;
 const DISCORD_TOKEN_ENDPOINT: &str = "https://discord.com/api/v10/oauth2/token";
 const DISCORD_AUTHORIZE_ENDPOINT: &str = "https://discord.com/oauth2/authorize";
 const TTS_PERMISSIONS: &str = "326420745232";
@@ -87,10 +88,18 @@ struct InstallState {
     store: Arc<Mutex<SqliteStore>>,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     client: Client,
+    token_endpoint: &'static str,
     rate: Arc<Mutex<HashMap<String, RateState>>>,
 }
 
 pub fn install_router(config: InstallApiConfig) -> Result<Router, InstallApiConfigError> {
+    router_with_token_endpoint(config, DISCORD_TOKEN_ENDPOINT)
+}
+
+fn router_with_token_endpoint(
+    config: InstallApiConfig,
+    token_endpoint: &'static str,
+) -> Result<Router, InstallApiConfigError> {
     validate_config(&config)?;
     let client = Client::builder()
         .timeout(Duration::from_secs(8))
@@ -108,6 +117,7 @@ pub fn install_router(config: InstallApiConfig) -> Result<Router, InstallApiConf
             store: config.store,
             now: config.now,
             client,
+            token_endpoint,
             rate: Arc::new(Mutex::new(HashMap::new())),
         }))
 }
@@ -163,7 +173,7 @@ async fn start(
 ) -> Result<Response, InstallResponseError> {
     let now = (state.now)();
     if rate_limited(&state, client_ip(&headers), now) {
-        return Err(InstallResponseError::TooManyRequests("rate_limited"));
+        return Ok(redirect_outcome(&state.success_redirect, "busy"));
     }
     let source = install_source(query.source.as_deref())
         .ok_or(InstallResponseError::BadRequest("invalid_install_source"))?;
@@ -185,7 +195,7 @@ async fn start(
         .count_pending_install_oauth_states(now)
         .map_err(|_| InstallResponseError::Internal)?;
     if pending >= MAX_PENDING_STATES {
-        return Err(InstallResponseError::TooManyRequests("install_busy"));
+        return Ok(redirect_outcome(&state.success_redirect, "busy"));
     }
     store
         .register_install_oauth_state(&state_hash, now.saturating_add(STATE_TTL_MS))
@@ -231,21 +241,20 @@ async fn callback(
         parse_state(&payload).ok_or(InstallResponseError::BadRequest("invalid_state"))?;
     let now = (state.now)();
     if expires_at < now {
-        return Err(InstallResponseError::BadRequest("expired_state"));
+        return Ok(check_server(&state));
     }
     let state_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(state_token.as_bytes()));
-    let consumed = state
-        .store
-        .lock()
-        .map_err(|_| InstallResponseError::Internal)?
-        .consume_install_oauth_state(&state_hash, now)
-        .map_err(|_| InstallResponseError::Internal)?;
-    if !consumed {
-        return Err(InstallResponseError::BadRequest("state_replayed"));
+    let consumed = with_store(&state, |store| {
+        store.consume_install_oauth_state(&state_hash, now)
+    });
+    match consumed {
+        Ok(true) => {}
+        Ok(false) => return Ok(check_server(&state)),
+        Err(error) => return Ok(unconfirmed(&state, error)),
     }
     let exchange = state
         .client
-        .post(DISCORD_TOKEN_ENDPOINT)
+        .post(state.token_endpoint)
         .form(&[
             ("client_id", state.client_id.as_ref()),
             ("client_secret", state.client_secret.as_ref()),
@@ -254,32 +263,47 @@ async fn callback(
             ("redirect_uri", state.redirect_uri.as_ref()),
         ])
         .send()
-        .await
-        .map_err(|_| InstallResponseError::BadGateway)?;
+        .await;
+    let exchange = match exchange {
+        Ok(exchange) => exchange,
+        Err(error) => return Ok(unconfirmed(&state, error)),
+    };
     if !exchange.status().is_success() {
         return Ok(redirect_outcome(&state.success_redirect, "oauth_failed"));
     }
-    let body: serde_json::Value = exchange
-        .json()
-        .await
-        .map_err(|_| InstallResponseError::BadGateway)?;
-    let guild_id = verified_guild_id(&body);
-    if let Some(guild_id) = guild_id {
-        state
-            .store
-            .lock()
-            .map_err(|_| InstallResponseError::Internal)?
-            .set_guild_install_source(guild_id, source, now)
-            .map_err(|_| InstallResponseError::Internal)?;
+    let body: serde_json::Value = match exchange.json().await {
+        Ok(body) => body,
+        Err(error) => return Ok(unconfirmed(&state, error)),
+    };
+    let Some(guild_id) = verified_guild_id(&body) else {
+        return Ok(redirect_outcome(&state.success_redirect, "guild_missing"));
+    };
+    // The bot is in the server at this point, so a source that cannot be saved is only logged.
+    if let Err(error) = with_store(&state, |store| {
+        store.set_guild_install_source(guild_id, source, now)
+    }) {
+        eprintln!("[install] TTS install source not saved: {error}");
     }
-    Ok(redirect_outcome(
-        &state.success_redirect,
-        if guild_id.is_some() {
-            "installed"
-        } else {
-            "guild_missing"
-        },
-    ))
+    Ok(redirect_outcome(&state.success_redirect, "installed"))
+}
+
+fn with_store<T>(
+    state: &InstallState,
+    action: impl FnOnce(&SqliteStore) -> Result<T, StoreError>,
+) -> Result<T, String> {
+    let store = state.store.lock().map_err(|error| error.to_string())?;
+    action(&store).map_err(|error| error.to_string())
+}
+
+/// For an install whose result is unknown. Discord may already have added the bot when the person
+/// authorized, so the page asks them to look in their server before trying again.
+fn check_server(state: &InstallState) -> Response {
+    redirect_outcome(&state.success_redirect, "check_server")
+}
+
+fn unconfirmed(state: &InstallState, error: impl std::fmt::Display) -> Response {
+    eprintln!("[install] TTS install not confirmed: {error}");
+    check_server(state)
 }
 
 /// Same trusted-proxy rule as the other public routes: the reverse proxy appends the client
@@ -331,6 +355,8 @@ fn install_source(value: Option<&str>) -> Option<&'static str> {
         "tts-hero" => Some("tts-hero"),
         "tts-pricing" => Some("tts-pricing"),
         "commands" => Some("commands"),
+        "dashboard" => Some("dashboard"),
+        "retry" => Some("retry"),
         "topgg" => Some("topgg"),
         "discordbotlist" => Some("discordbotlist"),
         _ => None,
@@ -378,16 +404,12 @@ fn verified_guild_id(body: &serde_json::Value) -> Option<&str> {
 
 enum InstallResponseError {
     BadRequest(&'static str),
-    TooManyRequests(&'static str),
-    BadGateway,
     Internal,
 }
 impl IntoResponse for InstallResponseError {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             Self::BadRequest(code) => (StatusCode::BAD_REQUEST, code),
-            Self::TooManyRequests(code) => (StatusCode::TOO_MANY_REQUESTS, code),
-            Self::BadGateway => (StatusCode::BAD_GATEWAY, "discord_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         };
         (
@@ -449,8 +471,21 @@ mod tests {
         );
     }
 
-    fn test_router(store: Arc<Mutex<SqliteStore>>) -> Router {
-        install_router(InstallApiConfig {
+    #[test]
+    fn dashboard_and_retry_installs_have_their_own_source() {
+        for source in ["dashboard", "retry"] {
+            assert_eq!(install_source(Some(source)), Some(source));
+            assert_eq!(
+                parse_state(&format!("{source}|2000|nonce")),
+                Some((source, 2_000, "nonce"))
+            );
+        }
+        assert_eq!(install_source(None), Some("home"));
+        assert_eq!(install_source(Some("Dashboard")), None);
+    }
+
+    fn test_config(store: Arc<Mutex<SqliteStore>>) -> InstallApiConfig {
+        InstallApiConfig {
             client_id: "123".into(),
             client_secret: "secret".into(),
             redirect_uri: "https://api.vozen.org/api/install/tts/callback".into(),
@@ -458,8 +493,155 @@ mod tests {
             state_secret: "a-secret-with-at-least-thirty-two-chars".into(),
             store,
             now: Arc::new(|| 1_000),
-        })
+        }
+    }
+
+    fn test_router(store: Arc<Mutex<SqliteStore>>) -> Router {
+        install_router(test_config(store)).unwrap()
+    }
+
+    fn assert_outcome(response: &Response, installed: &str, outcome: &str) {
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{outcome}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("https://vozen.org/dashboard/?installed={installed}&install={outcome}")
+        );
+    }
+
+    /// A signed state as the start route makes it, with the row that allows it to be used once.
+    fn registered_state(store: &Mutex<SqliteStore>) -> String {
+        let token =
+            signed_state("home|2000|nonce", "a-secret-with-at-least-thirty-two-chars").unwrap();
+        store
+            .lock()
+            .unwrap()
+            .register_install_oauth_state(
+                &URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())),
+                2_000,
+            )
+            .unwrap();
+        token
+    }
+
+    fn callback_request(state: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::get(format!(
+            "/api/install/tts/callback?code=synthetic&state={state}"
+        ))
+        .body(axum::body::Body::empty())
         .unwrap()
+    }
+
+    fn lose_store_lock(store: &Arc<Mutex<SqliteStore>>) {
+        let store = store.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _held = store.lock().unwrap();
+            panic!("fixture: the store lock is lost");
+        })
+        .join();
+        assert!(poisoned.is_err());
+    }
+
+    async fn callback_with_discord_reply(
+        store: Arc<Mutex<SqliteStore>>,
+        reply: axum::routing::MethodRouter,
+    ) -> Response {
+        use tower::ServiceExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint: &'static str =
+            Box::leak(format!("http://{}/token", listener.local_addr().unwrap()).into_boxed_str());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/token", reply))
+                .await
+                .unwrap();
+        });
+        let token = registered_state(&store);
+        let response = router_with_token_endpoint(test_config(store), endpoint)
+            .unwrap()
+            .oneshot(callback_request(&token))
+            .await
+            .unwrap();
+        server.abort();
+        response
+    }
+
+    #[tokio::test]
+    async fn late_or_repeated_callbacks_return_to_the_result_page() {
+        use tower::ServiceExt;
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
+        let app = test_router(store.clone());
+
+        let expired =
+            signed_state("home|999|nonce", "a-secret-with-at-least-thirty-two-chars").unwrap();
+        let response = app
+            .clone()
+            .oneshot(callback_request(&expired))
+            .await
+            .unwrap();
+        assert_outcome(&response, "0", "check_server");
+
+        let used = registered_state(&store);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .consume_install_oauth_state(
+                    &URL_SAFE_NO_PAD.encode(Sha256::digest(used.as_bytes())),
+                    1_000,
+                )
+                .unwrap()
+        );
+        let response = app.clone().oneshot(callback_request(&used)).await.unwrap();
+        assert_outcome(&response, "0", "check_server");
+
+        lose_store_lock(&store);
+        let response = app.clone().oneshot(callback_request(&used)).await.unwrap();
+        assert_outcome(&response, "0", "check_server");
+
+        // A state that was never signed here is not a slow or repeated install.
+        let response = app.oneshot(callback_request("forged.state")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn callback_reports_what_the_code_exchange_proved() {
+        use axum::routing::post;
+        let open = || Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
+        let installed = || axum::Json(serde_json::json!({"guild":{"id":"123456789012345678"}}));
+
+        let response =
+            callback_with_discord_reply(open(), post(move || async move { installed() })).await;
+        assert_outcome(&response, "1", "installed");
+
+        // The source cannot be saved any more, but the bot is already in the server.
+        let store = open();
+        let lost = store.clone();
+        let reply = post(move || async move {
+            lose_store_lock(&lost);
+            installed()
+        });
+        let response = callback_with_discord_reply(store, reply).await;
+        assert_outcome(&response, "1", "installed");
+
+        let response =
+            callback_with_discord_reply(open(), post(|| async { "not the expected JSON" })).await;
+        assert_outcome(&response, "0", "check_server");
+    }
+
+    #[tokio::test]
+    async fn callback_without_a_discord_reply_asks_to_check_the_server() {
+        use tower::ServiceExt;
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed: &'static str =
+            Box::leak(format!("http://{}/token", listener.local_addr().unwrap()).into_boxed_str());
+        drop(listener);
+        let token = registered_state(&store);
+        let response = router_with_token_endpoint(test_config(store), closed)
+            .unwrap()
+            .oneshot(callback_request(&token))
+            .await
+            .unwrap();
+        assert_outcome(&response, "0", "check_server");
     }
 
     fn start_request(xff: &str) -> axum::http::Request<axum::body::Body> {
@@ -487,7 +669,7 @@ mod tests {
             .oneshot(start_request("203.0.113.7, 192.0.2.9"))
             .await
             .unwrap();
-        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_outcome(&blocked, "0", "busy");
         let other = app.oneshot(start_request("192.0.2.10")).await.unwrap();
         assert_eq!(other.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
@@ -514,7 +696,7 @@ mod tests {
         }
         let app = test_router(store.clone());
         let refused = app.oneshot(start_request("192.0.2.1")).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_outcome(&refused, "0", "busy");
         assert_eq!(
             store
                 .lock()

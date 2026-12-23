@@ -182,6 +182,6 @@ Línguas na v1: **PT, EN, ES, FR** (mecânica pronta para as ~24 latinas; o modo
 multilíngue-em-união fica como variante futura — ver §10, se existir).
 
 Ficheiros: `src/games/wordchain/core.ts` (motor puro), `dict.ts` (loader),
-`src/games/wordChain.ts` (jogo), `assets/wordlists/{lang}.txt` (dados,
+`src/games/wordChain.ts` (jogo), `crates/vozen-discord/assets/wordlists/{lang}.txt` (dados,
 `tools/build-wordlists.mjs`), i18n `game.wordChain.*`. Testes: `tests/wordchainCore.test.ts`,
 `tests/wordChain.test.ts`.

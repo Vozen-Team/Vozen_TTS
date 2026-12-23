@@ -68,6 +68,10 @@ impl ConfigBlockwordGatewaySink {
                 params.insert("word", word);
                 self.message("config.unblocked", command, &params)
             }
+            ConfigBlockwordOutcome::NotFound { word } => {
+                params.insert("word", word);
+                self.message("config.blockNotFound", command, &params)
+            }
             ConfigBlockwordOutcome::Limit => {
                 params.insert("max", "500".into());
                 self.message("config.blockLimit", command, &params)
@@ -153,5 +157,14 @@ mod tests {
             )
             .expect("response");
         assert!(content.contains("spam"));
+        let missing = sink
+            .response(
+                &command,
+                Ok(ConfigBlockwordOutcome::NotFound {
+                    word: "spam".into(),
+                }),
+            )
+            .expect("response");
+        assert!(missing.contains("not blocked: spam"), "{missing}");
     }
 }

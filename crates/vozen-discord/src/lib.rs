@@ -13,15 +13,16 @@ use std::{
         Arc, LazyLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serenity::{
     async_trait,
     client::{Client, Context, EventHandler},
     gateway::{ActivityData, ConnectionStage, ShardManager, ShardStageUpdateEvent},
+    http::{Http, HttpError},
     model::{
-        gateway::{GatewayIntents, Ready},
+        gateway::{GatewayIntents, Ready, ShardInfo},
         id::ChannelId,
         user::OnlineStatus,
     },
@@ -133,7 +134,6 @@ mod transcription_command;
 mod translate_message_command;
 mod translation_command;
 mod translation_preference_command;
-mod translation_reaction;
 mod uptime_command;
 mod utterance_collector;
 mod voice_data_cache;
@@ -147,6 +147,7 @@ mod voice_session;
 mod vote_command;
 mod vozen_says_driver;
 mod wav_ai_marker;
+mod word_chain_dictionary;
 mod word_chain_driver;
 mod wordle_driver;
 
@@ -273,12 +274,12 @@ pub use explicit_translation::{
 };
 pub use file_export_command::{TtsFileCommand, TtsFileCommandError, parse_tts_file_command};
 pub use file_export_service::{
-    MAX_TTS_FILE_CHARS, TtsFileExportInvocation, TtsFileExportOutcome, TtsFileExportService,
-    synthesize_prepared as synthesize_prepared_tts_file,
+    MAX_TTS_FILE_CHARS, PreparedTtsFile, TtsFileExportInvocation, TtsFileExportOutcome,
+    TtsFileExportService, synthesize_prepared as synthesize_prepared_tts_file,
 };
 pub use game_action::{
     GameSpeech, GameStanding, RenderedGameAction, RenderedGameSegment, RenderedTextPart,
-    render_game_action, render_game_finish,
+    render_game_action, render_game_channel_result, render_game_finish,
 };
 pub use game_catalog::{GAME_CATALOG, GameDefinition, game_by_id};
 pub use game_command::{
@@ -360,7 +361,9 @@ pub use randomizer::{
 };
 pub use redeem_command::{RedeemCommand, RedeemCommandError, parse_redeem_command};
 pub use reflexes_driver::{ReflexesDriver, ReflexesDriverAction, ReflexesGameDriver};
-pub use rejoin_service::{PlannedRejoinError, PlannedRejoinOutcome, PlannedRejoinService};
+pub use rejoin_service::{
+    PlannedRejoinError, PlannedRejoinOutcome, PlannedRejoinService, should_stay_in_empty_call,
+};
 pub use roulette_driver::{RouletteDriverAction, RouletteGameDriver};
 pub use server_stats_command::{
     ServerStatsCommand, ServerStatsCommandError, parse_server_stats_command,
@@ -408,7 +411,6 @@ pub use translation_preference_command::{
     TranslationPreferenceCommand, TranslationPreferenceCommandError,
     parse_translation_preference_command,
 };
-pub use translation_reaction::reaction_target_locale;
 pub use uptime_command::{UptimeCommand, UptimeCommandError, parse_uptime_command};
 pub use utterance_collector::{Utterance, UtteranceCollector};
 pub(crate) use voice_data_cache::VoiceDataCache;
@@ -442,10 +444,25 @@ pub use wordle_driver::{WordleDriver, WordleDriverAction, WordleGameDriver};
 /// their response deadline, content handling and error accounting.
 #[async_trait]
 pub trait GatewayEventSink: Send + Sync {
+    /// Identifies the sink in operational logs. It is a type name, so it never carries content.
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Runs after this process has received READY and published its transient bot identity.
     /// Implementations must treat it as an availability hook: a failure cannot prevent the
     /// gateway from accepting later events, and reconnects may deliver READY again.
     async fn on_ready(&self, _context: Context) -> Result<(), GatewayEventDispatchError> {
+        Ok(())
+    }
+
+    /// Runs on READY with the complete list of servers of that shard, before `on_ready`. A server
+    /// missing from it removed the bot while this process could not see the event.
+    async fn on_ready_guilds(
+        &self,
+        _shard: ShardInfo,
+        _guild_ids: &[String],
+    ) -> Result<(), GatewayEventDispatchError> {
         Ok(())
     }
 
@@ -483,16 +500,6 @@ pub trait GatewayEventSink: Send + Sync {
         message: serenity::model::channel::Message,
     ) -> Result<(), GatewayEventDispatchError>;
 
-    /// Runs when a user adds a reaction. Reaction-based slices must re-fetch the target message
-    /// and fail closed when its author/content cannot be verified.
-    async fn on_reaction_add(
-        &self,
-        _context: Context,
-        _reaction: serenity::model::channel::Reaction,
-    ) -> Result<(), GatewayEventDispatchError> {
-        Ok(())
-    }
-
     async fn on_interaction(
         &self,
         context: Context,
@@ -507,6 +514,16 @@ pub trait GatewayEventSink: Send + Sync {
         _context: Context,
         _old: Option<serenity::model::voice::VoiceState>,
         _new: serenity::model::voice::VoiceState,
+    ) -> Result<(), GatewayEventDispatchError> {
+        Ok(())
+    }
+
+    /// Runs when Discord reports that a role was deleted. This event is the only evidence that a
+    /// role is gone; a role missing from a snapshot is not.
+    async fn on_guild_role_delete(
+        &self,
+        _guild_id: &str,
+        _role_id: &str,
     ) -> Result<(), GatewayEventDispatchError> {
         Ok(())
     }
@@ -572,9 +589,54 @@ pub struct GatewayState {
     voice_bots: Arc<RwLock<BTreeMap<String, BTreeMap<String, bool>>>>,
     shard_stages: Arc<RwLock<BTreeMap<u64, ConnectionStage>>>,
     voice_drops_pending_reconnect: Arc<RwLock<BTreeSet<String>>>,
+    voice_joins: voice_session::VoiceJoins,
+    #[cfg(feature = "voice-driver")]
+    call_speakers: voice_receiver::CallSpeakers,
+    #[cfg(feature = "voice-driver")]
+    watched_calls: songbird_transport::WatchedCalls,
+    channel_names: Arc<RwLock<BTreeMap<String, GuildChannelNames>>>,
     /// HTTP is retained after READY only for low-frequency, authorized dashboard option lookups.
     /// It contains no message content or cached guild/member state.
     http: Arc<RwLock<Option<Arc<serenity::http::Http>>>>,
+}
+
+/// Channel names of one server, with what the @everyone role can see.
+struct GuildChannelNames {
+    everyone_can_view: bool,
+    channels: BTreeMap<String, GuildChannelName>,
+}
+
+struct GuildChannelName {
+    name: String,
+    /// What the channel decides for @everyone. `None` leaves it to the role itself.
+    everyone_override: Option<bool>,
+}
+
+impl GuildChannelName {
+    fn new(
+        guild_id: serenity::model::id::GuildId,
+        channel: &serenity::model::channel::GuildChannel,
+    ) -> Self {
+        let everyone =
+            serenity::model::channel::PermissionOverwriteType::Role(guild_id.everyone_role());
+        let everyone_override = channel
+            .permission_overwrites
+            .iter()
+            .find(|overwrite| overwrite.kind == everyone)
+            .and_then(|overwrite| {
+                if overwrite.allow.view_channel() {
+                    Some(true)
+                } else if overwrite.deny.view_channel() {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+        Self {
+            name: channel.name.clone(),
+            everyone_override,
+        }
+    }
 }
 
 fn effective_old_voice_channel_id(
@@ -663,6 +725,32 @@ impl GatewayState {
     pub fn bot_voice_channel_id(&self, guild_id: &str) -> Option<String> {
         let bot_user_id = self.bot_user_id.read().ok()?.clone()?;
         self.voice_channel_id(guild_id, &bot_user_id)
+    }
+
+    pub(crate) fn voice_joins(&self) -> &voice_session::VoiceJoins {
+        &self.voice_joins
+    }
+
+    /// Whether Vozen is joining a call in this guild, which includes replacing a lost connection.
+    pub fn is_joining_voice(&self, guild_id: &str) -> bool {
+        self.voice_joins.in_flight(guild_id)
+    }
+
+    #[cfg(feature = "voice-driver")]
+    pub(crate) fn call_speakers(&self) -> &voice_receiver::CallSpeakers {
+        &self.call_speakers
+    }
+
+    #[cfg(feature = "voice-driver")]
+    pub(crate) fn watched_calls(&self) -> &songbird_transport::WatchedCalls {
+        &self.watched_calls
+    }
+
+    /// Which member owns each audio stream (SSRC) of the guild's current call, as Discord has
+    /// announced since Vozen joined it.
+    #[cfg(feature = "voice-driver")]
+    pub fn known_speakers(&self, guild_id: &str) -> BTreeMap<u32, u64> {
+        self.call_speakers.snapshot(guild_id)
     }
 
     pub fn bot_voice_destination(&self, guild_id: &str) -> Option<VoiceDestination> {
@@ -769,6 +857,18 @@ impl GatewayState {
                     && !bot_flags.get(*user_id).copied().unwrap_or(false)
             })
             .count()
+    }
+
+    /// Name of a channel that everyone in the server can see. A private or unknown channel gives
+    /// `None`, so that a mention never says the name of a private channel in the call.
+    pub fn public_channel_name(&self, guild_id: &str, channel_id: &str) -> Option<String> {
+        let guilds = self.channel_names.read().ok()?;
+        let guild = guilds.get(guild_id)?;
+        let channel = guild.channels.get(channel_id)?;
+        channel
+            .everyone_override
+            .unwrap_or(guild.everyone_can_view)
+            .then(|| channel.name.clone())
     }
 
     /// Gives owner-only adapters access to Discord's authenticated HTTP client for a bounded,
@@ -913,6 +1013,58 @@ impl GatewayState {
         }
     }
 
+    fn replace_guild_channels<'a>(
+        &self,
+        guild_id: serenity::model::id::GuildId,
+        everyone_can_view: bool,
+        channels: impl IntoIterator<Item = &'a serenity::model::channel::GuildChannel>,
+    ) {
+        let names = GuildChannelNames {
+            everyone_can_view,
+            channels: channels
+                .into_iter()
+                .map(|channel| {
+                    (
+                        channel.id.get().to_string(),
+                        GuildChannelName::new(guild_id, channel),
+                    )
+                })
+                .collect(),
+        };
+        if let Ok(mut guilds) = self.channel_names.write() {
+            guilds.insert(guild_id.get().to_string(), names);
+        }
+    }
+
+    /// Ignores a server not received yet: without its @everyone role, a private channel could
+    /// look public.
+    fn update_guild_channel(&self, channel: &serenity::model::channel::GuildChannel) {
+        if let Ok(mut guilds) = self.channel_names.write()
+            && let Some(guild) = guilds.get_mut(&channel.guild_id.get().to_string())
+        {
+            guild.channels.insert(
+                channel.id.get().to_string(),
+                GuildChannelName::new(channel.guild_id, channel),
+            );
+        }
+    }
+
+    fn forget_guild_channel(&self, guild_id: &str, channel_id: &str) {
+        if let Ok(mut guilds) = self.channel_names.write()
+            && let Some(guild) = guilds.get_mut(guild_id)
+        {
+            guild.channels.remove(channel_id);
+        }
+    }
+
+    fn set_everyone_can_view(&self, guild_id: &str, everyone_can_view: bool) {
+        if let Ok(mut guilds) = self.channel_names.write()
+            && let Some(guild) = guilds.get_mut(guild_id)
+        {
+            guild.everyone_can_view = everyone_can_view;
+        }
+    }
+
     fn update_voice_state(&self, guild_id: &str, user_id: &str, channel_id: Option<String>) {
         self.update_voice_state_with_bot(guild_id, user_id, channel_id, false);
     }
@@ -931,6 +1083,15 @@ impl GatewayState {
                 self.update_voice_destination(guild_id, channel_id.as_deref());
             }
             let users = guilds.entry(guild_id.to_owned()).or_default();
+            // Stream numbers start over in another channel, also when a moderator moves Vozen.
+            #[cfg(feature = "voice-driver")]
+            if is_our_bot
+                && users
+                    .get(user_id)
+                    .is_some_and(|previous| Some(previous) != channel_id.as_ref())
+            {
+                self.call_speakers.clear(guild_id);
+            }
             match channel_id {
                 Some(channel_id) => {
                     if is_bot
@@ -994,6 +1155,9 @@ impl GatewayState {
         if let Ok(mut pending) = self.voice_drops_pending_reconnect.write() {
             pending.remove(guild_id);
         }
+        if let Ok(mut channel_names) = self.channel_names.write() {
+            channel_names.remove(guild_id);
+        }
     }
 }
 
@@ -1009,7 +1173,6 @@ pub fn vozen_gateway_intents() -> GatewayIntents {
     GatewayIntents::GUILDS
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::GUILD_MESSAGES
-        | GatewayIntents::GUILD_MESSAGE_REACTIONS
         | GatewayIntents::MESSAGE_CONTENT
 }
 
@@ -1120,10 +1283,22 @@ pub async fn run_discord_gateway_with_state_and_sink(
     event_sink: Option<Arc<dyn GatewayEventSink>>,
 ) -> Result<(), DiscordRuntimeError> {
     let watch_state = gateway_state.clone();
-    let mut client = Client::builder(config.token, vozen_gateway_intents())
-        // Registers the voice gateway/driver but never joins a call by itself. Join/rejoin
-        // policy remains behind a tested command handler in a later migration step.
-        .register_songbird()
+    wait_for_gateway_rest(
+        &Http::new(&config.token),
+        GATEWAY_START_RETRY,
+        GATEWAY_START_RETRY_MAX,
+    )
+    .await?;
+    // Registers the voice gateway/driver but never joins a call by itself. Join/rejoin
+    // policy remains behind a tested command handler in a later migration step.
+    let client = Client::builder(config.token, vozen_gateway_intents());
+    #[cfg(feature = "voice-driver")]
+    let client = client.register_songbird_from_config(songbird_transport::voice_driver_config(
+        songbird_transport::live_receive_enabled(),
+    ));
+    #[cfg(not(feature = "voice-driver"))]
+    let client = client.register_songbird();
+    let mut client = client
         .event_handler(VozenGatewayHandler {
             gateway_state,
             event_sink,
@@ -1148,6 +1323,51 @@ pub async fn run_discord_gateway_with_state_and_sink(
             .map_err(|error| DiscordRuntimeError::Serenity(Box::new(error)))?;
     }
     Ok(())
+}
+
+const GATEWAY_START_TIMEOUT: Duration = Duration::from_secs(15);
+const GATEWAY_START_RETRY: Duration = Duration::from_secs(10);
+const GATEWAY_START_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Shards cannot start before Discord's REST API answers. Waiting for it inside the process keeps
+/// the HTTP API up during a Discord outage and leaves the gateway watchdog for what comes after.
+async fn wait_for_gateway_rest(
+    http: &Http,
+    mut delay: Duration,
+    max_delay: Duration,
+) -> Result<(), DiscordRuntimeError> {
+    loop {
+        let status = match tokio::time::timeout(GATEWAY_START_TIMEOUT, http.get_bot_gateway()).await
+        {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(error)) if !gateway_rest_failure_is_transient(&error) => {
+                return Err(DiscordRuntimeError::Serenity(Box::new(error)));
+            }
+            Ok(Err(serenity::Error::Http(error))) => error.status_code(),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        eprintln!(
+            "[gateway] Discord API is not available ({}); trying again in {}s",
+            status.map_or_else(
+                || "no answer".to_owned(),
+                |status| format!("HTTP {}", status.as_u16())
+            ),
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+        delay = delay.saturating_mul(2).min(max_delay);
+    }
+}
+
+/// A rejected token or request stays fatal: only an operator can repair it.
+fn gateway_rest_failure_is_transient(error: &serenity::Error) -> bool {
+    let serenity::Error::Http(error) = error else {
+        return false;
+    };
+    match error.status_code() {
+        Some(status) => status.as_u16() == 429 || status.is_server_error(),
+        None => matches!(error, HttpError::Request(_)),
+    }
 }
 
 fn gateway_watch_enabled() -> bool {
@@ -1251,13 +1471,23 @@ impl EventHandler for VozenGatewayHandler {
         self.gateway_state.remember_http(context.http.clone());
         self.gateway_state
             .remember_bot_user(ready.user.id.get().to_string());
-        self.gateway_state
-            .replace_guilds(ready.guilds.iter().map(|guild| guild.id.get().to_string()));
+        let guild_ids: Vec<String> = ready
+            .guilds
+            .iter()
+            .map(|guild| guild.id.get().to_string())
+            .collect();
+        self.gateway_state.replace_guilds(guild_ids.iter().cloned());
         self.gateway_state.mark_ready();
         context.set_presence(
             Some(ActivityData::listening(self.presence_text.clone())),
             OnlineStatus::Online,
         );
+        if let Some(event_sink) = &self.event_sink
+            && let Some(shard) = ready.shard
+            && event_sink.on_ready_guilds(shard, &guild_ids).await.is_err()
+        {
+            log_event_sink_failure("ready_guilds");
+        }
         if let Some(event_sink) = &self.event_sink
             && event_sink.on_ready(context).await.is_err()
         {
@@ -1324,6 +1554,14 @@ impl EventHandler for VozenGatewayHandler {
                 joined_timestamp: guild.joined_at.unix_timestamp(),
             });
         self.gateway_state.replace_guild_voice_states(&guild);
+        self.gateway_state.replace_guild_channels(
+            guild.id,
+            guild
+                .roles
+                .get(&guild.id.everyone_role())
+                .is_some_and(|role| role.permissions.view_channel()),
+            guild.channels.values(),
+        );
         if let Some(event_sink) = &self.event_sink {
             let result = if should_deliver_guild_create_details(is_new, first_observation, is_ready)
             {
@@ -1355,6 +1593,69 @@ impl EventHandler for VozenGatewayHandler {
             && event_sink.on_guild_delete(&guild_id).await.is_err()
         {
             log_event_sink_failure("guild_delete");
+        }
+    }
+
+    async fn channel_create(
+        &self,
+        _context: Context,
+        channel: serenity::model::channel::GuildChannel,
+    ) {
+        self.gateway_state.update_guild_channel(&channel);
+    }
+
+    async fn channel_update(
+        &self,
+        _context: Context,
+        _old: Option<serenity::model::channel::GuildChannel>,
+        new: serenity::model::channel::GuildChannel,
+    ) {
+        self.gateway_state.update_guild_channel(&new);
+    }
+
+    async fn channel_delete(
+        &self,
+        _context: Context,
+        channel: serenity::model::channel::GuildChannel,
+        _messages: Option<Vec<serenity::model::channel::Message>>,
+    ) {
+        self.gateway_state.forget_guild_channel(
+            &channel.guild_id.get().to_string(),
+            &channel.id.get().to_string(),
+        );
+    }
+
+    async fn guild_role_update(
+        &self,
+        _context: Context,
+        _old: Option<serenity::model::guild::Role>,
+        new: serenity::model::guild::Role,
+    ) {
+        if new.id == new.guild_id.everyone_role() {
+            self.gateway_state.set_everyone_can_view(
+                &new.guild_id.get().to_string(),
+                new.permissions.view_channel(),
+            );
+        }
+    }
+
+    async fn guild_role_delete(
+        &self,
+        _context: Context,
+        guild_id: serenity::model::id::GuildId,
+        removed_role_id: serenity::model::id::RoleId,
+        _removed_role: Option<serenity::model::guild::Role>,
+    ) {
+        if let Some(event_sink) = &self.event_sink
+            && event_sink
+                .on_guild_role_delete(
+                    &guild_id.get().to_string(),
+                    &removed_role_id.get().to_string(),
+                )
+                .await
+                .is_err()
+        {
+            log_event_sink_failure("guild_role_delete");
         }
     }
 
@@ -1419,14 +1720,6 @@ impl EventHandler for VozenGatewayHandler {
         }
     }
 
-    async fn reaction_add(&self, context: Context, reaction: serenity::model::channel::Reaction) {
-        if let Some(event_sink) = &self.event_sink
-            && event_sink.on_reaction_add(context, reaction).await.is_err()
-        {
-            log_event_sink_failure("reaction_add");
-        }
-    }
-
     async fn interaction_create(
         &self,
         context: Context,
@@ -1457,16 +1750,168 @@ mod tests {
         assert!(should_mark_guild_departed(false));
     }
 
+    /// `allow` and `deny` are the channel's permission bits for @everyone; 1024 is View Channel.
+    fn guild_channel(
+        id: &str,
+        name: &str,
+        allow: &str,
+        deny: &str,
+    ) -> serenity::model::channel::GuildChannel {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "type": 0,
+            "guild_id": "1",
+            "name": name,
+            "permission_overwrites": [
+                { "id": "1", "type": 0, "allow": allow, "deny": deny },
+                { "id": "2", "type": 0, "allow": "1024", "deny": "0" },
+            ],
+        }))
+        .expect("Discord channel payload")
+    }
+
+    #[test]
+    fn private_channel_names_are_never_given_for_speech() {
+        let state = GatewayState::default();
+        let guild_id = serenity::model::id::GuildId::new(1);
+        let channels = [
+            guild_channel("10", "general", "0", "0"),
+            guild_channel("11", "staff", "0", "1024"),
+            guild_channel("12", "rules", "1024", "0"),
+        ];
+        let names =
+            || ["10", "11", "12", "13"].map(|channel| state.public_channel_name("1", channel));
+
+        state.replace_guild_channels(guild_id, true, &channels);
+        assert_eq!(
+            names(),
+            [
+                Some("general".to_owned()),
+                None,
+                Some("rules".to_owned()),
+                None
+            ]
+        );
+        assert_eq!(state.public_channel_name("2", "10"), None);
+
+        // The server takes View Channel from @everyone: only the channel that allows it stays.
+        state.set_everyone_can_view("1", false);
+        assert_eq!(names(), [None, None, Some("rules".to_owned()), None]);
+    }
+
+    #[test]
+    fn channel_names_follow_create_rename_permission_and_delete_events() {
+        let state = GatewayState::default();
+        let guild_id = serenity::model::id::GuildId::new(1);
+        let name = || state.public_channel_name("1", "10");
+
+        state.update_guild_channel(&guild_channel("10", "early", "1024", "0"));
+        assert_eq!(name(), None);
+
+        state.replace_guild_channels(guild_id, true, &[]);
+        state.update_guild_channel(&guild_channel("10", "general", "0", "0"));
+        assert_eq!(name().as_deref(), Some("general"));
+        state.update_guild_channel(&guild_channel("10", "lounge", "0", "0"));
+        assert_eq!(name().as_deref(), Some("lounge"));
+        state.update_guild_channel(&guild_channel("10", "lounge", "0", "1024"));
+        assert_eq!(name(), None);
+
+        state.update_guild_channel(&guild_channel("10", "lounge", "0", "0"));
+        state.forget_guild_channel("1", "10");
+        assert_eq!(name(), None);
+
+        state.update_guild_channel(&guild_channel("10", "lounge", "0", "0"));
+        state.forget_guild("1");
+        assert_eq!(name(), None);
+    }
+
     #[test]
     fn asks_for_exactly_the_existing_intent_set() {
         let expected = GatewayIntents::GUILDS
             | GatewayIntents::GUILD_VOICE_STATES
             | GatewayIntents::GUILD_MESSAGES
-            | GatewayIntents::GUILD_MESSAGE_REACTIONS
             | GatewayIntents::MESSAGE_CONTENT;
         assert_eq!(vozen_gateway_intents(), expected);
         assert!(!vozen_gateway_intents().contains(GatewayIntents::GUILD_MEMBERS));
         assert!(!vozen_gateway_intents().contains(GatewayIntents::GUILD_PRESENCES));
+    }
+
+    /// Serves the gateway lookup once per status. An empty status hangs up without an answer.
+    async fn gateway_rest(
+        statuses: &'static [&'static str],
+    ) -> (Http, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = serenity::http::HttpBuilder::new("synthetic-test-token")
+            .proxy(format!("http://{}", listener.local_addr().unwrap()))
+            .ratelimiter_disabled(true)
+            .build();
+        let server = tokio::spawn(async move {
+            for status in statuses {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /api/v10/gateway/bot "));
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if status.is_empty() {
+                    continue;
+                }
+                let body = r#"{"url":"wss://gateway.discord.gg","shards":1,"session_start_limit":{"total":1000,"remaining":999,"reset_after":0,"max_concurrency":1},"code":0,"message":"QA fixture"}"#;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (http, server)
+    }
+
+    #[tokio::test]
+    async fn gateway_start_retries_transient_rest_failures() {
+        let (http, server) = gateway_rest(&[
+            "",
+            "503 Service Unavailable",
+            "429 Too Many Requests",
+            "200 OK",
+        ])
+        .await;
+        let waited =
+            wait_for_gateway_rest(&http, Duration::from_millis(1), Duration::from_millis(2));
+        tokio::time::timeout(Duration::from_secs(5), waited)
+            .await
+            .expect("the fourth answer ends the wait")
+            .expect("temporary failures are not fatal");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_start_keeps_unauthorized_fatal() {
+        const REFUSALS: [&[&str]; 2] = [&["401 Unauthorized"], &["403 Forbidden"]];
+        for statuses in REFUSALS {
+            let (http, server) = gateway_rest(statuses).await;
+            let waited =
+                wait_for_gateway_rest(&http, Duration::from_millis(1), Duration::from_millis(2));
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), waited)
+                    .await
+                    .expect("a refused token must not be retried"),
+                Err(DiscordRuntimeError::Serenity(_))
+            ));
+            server.await.unwrap();
+        }
     }
 
     #[test]

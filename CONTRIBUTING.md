@@ -41,6 +41,8 @@ second bot process beside that container.
 - `crates/vozen-store`: SQLite schema, migrations, privacy and entitlements.
 - `crates/vozen-tts`: Piper, Google, Kokoro and neural provider adapters.
 - `crates/vozen-api`: dashboard, OAuth, Premium/Stripe, admin and Top.gg HTTP routes.
+- `crates/vozen-entitlementd`: separate service that tells the other Vozen products which plan
+  a user or server has, from the same store.
 - `contracts/`: committed compatibility contracts checked before build/deploy.
 - `site-tests/`: static-site acceptance tests.
 

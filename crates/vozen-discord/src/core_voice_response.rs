@@ -57,6 +57,7 @@ pub enum CoreVoiceResponse {
     ShutUpNotInVoice,
     ShutUpNothingPlaying,
     Silenced,
+    ControlNeedsCall,
     NotInSameVoice,
     Blocked,
     NothingToRead,
@@ -103,6 +104,7 @@ impl CoreVoiceResponse {
             Self::ShutUpNotInVoice => "shutup.notInVoice",
             Self::ShutUpNothingPlaying => "shutup.nothing",
             Self::Silenced => "shutup.done",
+            Self::ControlNeedsCall => "queue.joinCall",
             Self::NotInSameVoice => "tts.notInVoice",
             Self::Blocked => "tts.blocked",
             Self::NothingToRead => "tts.nothingAfterClean",
@@ -264,6 +266,7 @@ pub fn core_voice_response(outcome: CoreVoiceOutcome) -> CoreVoiceResponse {
         | CoreVoiceOutcome::Silenced(CorePlaybackControlOutcome::PlaybackFailed) => {
             CoreVoiceResponse::PlaybackFailed
         }
+        CoreVoiceOutcome::ControlRefused => CoreVoiceResponse::ControlNeedsCall,
         CoreVoiceOutcome::Tts(CoreTtsOutcome::NotInSameVoice) => CoreVoiceResponse::NotInSameVoice,
         CoreVoiceOutcome::Tts(CoreTtsOutcome::Blocked)
         | CoreVoiceOutcome::Tts(CoreTtsOutcome::FullyBlocked) => CoreVoiceResponse::Blocked,
@@ -380,6 +383,11 @@ mod tests {
         assert_eq!(
             CoreVoiceResponse::ShutUpNotInVoice.catalog_key(),
             Some("shutup.notInVoice")
+        );
+        // Vozen is in a call here, so the reply must not say that it is not.
+        assert_eq!(
+            core_voice_response(CoreVoiceOutcome::ControlRefused).catalog_key(),
+            Some("queue.joinCall")
         );
         assert_eq!(CoreVoiceResponse::NotPromoted.catalog_key(), None);
     }

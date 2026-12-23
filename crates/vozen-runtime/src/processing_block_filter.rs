@@ -2,8 +2,8 @@
 //!
 //! The block list lives in SQLite (`SqliteStore::erase_and_block_user`, owner-only
 //! `POST /api/admin/privacy/block`). This filter sits in front of every promoted gateway slice, so
-//! a blocked account's messages, reactions, slash commands, buttons and modals never reach a
-//! feature, and nobody can run a message command (Speak, Translate, Transcribe) on its messages.
+//! a blocked account's messages, slash commands, buttons and modals never reach a feature, and
+//! nobody can run a message command (Speak, Translate, Transcribe) on its messages.
 //! Voice-state and lifecycle events pass through unchanged: they keep the call map correct and
 //! carry no content; the greeting and live transcription check the block themselves.
 //!
@@ -123,6 +123,14 @@ impl GatewayEventSink for ProcessingBlockGatewayFilter {
         self.inner.on_ready(context).await
     }
 
+    async fn on_ready_guilds(
+        &self,
+        shard: serenity::model::gateway::ShardInfo,
+        guild_ids: &[String],
+    ) -> Result<(), GatewayEventDispatchError> {
+        self.inner.on_ready_guilds(shard, guild_ids).await
+    }
+
     async fn on_entitlement_change(
         &self,
         context: Context,
@@ -153,18 +161,6 @@ impl GatewayEventSink for ProcessingBlockGatewayFilter {
         self.inner.on_message(context, message).await
     }
 
-    async fn on_reaction_add(
-        &self,
-        context: Context,
-        reaction: serenity::model::channel::Reaction,
-    ) -> Result<(), GatewayEventDispatchError> {
-        let reactor = reaction.user_id.into_iter().collect::<Vec<_>>();
-        if self.any_blocked(&reactor) {
-            return Ok(());
-        }
-        self.inner.on_reaction_add(context, reaction).await
-    }
-
     async fn on_interaction(
         &self,
         context: Context,
@@ -183,6 +179,14 @@ impl GatewayEventSink for ProcessingBlockGatewayFilter {
         new: serenity::model::voice::VoiceState,
     ) -> Result<(), GatewayEventDispatchError> {
         self.inner.on_voice_state_update(context, old, new).await
+    }
+
+    async fn on_guild_role_delete(
+        &self,
+        guild_id: &str,
+        role_id: &str,
+    ) -> Result<(), GatewayEventDispatchError> {
+        self.inner.on_guild_role_delete(guild_id, role_id).await
     }
 
     async fn on_guild_delete(&self, guild_id: &str) -> Result<(), GatewayEventDispatchError> {

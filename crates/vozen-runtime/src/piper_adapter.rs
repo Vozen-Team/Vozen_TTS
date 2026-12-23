@@ -107,7 +107,10 @@ where
             .record_synth_latency_ms(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         if let Err(error) = &result {
             self.metrics.record_synth_error();
-            eprintln!("[tts:piper] synthesis failed: {error}");
+            eprintln!(
+                "[tts:piper] synthesis failed model={:?}: {error}",
+                request.model
+            );
         }
         result.map_err(|_| CommandSynthesisError)
     }
@@ -144,7 +147,7 @@ mod tests {
             _speed: f64,
         ) -> Result<(), TtsError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(TtsError::ProcessFailed)
+            Err(TtsError::ProcessFailed(None))
         }
     }
 
@@ -160,6 +163,7 @@ mod tests {
             single_voice: None,
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         }
     }
 
