@@ -72,6 +72,7 @@ jobs:
           (( size > 0 && size <= 2 * 1024 * 1024 * 1024 ))
           echo "ARCHIVE_SHA256=$digest" >> "$GITHUB_ENV"
       - name: Transfer artifact as the unprivileged Vozen account
+        id: upload
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -110,7 +111,8 @@ jobs:
             -o UserKnownHostsFile="$RUNNER_TEMP/vozen-ssh/known_hosts" -o ConnectTimeout=15 \
             vozen@146.59.147.110 'deploy' \
             < "$RUNNER_TEMP/vozen-ssh/request.json"
-      - name: Remove only the successfully deployed incoming archive
+      - name: Remove the incoming archive after every upload attempt
+        if: always() && steps.upload.outcome != 'skipped'
         shell: bash
         run: |
           set -euo pipefail

@@ -192,7 +192,7 @@ class DeploymentRetentionHookTests(unittest.TestCase):
                 patch.object(broker, "get_json", return_value={}),
                 patch.object(broker, "live", return_value={"Image": current}),
                 patch.object(broker.shutil, "disk_usage", return_value=types.SimpleNamespace(free=50 * 1024**3)),
-                patch.object(broker, "copy_artifact"),
+                patch.object(broker, "copy_artifact"), patch.object(broker, "discard_incoming"),
                 patch.object(broker, "load_validator", return_value=lambda *a: 1024**3),
                 patch.object(broker, "docker"),
                 patch.object(broker, "inspect_image", return_value={"Id": candidate, "Os": "linux", "Architecture": "amd64", "Config": {"Labels": {"org.opencontainers.image.revision": request["sha"]}}}),

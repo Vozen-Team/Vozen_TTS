@@ -3,7 +3,20 @@ services:
     image: ${VOZEN_BROKER_IMAGE:?broker image required}
     container_name: vozen-rust-prod-vozen-1
     user: '1000:1000'
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2.0
+    pids_limit: 256
     restart: 'no'
+    # Full logs go to journald through vozen-encrypted-runtime.service (30-day retention).
+    # This local copy is only for the deploy health check, capped by size.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '2'
     security_opt:
       - no-new-privileges:true
     env_file:
@@ -28,12 +41,13 @@ services:
       RUST_NEURAL_CACHE_DIR: /data/audio-cache/rust-neural
       RUST_GCLOUD_CACHE_DIR: /data/audio-cache/rust-gcloud
       RUST_KOKORO_CACHE_DIR: /data/audio-cache/rust-kokoro
-      KOKORO_CMD: /app/tools/kokoro-venv/bin/python /app/tools/kokoro_server.py
-      KOKORO_LANGS: en,es,fr,hi,it,pt,ja
+      KOKORO_CMD: /usr/bin/env TMPDIR=/run/vozen-kokoro-native /app/tools/kokoro-venv/bin/python /app/tools/kokoro_server.py
+      KOKORO_LANGS: en,es,fr,hi,it,pt,ja,zh
       RUST_COMMANDS_STATE_PATH: /data/commands-state-rust.json
       PUBLIC_STATUS_ENABLED: 'true'
     tmpfs:
       - /tmp:mode=1777
+      - /run/vozen-kokoro-native:rw,exec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=8m
     volumes:
       - /srv/vozen-secure/data:/data
       - /var/lib/vozen-deploy-broker/models:/models:ro
