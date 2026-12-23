@@ -46,6 +46,27 @@ an outage never looks like an account without a subscription. A subscription tha
 cannot be changed is listed with a `reason`: `cancelling` (renewal already cancelled),
 `discount` or `other`.
 
+## Consent to start the plan now
+
+The site shows one unticked box above the payment: the buyer asks for the plan to start now
+and understands that using it ends the 14-day right to cancel and get the money back. Both
+checkout requests, `/api/billing/checkout` and `/api/billing/checkout/elements`, then send
+`"start_consent": {"accepted": true, "version": "2026-12-23"}`. Vozen keeps it as metadata on
+the Checkout Session and on the subscription, where it is the evidence in a dispute:
+
+- `start_consent`: `accepted`
+- `start_consent_version`: the wording that was shown. A new wording needs a new version in
+  `START_CONSENT_VERSION` and on the site.
+- `start_consent_at`: when the request arrived, by the server's clock, in UTC.
+
+A consent that is not accepted or has another version gets 400 `start consent required`. A
+request without the field goes on, so the API can be released before the site, until
+`STRIPE_START_CONSENT_REQUIRED=true` refuses it too. Set it once the site with the box is
+live, and unset it before going back to a site without the box. Plan changes on an existing
+subscription do not ask for it.
+
+Stripe does not show metadata to the buyer.
+
 ## Refunds and lost disputes
 
 - A full refund of a payment for the current period ends the plan at once and cancels

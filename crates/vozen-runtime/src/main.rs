@@ -2052,9 +2052,12 @@ fn core_voice_event_sink(
     Ok(None)
 }
 
-/// Installed Piper models that are never offered. Node already excluded the Portuguese one from
-/// selection and detection. The Chinese one needs a phonemizer that the image does not have.
-const UNUSABLE_PIPER_MODELS: &[&str] = &["pt_PT-tugao-medium", "zh_CN-chaowen-medium"];
+/// Installed Piper models that are never offered. The Chinese one needs a phonemizer that the image
+/// does not have.
+const UNUSABLE_PIPER_MODELS: &[&str] = &["zh_CN-chaowen-medium"];
+
+/// The voice from Portugal. Google reads all Portuguese with a Brazilian accent.
+const PORTUGAL_PIPER_MODEL: &str = "pt_PT-tugao-medium";
 
 /// Saved choices of the unusable Chinese model were moved to this voice, so it has to exist
 /// wherever Google is the default route, even beside another Chinese model.
@@ -2102,6 +2105,25 @@ fn selectable_voice_models(models_dir: &Path) -> Result<Vec<String>, RuntimeErro
         discover_piper_models(models_dir)?,
         default_engine,
     ))
+}
+
+/// Moves the saved choices of Portugal to its voice once that is installed. A failure does not stop
+/// the start: speech reads them with this voice anyway, only the menus would not show it.
+fn move_portugal_choices(
+    store: &Mutex<SqliteStore>,
+    models_dir: &Path,
+) -> Result<(), RuntimeError> {
+    let installed = discover_piper_models(models_dir)
+        .is_ok_and(|models| models.iter().any(|model| model == PORTUGAL_PIPER_MODEL));
+    if installed
+        && let Err(error) = store
+            .lock()
+            .map_err(|_| RuntimeError::StoreLock)?
+            .move_portugal_choices_to_piper()
+    {
+        eprintln!("[tts:piper] saved choices were not moved to {PORTUGAL_PIPER_MODEL}: {error}");
+    }
+    Ok(())
 }
 
 fn with_chinese_google_voice(
@@ -2690,6 +2712,8 @@ async fn run() -> Result<(), RuntimeError> {
             .map_err(|_| RuntimeError::StoreLock)?
             .configure_postgres_replica_outbox(false)?;
     }
+    let models_dir = nonempty_env("MODELS_DIR").unwrap_or_else(|| "./models".to_owned());
+    move_portugal_choices(&store, Path::new(&models_dir))?;
     run_startup_data_hygiene(&config.database_path);
     start_audio_cache_retention(audio_cache_directories(&config))
         .await
@@ -3415,6 +3439,9 @@ fn build_http_router(
                 // Pausing new charges must leave renewal webhooks and existing billing intact.
                 purchases_enabled: premium_http_enabled(
                     env::var("RUST_NEW_PAYMENTS_ENABLED").ok().as_deref(),
+                ),
+                start_consent_required: premium_http_enabled(
+                    env::var("STRIPE_START_CONSENT_REQUIRED").ok().as_deref(),
                 ),
                 secret_key,
                 publishable_key,
@@ -4327,9 +4354,53 @@ mod tests {
 
         assert_eq!(
             discover_piper_models(&models).expect("usable models"),
-            ["en_US-amy-medium"]
+            ["en_US-amy-medium", "pt_PT-tugao-medium"]
         );
         fs::remove_dir_all(models).expect("cleanup");
+    }
+
+    #[test]
+    fn portugal_changes_from_google_to_its_own_voice_only_once_that_is_installed() {
+        let models = env::temp_dir().join(format!("vozen-portugal-voice-{}", std::process::id()));
+        fs::create_dir_all(&models).expect("models directory");
+        let install = |file: &str| fs::write(models.join(file), b"model").expect("model file");
+        let store = Mutex::new(SqliteStore::open_in_memory().expect("store"));
+        store
+            .lock()
+            .expect("store")
+            .update_guild_config(
+                "guild",
+                vozen_store::GuildConfigPatch {
+                    default_voice: Some("pt_PT-google-medium".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("config");
+        let start = || {
+            move_portugal_choices(&store, &models).expect("start");
+            let store = store.lock().expect("store");
+            store.guild_config("guild").expect("config").default_voice
+        };
+        let offered = || {
+            available_models_for_default_provider(
+                discover_piper_models(&models).expect("models"),
+                SynthesisEngine::Default,
+            )
+            .into_iter()
+            .filter(|model| model.starts_with("pt_PT-"))
+            .collect::<Vec<_>>()
+        };
+
+        install("en_US-amy-medium.onnx");
+        install("en_US-amy-medium.onnx.json");
+        install("pt_PT-tugao-medium.onnx");
+        assert_eq!(start(), "pt_PT-google-medium");
+        assert_eq!(offered(), ["pt_PT-google-medium"]);
+
+        install("pt_PT-tugao-medium.onnx.json");
+        assert_eq!(start(), PORTUGAL_PIPER_MODEL);
+        assert_eq!(offered(), [PORTUGAL_PIPER_MODEL]);
+        fs::remove_dir_all(&models).expect("cleanup");
     }
 
     #[test]

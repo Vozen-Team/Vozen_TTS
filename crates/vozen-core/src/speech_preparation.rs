@@ -163,11 +163,26 @@ fn preferred_model(
     configured
         .into_iter()
         .flatten()
-        .find(|model| available_models.iter().any(|available| available == *model))
+        .find_map(|model| offered_model(model, available_models))
         .map(str::to_owned)
         .or_else(|| available_models.first().cloned())
         .or_else(|| configured.into_iter().flatten().next().map(str::to_owned))
         .unwrap_or_else(|| "en_US-amy-medium".to_owned())
+}
+
+/// The model itself or, when it is not offered any more, another voice of its locale: whoever chose
+/// a voice from Portugal must not be read in the default language of the server.
+fn offered_model<'a>(model: &str, available_models: &'a [String]) -> Option<&'a str> {
+    let locale = model.split('-').next();
+    available_models
+        .iter()
+        .find(|available| *available == model)
+        .or_else(|| {
+            available_models
+                .iter()
+                .find(|available| available.split('-').next() == locale)
+        })
+        .map(String::as_str)
 }
 
 fn preferred_engine(input: &SpeechPreparationInput<'_>) -> SynthesisEngine {
@@ -333,6 +348,14 @@ const PT: Phrases = Phrases {
     spoiler: "spoiler",
     code: "código",
 };
+/// The words of Portugal where they are not the Brazilian ones.
+const PT_PT: Phrases = Phrases {
+    file: "um ficheiro",
+    archive: "um ficheiro comprimido",
+    multiple: "vários ficheiros",
+    sticker: "um autocolante",
+    ..PT
+};
 const ES: Phrases = Phrases {
     said: "dijo",
     someone: "alguien",
@@ -448,6 +471,7 @@ const RU: Phrases = Phrases {
 
 fn phrases_for_model(model: &str) -> &'static Phrases {
     match model.split_once('_').map(|(language, _)| language) {
+        Some("pt") if model.starts_with("pt_PT-") => &PT_PT,
         Some("pt") => &PT,
         Some("es") => &ES,
         Some("fr") => &FR,
@@ -545,6 +569,68 @@ mod tests {
         assert_eq!(prepared.request.speed, 1.25);
         assert_eq!(prepared.request.engine, SynthesisEngine::Kokoro);
         assert_eq!(prepared.spoken, "não você");
+    }
+
+    #[test]
+    fn a_saved_voice_that_is_not_offered_keeps_its_locale() {
+        let available = [
+            "de_DE-thorsten-medium",
+            "en_US-amy-medium",
+            "pt_BR-faber-medium",
+            "pt_PT-tugao-medium",
+        ]
+        .map(str::to_owned);
+        for (user, guild, expected) in [
+            (Some("pt_PT-google-medium"), None, "pt_PT-tugao-medium"),
+            (
+                Some("pt_PT-google-medium"),
+                Some("de_DE-thorsten-medium"),
+                "pt_PT-tugao-medium",
+            ),
+            (None, Some("pt_PT-google-medium"), "pt_PT-tugao-medium"),
+            (Some("pt_BR-faber-medium"), None, "pt_BR-faber-medium"),
+            (Some("es_ES-google-medium"), None, "en_US-amy-medium"),
+        ] {
+            assert_eq!(
+                body_model(user, guild, "en_US-amy-medium", &available, false, None),
+                expected,
+                "{user:?} {guild:?}"
+            );
+        }
+        // Once its file is removed, whoever has the voice from Portugal goes back to Google.
+        assert_eq!(
+            body_model(
+                Some("pt_PT-tugao-medium"),
+                None,
+                "en_US-amy-medium",
+                &models(),
+                false,
+                None,
+            ),
+            "pt_PT-google-medium"
+        );
+    }
+
+    #[test]
+    fn a_voice_from_portugal_uses_the_words_of_portugal() {
+        for (model, expected) in [
+            (
+                "pt_PT-tugao-medium",
+                ["um ficheiro", "vários ficheiros", "um autocolante"],
+            ),
+            (
+                "pt_BR-faber-medium",
+                ["um arquivo", "vários arquivos", "uma figurinha"],
+            ),
+        ] {
+            let phrases = phrases_for_model(model);
+            assert_eq!(
+                [phrases.file, phrases.multiple, phrases.sticker],
+                expected,
+                "{model}"
+            );
+            assert_eq!(phrases.said, "disse", "{model}");
+        }
     }
 
     #[test]

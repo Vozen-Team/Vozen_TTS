@@ -38,6 +38,9 @@ mod plan_changes;
 type HmacSha256 = Hmac<Sha256>;
 
 const STRIPE_API: &str = "https://api.stripe.com/v1";
+/// Which wording of the "start my plan now" box the site shows. A new wording gets a new date here
+/// and on the site.
+const START_CONSENT_VERSION: &str = "2026-12-23";
 // Pin the contract used by the server. Stripe's account default moved to this version, where
 // `ui_mode=embedded` was removed in favour of `embedded_page`.
 const STRIPE_API_VERSION: &str = "2026-06-24.dahlia";
@@ -129,6 +132,8 @@ impl StripePriceIds {
 pub struct StripeApiConfig {
     pub origin: String,
     pub purchases_enabled: bool,
+    /// Refuse a checkout that does not say the buyer ticked the "start my plan now" box.
+    pub start_consent_required: bool,
     pub secret_key: String,
     pub publishable_key: String,
     pub webhook_secret: String,
@@ -164,6 +169,7 @@ impl std::error::Error for StripeApiConfigError {}
 struct StripeState {
     origin: HeaderValue,
     purchases_enabled: bool,
+    start_consent_required: bool,
     secret_key: Arc<str>,
     publishable_key: Arc<str>,
     webhook_secret: Arc<str>,
@@ -556,6 +562,7 @@ fn build_stripe_router(
     let state = StripeState {
         origin,
         purchases_enabled: config.purchases_enabled,
+        start_consent_required: config.start_consent_required,
         secret_key: Arc::from(config.secret_key),
         publishable_key: Arc::from(config.publishable_key),
         webhook_secret: Arc::from(config.webhook_secret),
@@ -597,6 +604,18 @@ struct CheckoutInput {
     plan: String,
     interval: String,
     locale: Option<String>,
+    /// `{"accepted": true, "version": "..."}` once the buyer has ticked the box. Kept as raw JSON
+    /// so that any other shape, `null` included, is refused as a missing consent.
+    #[serde(default, deserialize_with = "present_value")]
+    start_consent: Option<Value>,
+}
+
+/// Keeps a field that is `null` apart from one that is absent.
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// The language of the Stripe form for a site language. The site's Chinese is Traditional. With an
@@ -621,6 +640,44 @@ fn stripe_locale(site_locale: &str) -> Option<&'static str> {
 fn locale_field(input: &CheckoutInput) -> Option<(&'static str, String)> {
     let locale = stripe_locale(input.locale.as_deref()?)?;
     Some(("locale", locale.to_owned()))
+}
+
+/// Keeps on the Checkout Session and on the subscription that the buyer asked for the plan to start
+/// now. The time is the server's, never the browser's. `None` refuses the checkout: the box was not
+/// ticked, its wording is another one, or it is required and the request does not mention it.
+fn start_consent_fields(
+    state: &StripeState,
+    input: &CheckoutInput,
+) -> Option<Vec<(&'static str, String)>> {
+    let Some(consent) = &input.start_consent else {
+        return (!state.start_consent_required).then(Vec::new);
+    };
+    if consent.get("accepted").and_then(Value::as_bool) != Some(true)
+        || consent.get("version").and_then(Value::as_str) != Some(START_CONSENT_VERSION)
+    {
+        return None;
+    }
+    let at = time::OffsetDateTime::from_unix_timestamp((state.now)() / 1000)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()?;
+    Some(vec![
+        ("metadata[start_consent]", "accepted".to_owned()),
+        (
+            "metadata[start_consent_version]",
+            START_CONSENT_VERSION.to_owned(),
+        ),
+        ("metadata[start_consent_at]", at.clone()),
+        (
+            "subscription_data[metadata][start_consent]",
+            "accepted".to_owned(),
+        ),
+        (
+            "subscription_data[metadata][start_consent_version]",
+            START_CONSENT_VERSION.to_owned(),
+        ),
+        ("subscription_data[metadata][start_consent_at]", at),
+    ])
 }
 
 /// Plans of which a user can have only one. Premium for 2 servers (`premium`) and for 5 (`max`)
@@ -819,6 +876,9 @@ async fn checkout(
     let Some((price, seats)) = state.prices.get(&input.plan, &input.interval) else {
         return cors(StatusCode::BAD_REQUEST, "unsupported plan", &state);
     };
+    let Some(start_consent) = start_consent_fields(&state, &input) else {
+        return cors(StatusCode::BAD_REQUEST, "start consent required", &state);
+    };
     let (success_url, cancel_url) =
         hosted_return_urls(state.origin.to_str().unwrap_or("https://vozen.org"));
     let mut form = vec![
@@ -843,6 +903,7 @@ async fn checkout(
         ("cancel_url", cancel_url),
         ("allow_promotion_codes", "true".to_owned()),
     ];
+    form.extend(start_consent);
     form.extend(locale_field(&input));
     let session = match open_checkout(&state, &user.id, &input.plan, form).await {
         Ok(session) => session,
@@ -892,6 +953,9 @@ async fn checkout_elements(
     let Some((price, seats)) = state.prices.get(&input.plan, &input.interval) else {
         return cors(StatusCode::BAD_REQUEST, "unsupported plan", &state);
     };
+    let Some(start_consent) = start_consent_fields(&state, &input) else {
+        return cors(StatusCode::BAD_REQUEST, "start consent required", &state);
+    };
     let mut form = vec![
         ("mode", "subscription".to_owned()),
         ("line_items[0][price]", price.to_owned()),
@@ -913,6 +977,7 @@ async fn checkout_elements(
         ("redirect_on_completion", "never".to_owned()),
         ("allow_promotion_codes", "true".to_owned()),
     ];
+    form.extend(start_consent);
     form.extend(locale_field(&input));
     let session = match open_checkout(&state, &user.id, &input.plan, form).await {
         Ok(session) => session,
@@ -1997,6 +2062,7 @@ mod tests {
         StripeState {
             origin: HeaderValue::from_static("https://bot.example.com"),
             purchases_enabled: true,
+            start_consent_required: false,
             secret_key: Arc::from("sk_test_fixture"),
             publishable_key: Arc::from("pk_test_fixture"),
             webhook_secret: Arc::from("whsec_fixture_not_real"),

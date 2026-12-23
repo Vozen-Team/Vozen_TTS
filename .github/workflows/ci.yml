@@ -12,7 +12,7 @@ jobs:
   entitlement-release:
     name: Central entitlement Linux release
     runs-on: ubuntu-24.04
-    needs: rust
+    needs: [rust, vendored-voice]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -93,8 +93,16 @@ jobs:
       - run: npm run check:rust-voice
       # The VPS image is optimized; keep the release + Songbird path green in CI as well.
       - run: cargo test --release -p vozen-runtime --features voice-driver
+
+  # A machine of its own: after all the builds of `rust` there is no disk left for these.
+  vendored-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo install cargo-audit --locked --version 0.22.2
       # Vendored dependencies are excluded from normal workspace tests. Temporarily enroll
-      # Songbird only after those gates, restoring the production manifests even on failure.
+      # Songbird only here, restoring the production manifests even on failure.
       - name: Test vendored voice security regressions
         shell: bash
         run: |
@@ -152,7 +160,7 @@ jobs:
   rust-image:
     # The production broker validates the Docker save layout emitted on Ubuntu 24.04.
     runs-on: ubuntu-24.04
-    needs: rust
+    needs: [rust, vendored-voice]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - run: >-

@@ -205,6 +205,18 @@ fn fixture_with_purchases(
     Arc<Provider>,
     Arc<AtomicI64>,
 ) {
+    fixture_with_consent(purchases_enabled, false)
+}
+
+fn fixture_with_consent(
+    purchases_enabled: bool,
+    start_consent_required: bool,
+) -> (
+    Router,
+    Arc<Mutex<SqliteStore>>,
+    Arc<Provider>,
+    Arc<AtomicI64>,
+) {
     let db = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
     db.lock()
         .unwrap()
@@ -241,6 +253,7 @@ fn fixture_with_purchases(
         StripeApiConfig {
             origin: "https://bot.example.com".into(),
             purchases_enabled,
+            start_consent_required,
             secret_key: "sk_test_fixture".into(),
             publishable_key: "pk_test_fixture".into(),
             webhook_secret: "whsec_fixture_not_real".into(),
@@ -1226,6 +1239,136 @@ async fn the_payment_form_uses_the_site_language_when_stripe_has_it() {
                 .find(|(key, _)| key == "locale")
                 .map(|(_, value)| value.as_str());
             assert_eq!(locale, expected, "{sent}");
+        }
+    }
+}
+
+const START_CONSENT_KEYS: [&str; 6] = [
+    "metadata[start_consent]",
+    "metadata[start_consent_version]",
+    "metadata[start_consent_at]",
+    "subscription_data[metadata][start_consent]",
+    "subscription_data[metadata][start_consent_version]",
+    "subscription_data[metadata][start_consent_at]",
+];
+
+/// The body of a refusal is plain text, which `request` does not return.
+async fn buy_with_consent(
+    app: &Router,
+    path: &str,
+    consent: Option<Value>,
+) -> (StatusCode, String) {
+    let mut body = json!({"plan":"plus","interval":"monthly"});
+    if let Some(consent) = consent {
+        body["start_consent"] = consent;
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("authorization", "Bearer other")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = to_bytes(response.into_body(), 64_000).await.unwrap();
+    (status, String::from_utf8(text.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn a_checkout_without_the_start_consent_goes_on_while_it_is_not_required() {
+    for path in CHECKOUT_ROUTES {
+        let (app, _, provider, _) = fixture();
+        let (status, text) = buy_with_consent(&app, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        let posts = provider.posts.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{path}");
+        let (_, form, _) = &posts[0];
+        assert!(
+            !form.iter().any(|(key, _)| key.contains("start_consent")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_without_the_start_consent_is_refused_once_it_is_required() {
+    for path in CHECKOUT_ROUTES {
+        let (app, _, provider, _) = fixture_with_consent(true, true);
+        let (status, text) = buy_with_consent(&app, path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(text, "start consent required", "{path}");
+        assert!(provider.posts.lock().unwrap().is_empty(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_consent_that_was_not_given_is_refused_even_when_not_required() {
+    for required in [false, true] {
+        for path in CHECKOUT_ROUTES {
+            let (app, _, provider, _) = fixture_with_consent(true, required);
+            for consent in [
+                json!({"accepted":false,"version":"2026-12-23"}),
+                json!({"accepted":"true","version":"2026-12-23"}),
+                json!({"version":"2026-12-23"}),
+                json!({}),
+                json!(true),
+                json!(null),
+            ] {
+                let (status, text) = buy_with_consent(&app, path, Some(consent.clone())).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {consent}");
+                assert_eq!(text, "start consent required", "{path} {consent}");
+            }
+            assert!(provider.posts.lock().unwrap().is_empty(), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_start_consent_for_another_wording_is_refused_and_leaves_the_open_checkout_alone() {
+    for path in CHECKOUT_ROUTES {
+        let (app, _, provider, _) = fixture();
+        let (status, _) = buy_with_consent(&app, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        for consent in [
+            json!({"accepted":true,"version":"2026-12-22"}),
+            json!({"accepted":true,"version":""}),
+            json!({"accepted":true}),
+        ] {
+            let (status, text) = buy_with_consent(&app, path, Some(consent.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {consent}");
+            assert_eq!(text, "start consent required", "{path} {consent}");
+        }
+        assert_eq!(provider.session_states(), ["open"], "{path}");
+        assert_eq!(provider.posts.lock().unwrap().len(), 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_start_consent_is_kept_on_the_checkout_and_on_the_subscription() {
+    for required in [false, true] {
+        for path in CHECKOUT_ROUTES {
+            let (app, _, provider, _) = fixture_with_consent(true, required);
+            // The time is the server's: the one the browser sends here is not used.
+            let consent =
+                json!({"accepted":true,"version":"2026-12-23","at":"2020-01-01T00:00:00Z"});
+            let (status, text) = buy_with_consent(&app, path, Some(consent)).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {text}");
+            let posts = provider.posts.lock().unwrap();
+            let (_, form, _) = &posts[0];
+            let sent = form
+                .iter()
+                .filter(|(key, _)| key.contains("start_consent"))
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>();
+            let values = ["accepted", "2026-12-23", "2027-01-15T08:00:00Z"];
+            let expected = START_CONSENT_KEYS
+                .into_iter()
+                .zip(values.into_iter().chain(values))
+                .collect::<Vec<_>>();
+            assert_eq!(sent, expected, "{path}");
         }
     }
 }

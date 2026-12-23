@@ -2,7 +2,7 @@
 
 > _type it, hear it._
 
-**Last updated:** 2026-12-22
+**Last updated:** 2026-12-23
 
 Vozen is an **open-source**, **self-hosted** Text-to-Speech (TTS) bot for Discord: each operator runs their own instance on their own computer or server (VPS). This policy describes **faithfully** what data the instance stores, where, and how to remove it.
 
@@ -53,7 +53,9 @@ minimum financial/entitlement record, not message content or card data. It follo
 the retained-payment-record rule in section 3, including operator-assisted deletion
 or anonymization when no longer necessary; `/privacy erase` does not cancel paid
 subscriptions or erase their accounting evidence. Plan previews are short-lived
-signed confirmations and are not stored as a separate personal-data ledger.
+signed confirmations and are not stored as a separate personal-data ledger. When you tick
+the box that starts a paid plan at once, that acceptance, the version of its text and the
+time are kept with your subscription at Stripe.
 
 Note on opt-out: running `/voice opt-out` **creates** a record with your `user_id` (so the bot remembers the preference). `/voice opt-in` removes that record. No other information about you is stored.
 

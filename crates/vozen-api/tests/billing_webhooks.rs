@@ -89,6 +89,7 @@ fn fixture_with_provider(
         StripeApiConfig {
             origin: "https://bot.example.com".into(),
             purchases_enabled: false,
+            start_consent_required: false,
             secret_key: "sk_test_fake_not_a_credential".into(),
             publishable_key: "pk_test_fake_not_a_credential".into(),
             webhook_secret: SECRET.into(),

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, params};
 
-use crate::{StoreError, utc_day_key_from_unix_millis};
+use crate::{SqliteStore, StoreError, utc_day_key_from_unix_millis};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
@@ -125,11 +125,7 @@ pub(crate) fn migrate_legacy_schema(connection: &Connection) -> Result<(), Store
     }
 
     connection.execute_batch(
-        "UPDATE user_voice SET voice_model = 'pt_PT-google-medium'
-         WHERE voice_model = 'pt_PT-tugao-medium';
-         UPDATE guild_config SET default_voice = 'pt_PT-google-medium'
-         WHERE default_voice = 'pt_PT-tugao-medium';
-         DROP TABLE IF EXISTS tts_lang_detect_off;
+        "DROP TABLE IF EXISTS tts_lang_detect_off;
          CREATE TABLE IF NOT EXISTS tts_lang_detect_on (
            guild_id TEXT NOT NULL,
            user_id TEXT NOT NULL,
@@ -163,6 +159,26 @@ pub(crate) fn migrate_legacy_schema(connection: &Connection) -> Result<(), Store
          );",
     )?;
     Ok(())
+}
+
+impl SqliteStore {
+    /// Gives the choices of Portugal that Google was reading to the installed Piper voice. Call it
+    /// only when that voice is installed; it can run on every start.
+    ///
+    /// The previous release turns `user_voice` and `guild_config` back when it opens the database,
+    /// but not channel profiles. Those keep the Google name, which speech reads with this voice.
+    pub fn move_portugal_choices_to_piper(&self) -> Result<(), StoreError> {
+        self.connection().execute_batch(
+            "UPDATE user_voice SET voice_model = 'pt_PT-tugao-medium'
+             WHERE voice_model = 'pt_PT-google-medium';
+             UPDATE guild_config SET default_voice = 'pt_PT-tugao-medium'
+             WHERE default_voice = 'pt_PT-google-medium';
+             UPDATE OR IGNORE user_voice_favorite SET voice_model = 'pt_PT-tugao-medium'
+             WHERE voice_model = 'pt_PT-google-medium';
+             DELETE FROM user_voice_favorite WHERE voice_model = 'pt_PT-google-medium';",
+        )?;
+        Ok(())
+    }
 }
 
 /// A successful TTS playback cannot happen before the server is configured. Early lifecycle
@@ -363,7 +379,7 @@ mod tests {
                 .query_row("SELECT voice_model FROM user_voice", [], |row| row
                     .get::<_, String>(0))
                 .expect("voice")
-                == "pt_PT-google-medium"
+                == "pt_PT-tugao-medium"
         );
         assert!(
             store
@@ -373,7 +389,7 @@ mod tests {
                     0
                 ))
                 .expect("default voice")
-                == "pt_PT-google-medium"
+                == "pt_PT-tugao-medium"
         );
         assert!(!store.has_schema_object("user_clone").expect("clone purged"));
         assert!(
@@ -461,6 +477,79 @@ mod tests {
             drop(reopened);
         }
 
+        let _ = remove_file(&path);
+        let _ = remove_file(format!("{}-wal", path.display()));
+        let _ = remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn choices_of_portugal_move_to_the_installed_voice_and_stay_there() {
+        let path = temporary_database_path();
+        let store = SqliteStore::open(&path).expect("initial database");
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO user_voice (guild_id, user_id, voice_model, speed, engine)
+                 VALUES
+                   ('guild', 'a', 'pt_PT-google-medium', 1.2, 'google'),
+                   ('guild', 'b', 'pt_PT-google-medium', 1.0, 'kokoro'),
+                   ('guild', 'c', 'pt_BR-faber-medium', 1.0, 'google');
+                 INSERT INTO guild_config (guild_id, default_voice)
+                 VALUES ('guild', 'pt_PT-google-medium');
+                 INSERT INTO channel_profile (guild_id, channel_id, default_voice)
+                 VALUES ('guild', 'a', 'pt_PT-google-medium');
+                 INSERT INTO user_voice_favorite (user_id, voice_model, created_at)
+                 VALUES
+                   ('a', 'pt_PT-google-medium', 1),
+                   ('b', 'pt_PT-google-medium', 1),
+                   ('b', 'pt_PT-tugao-medium', 2);",
+            )
+            .expect("saved choices");
+        let read = |store: &SqliteStore, sql: &str| {
+            store
+                .connection()
+                .query_row(sql, [], |row| row.get::<_, String>(0))
+                .expect("saved choices")
+        };
+        let voices = "SELECT group_concat(voice_model || ' ' || speed || ' ' || engine, ', ')
+             FROM (SELECT * FROM user_voice ORDER BY user_id)";
+        drop(store);
+
+        // Opening the database moves nothing: only the runtime knows which voices are installed.
+        let store = SqliteStore::open(&path).expect("reopen");
+        assert_eq!(
+            read(&store, voices),
+            "pt_PT-google-medium 1.2 google, pt_PT-google-medium 1.0 kokoro, \
+             pt_BR-faber-medium 1.0 google"
+        );
+        for _ in 0..2 {
+            store.move_portugal_choices_to_piper().expect("move");
+        }
+        drop(store);
+
+        let store = SqliteStore::open(&path).expect("reopen");
+        assert_eq!(
+            read(&store, voices),
+            "pt_PT-tugao-medium 1.2 google, pt_PT-tugao-medium 1.0 kokoro, \
+             pt_BR-faber-medium 1.0 google"
+        );
+        assert_eq!(
+            read(&store, "SELECT default_voice FROM guild_config"),
+            "pt_PT-tugao-medium"
+        );
+        assert_eq!(
+            read(&store, "SELECT default_voice FROM channel_profile"),
+            "pt_PT-google-medium"
+        );
+        assert_eq!(
+            read(
+                &store,
+                "SELECT group_concat(user_id || ' ' || voice_model, ', ')
+                 FROM (SELECT * FROM user_voice_favorite ORDER BY user_id)"
+            ),
+            "a pt_PT-tugao-medium, b pt_PT-tugao-medium"
+        );
+        drop(store);
         let _ = remove_file(&path);
         let _ = remove_file(format!("{}-wal", path.display()));
         let _ = remove_file(format!("{}-shm", path.display()));
