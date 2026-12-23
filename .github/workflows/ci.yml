@@ -54,6 +54,7 @@ jobs:
       # Vitest loads esbuild. Rebuild only that audited binary after globally blocking
       # dependency install scripts, matching the allow-list posture of the main CI job.
       - run: npm rebuild esbuild
+      - run: python3 tools/whisper_sidecar_test.py
       - run: npm run check:site
         env:
           VOZEN_PUBLIC_CLIENT_ID: ${{ vars.VOZEN_PUBLIC_CLIENT_ID }}
@@ -200,6 +201,14 @@ jobs:
             /app/tools/whisper-venv/bin/python /app/tools/whisper_sidecar.py --help >/dev/null
             /app/tools/whisper-venv/bin/python -c "from faster_whisper import WhisperModel"
           '
+      # Outside the image there is no numpy, and the tests of the shortened analysis are skipped.
+      - name: Test the transcription sidecar with the packaged libraries
+        run: >-
+          docker run --rm --read-only --network none
+          --volume "$PWD/tools/whisper_sidecar_test.py:/test/whisper_sidecar_test.py:ro"
+          --env PYTHONPATH=/app/tools --env PYTHONDONTWRITEBYTECODE=1
+          --entrypoint /app/tools/whisper-venv/bin/python "vozen-rust:$GITHUB_SHA"
+          /test/whisper_sidecar_test.py
       - name: Verify production entrypoint remains credential-gated
         shell: bash
         run: |

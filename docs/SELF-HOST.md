@@ -27,22 +27,6 @@ up `rust-data/tts.db` before upgrades. The deploy script creates an online
 SQLite backup, waits for health/gateway readiness and rolls back if the canary
 fails.
 
-## A voice from Portugal
-
-Google reads all Portuguese with a Brazilian accent. For a voice from Portugal, install the
-Piper model `pt_PT-tugão-medium` from
-[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) (CC0 recordings):
-
-1. Put the files in the models folder without the tilde, first `pt_PT-tugao-medium.onnx.json`
-   and then `pt_PT-tugao-medium.onnx`. Replace an older `pt_PT-tugao-medium` if there is one.
-2. Use the Rust image. The model needs Piper 1.5 or newer, and `docker/piper-router.sh` sends
-   it to the newer of the two Pipers in the image.
-3. Restart Vozen. The people and servers that had the Google voice for Portugal are moved to
-   this one, and the Google voice is no longer offered.
-
-Piper speaks this voice even when Google is the default engine. Google reads the message only
-if Piper fails.
-
 ## Configuration and integrations
 
 Use `.env.rust.prod.example` as the variable inventory. Keep existing names for

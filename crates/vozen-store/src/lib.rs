@@ -776,7 +776,7 @@ mod tests {
                     |row| row.get::<_, String>(0),
                 )
                 .expect("preserved guild row"),
-            "pt_PT-google-medium"
+            "pt_BR-cadu-medium"
         );
         drop(store);
         let _ = remove_file(&path);

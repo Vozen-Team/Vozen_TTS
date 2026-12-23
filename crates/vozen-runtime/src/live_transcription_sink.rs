@@ -47,7 +47,8 @@ use vozen_discord::{
 use vozen_store::{CommandFailure, CommandOutcome, SqliteStore};
 
 use crate::{
-    system_now_ms, transcription_adapter::AttachmentTranscriber,
+    system_now_ms,
+    transcription_adapter::{AttachmentTranscriber, SpokenLanguage},
     transcription_control_sink::SttConsentRegistry,
 };
 
@@ -793,6 +794,8 @@ impl LiveTranscriptionGatewaySink {
             let _slot = slot;
             let mut overload_notice = Some(overload_notice);
             let mut failures_in_a_row = 0;
+            // What each person was heard speaking in this session, for sentences as short as "ok".
+            let mut usual_languages = BTreeMap::<u64, String>::new();
             while let Some(received) = rx.recv().await {
                 if dropped_turns.load(Ordering::Relaxed) > 0
                     && let Some(notice) = overload_notice.take()
@@ -879,7 +882,10 @@ impl LiveTranscriptionGatewaySink {
                         turn,
                         &received.utterance.pcm,
                         requested_ms,
-                        language.as_deref(),
+                        SpokenLanguage {
+                            chosen: language.as_deref(),
+                            usual: usual_languages.get(&received.user_id).map(String::as_str),
+                        },
                     )
                     .await;
                 let Ok(transcript) = result else {
@@ -902,6 +908,9 @@ impl LiveTranscriptionGatewaySink {
                     break;
                 };
                 failures_in_a_row = 0;
+                if transcript.language_is_sure {
+                    usual_languages.insert(received.user_id, transcript.language);
+                }
                 let text = clean_transcript(&transcript.text);
                 if text.is_empty() {
                     let refund = sink.noise_refunds.lock().map_or(0, |mut refunds| {

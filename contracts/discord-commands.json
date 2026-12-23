@@ -773,7 +773,7 @@
               "autocomplete": true,
               "type": 3,
               "name": "model",
-              "description": "Piper model",
+              "description": "Language and voice (type a language to see more)",
               "required": true
             },
             {
@@ -1349,7 +1349,7 @@
               "autocomplete": true,
               "type": 3,
               "name": "model",
-              "description": "Piper model",
+              "description": "Language and voice (type a language to see more)",
               "required": true
             }
           ]

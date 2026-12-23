@@ -414,12 +414,9 @@ mod tests {
                     .unwrap_or_else(|| panic!("{locale} lacks {key}"))
                     .to_owned()
             };
-            let ai = message("welcome.aiVoices");
-            assert!(ai.contains("Vozen") && chars(&ai) <= 200, "{locale}: {ai}");
             let help = [
                 "help.title",
                 "help.intro",
-                "welcome.aiVoices",
                 "welcome.enginePlans",
                 "help.support",
                 "help.source",
@@ -427,9 +424,9 @@ mod tests {
             .map(message)
             .join("\n");
             assert!(chars(&help) + 200 <= 4_096, "{locale} help description");
-            let welcome = message("welcome.description") + &ai;
+            let welcome = message("welcome.description");
             assert!(chars(&welcome) + 10 <= 4_096, "{locale} welcome");
-            let joined = message("join.joinedAutoread") + &ai;
+            let joined = message("join.joinedAutoread");
             assert!(chars(&joined) + 200 <= 2_000, "{locale} join reply");
             let opted_out = message("speak.authorOptedOut");
             assert!(

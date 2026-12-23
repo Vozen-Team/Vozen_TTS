@@ -6,7 +6,7 @@
 //! filters and only claims options whose command canary is active.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -24,7 +24,10 @@ use vozen_discord::{
 };
 use vozen_store::{SqliteStore, UserEngine};
 
-use crate::voice_preference_sink::{engine_token, voice_engines_for_model};
+use crate::{
+    voice_order::{voice_locale, voice_priority},
+    voice_preference_sink::{engine_token, voice_engines_for_model},
+};
 
 use vozen_discord::{GatewayEventDispatchError, GatewayEventSink};
 
@@ -257,6 +260,9 @@ fn filter_voice_engines(
         .collect()
 }
 
+/// Discord shows at most this many suggestions.
+const MAX_CHOICES: usize = 25;
+
 fn filter_models(
     models: &[String],
     query: &str,
@@ -279,8 +285,15 @@ fn filter_models(
                     .contains(&query)
         })
         .collect::<Vec<_>>();
+    choices.sort_by_cached_key(|choice| voice_priority(&choice.value, locale));
+    // Every language gets a place before any gets a second one.
+    let mut languages = BTreeSet::new();
+    let (mut choices, others) = choices
+        .into_iter()
+        .partition::<Vec<_>, _>(|choice| languages.insert(voice_locale(&choice.value).to_owned()));
+    choices.extend(others);
+    choices.truncate(MAX_CHOICES);
     choices.sort_by(|left, right| left.name.cmp(&right.name));
-    choices.truncate(25);
     sanitize(choices)
 }
 
@@ -548,12 +561,54 @@ mod tests {
     }
 
     #[test]
+    fn the_first_voices_shown_are_the_common_languages_and_your_own() {
+        use crate::voice_order::COMMON_VOICE_LOCALES;
+
+        let displays = VoiceDisplayCatalog::from_generated_contract().expect("display contract");
+        // `af`, `sq`, `bn`… sort before most common languages and would push them out.
+        let rare = "af_ZA am_ET bg_BG bn_BD bs_BA ca_ES cy_GB da_DK et_EE eu_ES fi_FI gl_ES gu_IN \
+                    ha_NG he_IL hr_HR hu_HU is_IS sq_AL";
+        let models = COMMON_VOICE_LOCALES
+            .iter()
+            .copied()
+            .chain(rare.split_whitespace())
+            .map(|locale| format!("{locale}-google-medium"))
+            .chain((0..30).map(|number| format!("en_US-voice{number}-medium")))
+            .collect::<Vec<_>>();
+        let shown = |query: &str, locale: &str| {
+            filter_models(&models, query, locale, &displays)
+                .into_iter()
+                .map(|choice| (choice.name, choice.value))
+                .collect::<Vec<_>>()
+        };
+        let offers = |choices: &[(String, String)], locale: &str| {
+            choices.iter().any(|(_, value)| value.starts_with(locale))
+        };
+
+        let english = shown("", "en-US");
+        assert_eq!(english.len(), MAX_CHOICES);
+        assert!(
+            COMMON_VOICE_LOCALES
+                .iter()
+                .all(|locale| offers(&english, locale))
+        );
+        assert!(english.is_sorted_by_key(|(name, _)| name.clone()));
+
+        let finnish = shown("", "fi");
+        assert_eq!(finnish.len(), MAX_CHOICES);
+        assert!(offers(&finnish, "fi_FI") && offers(&finnish, "en_US"));
+
+        // Everything else is one word away.
+        assert!(offers(&shown("alban", "en-US"), "sq_AL"));
+    }
+
+    #[test]
     fn filters_are_bounded_and_match_node_routing() {
         let displays = VoiceDisplayCatalog::from_generated_contract().expect("display contract");
-        let models = vec!["en_US-amy-medium".into(), "pt_PT-tugao-medium".into()];
+        let models = vec!["en_US-amy-medium".into(), "pt_BR-faber-medium".into()];
         assert_eq!(
             filter_models(&models, "portu", "pt-BR", &displays)[0].value,
-            "pt_PT-tugao-medium"
+            "pt_BR-faber-medium"
         );
         assert_eq!(filter_joke_languages("russ")[0].value, "ru");
         assert_eq!(filter_word_chain_languages("fr")[0].value, "fr");

@@ -111,7 +111,7 @@ rows behind them are described in the table above and in section 2.2.1.
 
 To synthesize speech, Vozen **reads the text content** of messages in the cases where it acts: the `/tts` command, auto-reading a configured channel, mentions/replies to the bot, and the **Speak** message action. Speak follows `/voice opt-out` like auto-reading: it does not read a message whose author opted out, unless that author runs Speak on their own message.
 
-All Vozen voices are **AI-generated (synthetic speech)**; the bot says so in `/help`, in its welcome message and in its `/join` reply. No voice is presented as a real, identifiable person.
+All Vozen voices are **AI-generated (synthetic speech)**. No voice is presented as a real, identifiable person.
 
 **Message text is NOT stored in any database table.** It is processed **transiently** in memory: text cleaning → applying the pronunciation dictionary → checking the blocklist → speech synthesis → playback. After playback, the plain text is not persisted anywhere.
 

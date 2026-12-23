@@ -89,16 +89,6 @@ impl CommandSpeechSynthesizer for GttsWithPiperFallback {
         (PathBuf, vozen_store::OperationalProvider),
         (CommandSynthesisError, vozen_store::OperationalProvider),
     > {
-        let mut piper_request = request.clone();
-        piper_request.engine = SynthesisEngine::Piper;
-        if only_piper_has_the_accent(request) {
-            if let Ok(spoken) = self.fallback.synthesize_measured(&piper_request).await {
-                return Ok(spoken);
-            }
-            self.metrics.record_synth_fallback();
-            eprintln!("[tts:gtts] Piper failed; using Google with a Brazilian accent");
-            return self.primary.synthesize_measured(request).await;
-        }
         if google_can_speak(request) {
             if let Ok(spoken) = self.primary.synthesize_measured(request).await {
                 return Ok(spoken);
@@ -106,22 +96,10 @@ impl CommandSpeechSynthesizer for GttsWithPiperFallback {
             self.metrics.record_synth_fallback();
             eprintln!("[tts:gtts] using Piper fallback");
         }
-        self.fallback.synthesize_measured(&piper_request).await
+        let mut fallback_request = request.clone();
+        fallback_request.engine = SynthesisEngine::Piper;
+        self.fallback.synthesize_measured(&fallback_request).await
     }
-}
-
-/// Google reads all Portuguese with a Brazilian accent, so a voice from Portugal is only heard
-/// through Piper. The `-google-` name has no Piper model behind it.
-fn only_piper_has_the_accent(request: &SynthRequest) -> bool {
-    let from_portugal =
-        |model: &str| model.starts_with("pt_PT-") && !model.ends_with("-google-medium");
-    request.asset_path.is_none()
-        && (from_portugal(&request.model)
-            || request
-                .segments
-                .iter()
-                .flatten()
-                .any(|segment| from_portugal(&segment.model)))
 }
 
 /// One segment in a language Google does not have fails the whole request, so such a message goes
@@ -249,77 +227,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_voice_from_portugal_is_spoken_by_piper_before_google() {
-        use vozen_store::OperationalProvider as Provider;
-
-        let mut portuguese = request(SynthesisEngine::Default);
-        for (model, provider) in [
-            ("pt_PT-tugao-medium", Provider::Piper),
-            ("pt_PT-google-medium", Provider::Gtts),
-            ("pt_BR-faber-medium", Provider::Gtts),
-        ] {
-            portuguese.model = model.into();
-            assert_eq!(spoken_by(&portuguese).await, (provider, 0, 0), "{model}");
-        }
-
-        let mut mixed = request(SynthesisEngine::Default);
-        mixed.segments = Some(vec![
-            vozen_core::SpeechSegment {
-                text: "by the way".into(),
-                model: "en_US-amy-medium".into(),
-            },
-            vozen_core::SpeechSegment {
-                text: "olá".into(),
-                model: "pt_PT-tugao-medium".into(),
-            },
-        ]);
-        assert_eq!(spoken_by(&mixed).await, (Provider::Piper, 0, 0));
-        mixed.asset_path = Some("curated-clip.wav".into());
-        assert_eq!(spoken_by(&mixed).await, (Provider::Gtts, 0, 0));
-    }
-
-    #[tokio::test]
-    async fn a_failing_voice_from_portugal_is_read_by_google() {
-        struct Google;
+    async fn failed_default_provider_uses_piper_fallback() {
+        struct Failing;
         #[async_trait]
-        impl CommandSpeechSynthesizer for Google {
+        impl CommandSpeechSynthesizer for Failing {
             async fn synthesize(
                 &self,
-                request: &SynthRequest,
+                _request: &SynthRequest,
             ) -> Result<PathBuf, CommandSynthesisError> {
-                assert_eq!(request.engine, SynthesisEngine::Default);
-                Ok("google.wav".into())
+                Err(CommandSynthesisError)
             }
         }
 
-        let metrics = Arc::new(RuntimeMetrics::default());
-        let router = GttsWithPiperFallback::new_with_metrics(
-            Arc::new(Google),
-            Arc::new(Failing),
-            metrics.clone(),
-        );
-        let mut portuguese = request(SynthesisEngine::Default);
-        portuguese.model = "pt_PT-tugao-medium".into();
-        assert_eq!(
-            router.synthesize(&portuguese).await.expect("speech"),
-            PathBuf::from("google.wav")
-        );
-        assert_eq!(metrics.snapshot().synth_fallbacks, 1);
-    }
-
-    struct Failing;
-    #[async_trait]
-    impl CommandSpeechSynthesizer for Failing {
-        async fn synthesize(
-            &self,
-            _request: &SynthRequest,
-        ) -> Result<PathBuf, CommandSynthesisError> {
-            Err(CommandSynthesisError)
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_default_provider_uses_piper_fallback() {
         struct Successful;
         #[async_trait]
         impl CommandSpeechSynthesizer for Successful {

@@ -60,10 +60,6 @@ nórdicas), onde há uma única voz da comunidade sem curadoria de ritmo.
 > instalado é sem til e a chave bate. **Regra ao adicionar entradas a `VOICE_CALIBRATION`:
 > a chave tem de ser byte-a-byte o nome do ficheiro `.onnx` (diacríticos incluídos).**
 
-> **Dezembro de 2026.** Isto é sobre o `pt_PT-tugao-medium` antigo. O modelo atual com o
-> mesmo nome é outra versão, que pede Piper 1.5 ou mais recente, e fala sem calibração: o
-> motor Rust não tem `VOICE_CALIBRATION`. Ver `SELF-HOST.md`.
-
 ### C4 — Timbre/entoação globais, não afinados por voz
 Evidência: `VOICE_PARAM_OVERRIDES = {}` (vazio) e o comentário no ficheiro: é "a
 SUPERFÍCIE de afinação para futura calibração de ouvido", deixada vazia **de propósito**

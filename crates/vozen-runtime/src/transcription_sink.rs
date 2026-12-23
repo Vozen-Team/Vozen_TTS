@@ -246,6 +246,7 @@ mod tests {
         let text = |result, locale| sink.content(result, locale).expect("text").0;
         let transcript = || {
             Ok(AttachmentTranscript {
+                language_is_sure: true,
                 text: "Bom dia".into(),
                 language: "pt".into(),
                 duration_ms: 1_000,

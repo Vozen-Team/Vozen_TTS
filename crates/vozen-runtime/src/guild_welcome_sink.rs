@@ -45,12 +45,7 @@ impl GuildWelcomeGatewaySink {
         CreateEmbed::new()
             .color(0x5865F2)
             .title(text("welcome.title"))
-            // AI Act art. 50: the first message in a server says the voices are synthetic.
-            .description(format!(
-                "{}\n\n-# {}",
-                text("welcome.description"),
-                text("welcome.aiVoices")
-            ))
+            .description(text("welcome.description"))
             .footer(CreateEmbedFooter::new(text("welcome.footer")))
     }
 
@@ -171,16 +166,10 @@ mod tests {
         .unwrap();
         assert_eq!(payload["embeds"][0]["title"], "Welcome to Vozen");
         assert!(payload["embeds"][0]["fields"].is_null());
-        let description = payload["embeds"][0]["description"].as_str().unwrap();
-        let (steps, ai_notice) = description
-            .split_once("\n\n-# ")
-            .expect("steps followed by the AI notice");
+        let steps = payload["embeds"][0]["description"].as_str().unwrap();
         assert!(steps.contains("`/setup`") && steps.contains("`/join`"));
         assert!(steps.split_whitespace().count() <= 35);
-        assert_eq!(
-            ai_notice,
-            "Vozen voices are AI-generated (synthetic speech)."
-        );
+        assert!(!steps.contains("AI"), "{steps}");
         assert_eq!(
             payload["components"][1]["components"][0]["custom_id"],
             crate::setup_wizard::OPEN_ID

@@ -67,7 +67,19 @@ pub struct TranscriptionRuntimeOptions {
 pub struct AttachmentTranscript {
     pub text: String,
     pub language: String,
+    /// Whether Whisper guessed the language itself, without doubts.
+    #[cfg_attr(not(feature = "voice-driver"), allow(dead_code))]
+    pub language_is_sure: bool,
     pub duration_ms: u64,
+}
+
+/// What is known about the language of a recording. Without anything, Whisper guesses it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpokenLanguage<'a> {
+    /// The language that was chosen: Whisper does not guess.
+    pub chosen: Option<&'a str>,
+    /// What the same person spoke before. It counts only when Whisper is in doubt, as with "ok".
+    pub usual: Option<&'a str>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -102,10 +114,12 @@ fn message_beam(audio: Duration) -> Option<u32> {
 }
 
 /// One request line for the sidecar. Without `beam` it uses its configured beam size.
-fn sidecar_request(wav_path: &Path, language: Option<&str>, beam: Option<u32>) -> String {
+fn sidecar_request(wav_path: &Path, language: SpokenLanguage, beam: Option<u32>) -> String {
     let mut request = serde_json::json!({ "path": wav_path.display().to_string() });
-    if let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) {
-        request["lang"] = language.into();
+    for (field, language) in [("lang", language.chosen), ("usual", language.usual)] {
+        if let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) {
+            request[field] = language.into();
+        }
     }
     if let Some(beam) = beam {
         request["beam"] = beam.into();
@@ -479,16 +493,24 @@ mod tests {
 
     #[test]
     fn long_audio_asks_the_sidecar_for_a_smaller_beam() {
-        let request = |seconds, language| {
+        let request = |seconds, chosen, usual| {
             let beam = message_beam(Duration::from_secs(seconds));
+            let language = SpokenLanguage { chosen, usual };
             let line = sidecar_request(Path::new("a b.wav"), language, beam);
             assert!(line.ends_with('\n'));
             serde_json::from_str::<serde_json::Value>(&line).expect("one JSON line")
         };
-        assert_eq!(request(45, None), serde_json::json!({"path": "a b.wav"}));
         assert_eq!(
-            request(46, Some(" pt ")),
+            request(45, None, None),
+            serde_json::json!({"path": "a b.wav"})
+        );
+        assert_eq!(
+            request(46, Some(" pt "), None),
             serde_json::json!({"path": "a b.wav", "lang": "pt", "beam": 1})
+        );
+        assert_eq!(
+            request(5, None, Some("pt")),
+            serde_json::json!({"path": "a b.wav", "usual": "pt"})
         );
     }
 
@@ -695,7 +717,7 @@ mod tests {
 
         let turn = transcriber.live_turn().await.expect("free worker");
         let live = transcriber
-            .transcribe_pcm(turn, &[700; 1_920], 20, None)
+            .transcribe_pcm(turn, &[700; 1_920], 20, SpokenLanguage::default())
             .await;
         assert_eq!(live.expect("live").text, "fast");
         let message = transcriber
@@ -824,14 +846,19 @@ impl WhisperSidecar {
         wav_path: &Path,
         audio: Duration,
     ) -> Result<AttachmentTranscript, TranscriptionError> {
-        self.transcribe_with_language(wav_path, None, audio, message_beam(audio))
-            .await
+        self.transcribe_with_language(
+            wav_path,
+            SpokenLanguage::default(),
+            audio,
+            message_beam(audio),
+        )
+        .await
     }
 
     pub async fn transcribe_with_language(
         &self,
         wav_path: &Path,
-        language: Option<&str>,
+        language: SpokenLanguage<'_>,
         audio: Duration,
         beam: Option<u32>,
     ) -> Result<AttachmentTranscript, TranscriptionError> {
@@ -874,6 +901,7 @@ impl WhisperSidecar {
                 MAX_TRANSCRIPT_UTF16,
             ),
             language: response.lang.unwrap_or_default(),
+            language_is_sure: response.sure.unwrap_or_default(),
             duration_ms: 0,
         })
     }
@@ -883,6 +911,7 @@ impl WhisperSidecar {
 struct SidecarResponse {
     text: Option<String>,
     lang: Option<String>,
+    sure: Option<bool>,
     error: Option<String>,
 }
 
@@ -957,7 +986,7 @@ impl AttachmentTranscriber {
         turn: OwnedSemaphorePermit,
         pcm: &[i16],
         duration_ms: u64,
-        language: Option<&str>,
+        language: SpokenLanguage<'_>,
     ) -> Result<AttachmentTranscript, TranscriptionError> {
         let max_samples = LIVE_PCM_SAMPLE_RATE
             .saturating_mul(LIVE_PCM_CHANNELS)
@@ -984,7 +1013,7 @@ impl AttachmentTranscriber {
         &self,
         pcm: &[i16],
         duration_ms: u64,
-        language: Option<&str>,
+        language: SpokenLanguage<'_>,
         raw: &Path,
         wav: &Path,
     ) -> Result<AttachmentTranscript, TranscriptionError> {

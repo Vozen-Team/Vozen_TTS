@@ -31,6 +31,7 @@ use vozen_store::{SqliteStore, UserEngine, VoiceEffect};
 
 use crate::system_now_ms;
 use crate::ui::message_embed;
+use crate::voice_order::{voice_locale, voice_priority};
 
 const BROWSE_PAGE_SIZE: usize = 8;
 const BROWSE_TTL_SECONDS: i64 = 120;
@@ -151,36 +152,25 @@ impl VoicePreferenceGatewaySink {
         }
     }
 
-    fn config_locales(&self) -> Vec<String> {
-        let mut locales = self
+    /// The languages of the menu, in the order of its pages for somebody with this Discord language.
+    fn config_locales(&self, discord_locale: &str) -> Vec<String> {
+        let models = self
             .available_models
             .iter()
-            .map(|model| model.split('-').next().unwrap_or(model).to_owned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        locales.sort_by(|left, right| {
-            let left_model = self
-                .available_models
-                .iter()
-                .find(|model| model.starts_with(&format!("{left}-")))
-                .map(String::as_str)
-                .unwrap_or(left);
-            let right_model = self
-                .available_models
-                .iter()
-                .find(|model| model.starts_with(&format!("{right}-")))
-                .map(String::as_str)
-                .unwrap_or(right);
-            self.displays
-                .language_name(Some("en"), &self.available_models, left_model)
-                .cmp(
-                    &self
-                        .displays
-                        .language_name(Some("en"), &self.available_models, right_model),
-                )
+            .map(|model| (voice_locale(model), model.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let mut locales = models.into_iter().collect::<Vec<_>>();
+        locales.sort_by_cached_key(|(locale, model)| {
+            (
+                voice_priority(locale, discord_locale),
+                self.displays
+                    .language_name(Some(discord_locale), &self.available_models, model),
+            )
         });
         locales
+            .into_iter()
+            .map(|(locale, _)| locale.to_owned())
+            .collect()
     }
 
     fn models_for_locale<'a>(&'a self, models: &'a [String], locale: &str) -> Vec<&'a String> {
@@ -419,7 +409,12 @@ impl VoicePreferenceGatewaySink {
         let default_model = if self.available_models.contains(&guild_config.default_voice) {
             guild_config.default_voice
         } else {
-            self.available_models[0].clone()
+            // Nobody chose a voice yet: start from the language of this person's Discord.
+            self.available_models
+                .iter()
+                .min_by_key(|model| voice_priority(model, &command.locale))
+                .cloned()
+                .unwrap_or_default()
         };
         let model = current_voice
             .as_ref()
@@ -449,7 +444,7 @@ impl VoicePreferenceGatewaySink {
             locale: command.locale.clone(),
             guild_locale: command.guild_locale.clone(),
             models: self.available_models.clone(),
-            locales: self.config_locales(),
+            locales: self.config_locales(&command.locale),
             model,
             engine,
             speed,
@@ -1539,6 +1534,27 @@ mod tests {
     }
 
     #[test]
+    fn voice_config_shows_the_persons_language_and_the_common_ones_first() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let sink = VoicePreferenceGatewaySink::new(
+            store,
+            VoicePreferenceSettings {
+                available_models: ["af_ZA", "en_US", "pt_BR", "sq_AL", "sw_CD"]
+                    .map(|locale| format!("{locale}-google-medium"))
+                    .to_vec(),
+                default_speed: 1.0,
+                kokoro_languages: None,
+            },
+        )
+        .expect("voice configuration sink");
+        assert_eq!(
+            sink.config_locales("pt-BR"),
+            ["pt_BR", "en_US", "af_ZA", "sq_AL", "sw_CD"]
+        );
+        assert_eq!(sink.config_locales("sq")[..2], ["sq_AL", "en_US"]);
+    }
+
+    #[test]
     fn voice_config_updates_engine_choices_when_the_language_changes() {
         let english = "en_US-amy-medium";
         let german = "de_DE-thorsten-medium";
@@ -1560,7 +1576,7 @@ mod tests {
             locale: "en".into(),
             guild_locale: None,
             models,
-            locales: sink.config_locales(),
+            locales: sink.config_locales("en"),
             model: english.into(),
             engine: "kokoro".into(),
             speed: 1.0,

@@ -80,6 +80,7 @@ mod translation_provider;
 mod translation_text_sink;
 mod ui;
 mod uptime_sink;
+mod voice_order;
 mod voice_preference_sink;
 mod vote_sink;
 
@@ -151,9 +152,9 @@ const GTTS_SYNTHETIC_LOCALES: &[&str] = &[
     "fr_FR", "gl_ES", "gu_IN", "ha_NG", "he_IL", "hi_IN", "hr_HR", "hu_HU", "id_ID", "is_IS",
     "it_IT", "ja_JP", "jv_ID", "ka_GE", "kk_KZ", "km_KH", "kn_IN", "ko_KR", "la_VA", "lb_LU",
     "lt_LT", "lv_LV", "ml_IN", "mr_IN", "ms_MY", "my_MM", "ne_NP", "nl_BE", "nl_NL", "no_NO",
-    "pa_IN", "pl_PL", "pt_BR", "pt_PT", "ro_RO", "ru_RU", "si_LK", "sk_SK", "sl_SI", "sq_AL",
-    "sr_RS", "su_ID", "sv_SE", "sw_CD", "ta_IN", "te_IN", "th_TH", "tl_PH", "tr_TR", "uk_UA",
-    "ur_PK", "vi_VN", "yue_HK", "zh_CN",
+    "pa_IN", "pl_PL", "pt_BR", "ro_RO", "ru_RU", "si_LK", "sk_SK", "sl_SI", "sq_AL", "sr_RS",
+    "su_ID", "sv_SE", "sw_CD", "ta_IN", "te_IN", "th_TH", "tl_PH", "tr_TR", "uk_UA", "ur_PK",
+    "vi_VN", "yue_HK", "zh_CN",
 ];
 
 struct RuntimeConfig {
@@ -2052,12 +2053,9 @@ fn core_voice_event_sink(
     Ok(None)
 }
 
-/// Installed Piper models that are never offered. The Chinese one needs a phonemizer that the image
-/// does not have.
-const UNUSABLE_PIPER_MODELS: &[&str] = &["zh_CN-chaowen-medium"];
-
-/// The voice from Portugal. Google reads all Portuguese with a Brazilian accent.
-const PORTUGAL_PIPER_MODEL: &str = "pt_PT-tugao-medium";
+/// Installed Piper models that are never offered. The Portuguese one does not speak well enough. The
+/// Chinese one needs a phonemizer that the image does not have.
+const UNUSABLE_PIPER_MODELS: &[&str] = &["pt_PT-tugao-medium", "zh_CN-chaowen-medium"];
 
 /// Saved choices of the unusable Chinese model were moved to this voice, so it has to exist
 /// wherever Google is the default route, even beside another Chinese model.
@@ -2097,43 +2095,24 @@ fn discover_piper_models(models_dir: &std::path::Path) -> Result<Vec<String>, Ru
     Ok(models)
 }
 
-/// The voices that menus offer. They list the installed models only, so without this the Chinese
-/// voice would leave them together with the model that cannot speak.
+/// The voices that menus offer: every language that speech can read, installed or through Google.
 fn selectable_voice_models(models_dir: &Path) -> Result<Vec<String>, RuntimeError> {
     let default_engine = core_voice_default_engine(env::var("TTS_ENGINE").ok().as_deref()).ok();
-    Ok(with_chinese_google_voice(
+    Ok(menu_voice_models(
         discover_piper_models(models_dir)?,
         default_engine,
     ))
 }
 
-/// Moves the saved choices of Portugal to its voice once that is installed. A failure does not stop
-/// the start: speech reads them with this voice anyway, only the menus would not show it.
-fn move_portugal_choices(
-    store: &Mutex<SqliteStore>,
-    models_dir: &Path,
-) -> Result<(), RuntimeError> {
-    let installed = discover_piper_models(models_dir)
-        .is_ok_and(|models| models.iter().any(|model| model == PORTUGAL_PIPER_MODEL));
-    if installed
-        && let Err(error) = store
-            .lock()
-            .map_err(|_| RuntimeError::StoreLock)?
-            .move_portugal_choices_to_piper()
-    {
-        eprintln!("[tts:piper] saved choices were not moved to {PORTUGAL_PIPER_MODEL}: {error}");
-    }
-    Ok(())
-}
-
-fn with_chinese_google_voice(
-    mut models: Vec<String>,
+fn menu_voice_models(
+    piper_models: Vec<String>,
     default_engine: Option<SynthesisEngine>,
 ) -> Vec<String> {
-    if default_engine == Some(SynthesisEngine::Default) {
-        models.push(CHINESE_GOOGLE_MODEL.to_owned());
-        models.sort_unstable();
-    }
+    let Some(default_engine) = default_engine else {
+        return piper_models;
+    };
+    let mut models = available_models_for_default_provider(piper_models, default_engine);
+    models.retain(|model| !model.contains("-google-") || vozen_tts::gtts_supports(model));
     models
 }
 
@@ -2712,8 +2691,6 @@ async fn run() -> Result<(), RuntimeError> {
             .map_err(|_| RuntimeError::StoreLock)?
             .configure_postgres_replica_outbox(false)?;
     }
-    let models_dir = nonempty_env("MODELS_DIR").unwrap_or_else(|| "./models".to_owned());
-    move_portugal_choices(&store, Path::new(&models_dir))?;
     run_startup_data_hygiene(&config.database_path);
     start_audio_cache_retention(audio_cache_directories(&config))
         .await
@@ -4354,64 +4331,23 @@ mod tests {
 
         assert_eq!(
             discover_piper_models(&models).expect("usable models"),
-            ["en_US-amy-medium", "pt_PT-tugao-medium"]
+            ["en_US-amy-medium"]
         );
         fs::remove_dir_all(models).expect("cleanup");
-    }
-
-    #[test]
-    fn portugal_changes_from_google_to_its_own_voice_only_once_that_is_installed() {
-        let models = env::temp_dir().join(format!("vozen-portugal-voice-{}", std::process::id()));
-        fs::create_dir_all(&models).expect("models directory");
-        let install = |file: &str| fs::write(models.join(file), b"model").expect("model file");
-        let store = Mutex::new(SqliteStore::open_in_memory().expect("store"));
-        store
-            .lock()
-            .expect("store")
-            .update_guild_config(
-                "guild",
-                vozen_store::GuildConfigPatch {
-                    default_voice: Some("pt_PT-google-medium".into()),
-                    ..Default::default()
-                },
-            )
-            .expect("config");
-        let start = || {
-            move_portugal_choices(&store, &models).expect("start");
-            let store = store.lock().expect("store");
-            store.guild_config("guild").expect("config").default_voice
-        };
-        let offered = || {
-            available_models_for_default_provider(
-                discover_piper_models(&models).expect("models"),
-                SynthesisEngine::Default,
-            )
-            .into_iter()
-            .filter(|model| model.starts_with("pt_PT-"))
-            .collect::<Vec<_>>()
-        };
-
-        install("en_US-amy-medium.onnx");
-        install("en_US-amy-medium.onnx.json");
-        install("pt_PT-tugao-medium.onnx");
-        assert_eq!(start(), "pt_PT-google-medium");
-        assert_eq!(offered(), ["pt_PT-google-medium"]);
-
-        install("pt_PT-tugao-medium.onnx.json");
-        assert_eq!(start(), PORTUGAL_PIPER_MODEL);
-        assert_eq!(offered(), [PORTUGAL_PIPER_MODEL]);
-        fs::remove_dir_all(&models).expect("cleanup");
     }
 
     #[test]
     fn chinese_stays_available_through_google_without_its_piper_model() {
         let installed = || vec!["en_US-amy-medium".to_owned()];
         assert_eq!(
-            with_chinese_google_voice(installed(), Some(SynthesisEngine::Default)),
-            ["en_US-amy-medium", "zh_CN-google-medium"]
+            menu_voice_models(installed(), Some(SynthesisEngine::Default))
+                .iter()
+                .filter(|model| model.starts_with("zh_CN-"))
+                .collect::<Vec<_>>(),
+            ["zh_CN-google-medium"]
         );
         assert_eq!(
-            with_chinese_google_voice(installed(), Some(SynthesisEngine::Piper)),
+            menu_voice_models(installed(), Some(SynthesisEngine::Piper)),
             installed()
         );
         let beside_another_model = available_models_for_default_provider(
@@ -4444,7 +4380,8 @@ mod tests {
         for code in "af am bg bn bs et eu gl gu ha he hi hr id jv km kn ko la lt ml mr ms my pa si sq su ta te th tl ur yue".split_whitespace() {
             assert!(locales.contains(code), "{code}");
         }
-        assert!(models.iter().any(|model| model == "pt_PT-google-medium"));
+        assert!(models.iter().any(|model| model == "pt_BR-google-medium"));
+        assert!(!models.iter().any(|model| model.starts_with("pt_PT-")));
         assert!(models.iter().any(|model| model == "de_DE-google-medium"));
         assert_eq!(
             models
@@ -4471,6 +4408,27 @@ mod tests {
                 })
             ] if intro.parameters.get("rounds").map(String::as_str) == Some("5")
         ));
+    }
+
+    #[test]
+    fn menus_offer_every_language_that_can_be_read() {
+        let installed = ["en_US-amy-medium", "fa_IR-amir-medium"].map(str::to_owned);
+        let menu = menu_voice_models(installed.to_vec(), Some(SynthesisEngine::Default));
+        for model in installed {
+            assert!(menu.contains(&model), "{model}");
+        }
+        for model in ["ja_JP-google-medium", "ko_KR-google-medium"] {
+            assert!(menu.iter().any(|offered| offered == model), "{model}");
+        }
+        // Google has no voice for this one, so it is offered only where Piper has a model for it.
+        assert!(!menu.iter().any(|model| model.starts_with("ka_GE-")));
+        assert_eq!(
+            menu.iter()
+                .filter(|model| model.starts_with("en_US-") || model.starts_with("fa_IR-"))
+                .count(),
+            2
+        );
+        assert_eq!(menu_voice_models(menu.clone(), None), menu);
     }
 
     #[test]
