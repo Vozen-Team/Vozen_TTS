@@ -81,7 +81,7 @@ fn guard(state: &StripeState, method: &Method) -> Option<Response> {
 fn live(state: &StripeState) -> bool {
     state.secret_key.starts_with("sk_live_") || state.secret_key.starts_with("rk_live_")
 }
-fn provider_id(id: &str, prefix: &str) -> bool {
+pub(super) fn provider_id(id: &str, prefix: &str) -> bool {
     id.starts_with(prefix)
         && id.len() <= 200
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

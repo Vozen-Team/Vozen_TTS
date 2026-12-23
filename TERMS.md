@@ -2,7 +2,7 @@
 
 > _type it, hear it._
 
-**Last updated:** 2026-12-22
+**Last updated:** 2026-12-23
 
 Vozen is an **open-source**, **self-hosted** Text-to-Speech (TTS) bot for Discord: each instance is run by an independent **operator**. By using a Vozen instance, you agree to these Terms. Because the software is self-hosted, the **instance operator** is responsible for its operation and for compliance with the applicable rules.
 
@@ -39,11 +39,12 @@ The official Vozen instance has two optional paid plans, **Vozen Plus** and **Vo
 
 - **Payment.** Stripe processes the payment. The price is the one shown at checkout before you pay.
 - **Renewal.** Paid plans are subscriptions. They renew automatically every month or every year, depending on the billing period you choose, until you cancel.
-- **Cancellation.** You can cancel at any time in your [Account](https://vozen.org/account/) on vozen.org, under **Manage subscription**. This stops the next renewal, and you keep access until the end of the period you already paid for.
+- **Cancellation.** You can cancel at any time in your [Account](https://vozen.org/account/) on vozen.org, under **Manage subscription**. This stops the next renewal, and you keep access until the end of the period you already paid for. Cancelling is different from a refund: it does not return a payment you already made.
 - **Smaller plan.** A change to a smaller plan starts at the end of the current paid period.
-- For a missing, defective, or misdescribed digital service, or to request a refund, contact the [support server](https://discord.gg/4kYw2WUbNN). Refunds for past Ko-fi purchases are handled by the operator.
+- **Refunds.** You can ask for a refund on the [support server](https://discord.gg/4kYw2WUbNN) as long as the plan has not been used. A plan counts as used once you activate it on a server or use a paid function after buying it. After that, the payment is not refunded. Rights that the law does not allow us to remove still apply, such as a remedy for a faulty service and, in the EU/EEA, the 14-day right of withdrawal where the legal conditions for it are met.
+- For a missing, defective, or misdescribed digital service, contact the [support server](https://discord.gg/4kYw2WUbNN). Refunds for past Ko-fi purchases are handled by the operator.
 - For past Ko-fi activations by verified Discord email or receipt, ticking the activation checkbox expressly asked the operator to begin providing the paid digital features immediately and acknowledged that any applicable 14-day withdrawal right is lost once performance begins, where all legal conditions for that loss are met. That acceptance remains recorded against each activated transaction under activation-terms version `2026-07-19`, and the site provided a downloadable confirmation after activation.
-- Nothing in these Terms limits mandatory consumer rights. In the EU/EEA, a 14-day withdrawal right may apply to your purchase. Statutory conformity remedies remain unaffected.
+- Nothing in these Terms limits mandatory consumer rights. Statutory conformity remedies remain unaffected.
 - Price or feature changes do not reduce the benefits already promised for a paid period. Material changes apply prospectively unless a platform's terms or applicable law require otherwise.
 - **Top.gg vote promotion.** Each eligible, verified top.gg vote grants **24 hours of Vozen Plus**. An account can receive at most **four rewards in a rolling 30-day window**, and vote rewards cannot extend Plus more than **48 hours ahead** of the current time. Delivery retries and test events never create an additional reward; paid subscriptions remain independent. The reward has no cash value, is not transferable, and may not be obtained through vote automation, alternate accounts used to evade the limit, or other abuse. Vozen may change or end the promotion prospectively, but will not shorten an already-active reward merely because the promotion ends.
 

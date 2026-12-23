@@ -465,6 +465,40 @@ mod tests {
     }
 
     #[test]
+    fn plan_whose_payment_was_taken_back_resolves_as_free_at_once() {
+        let now = 1_000_000;
+        let end = now + 60_000;
+        for (plan, seats) in [("plus", 1), ("premium", 2), ("max", 5)] {
+            let store = paid_stripe_store(plan, seats, now, end);
+            if plan != "plus" {
+                seat_operation(&store, "owner", "guild", true, now).unwrap();
+            }
+            let paid = vozen_store::StripePaidPlan {
+                invoice_id: "in_lab".into(),
+                issued_at: now,
+                starts_at: now,
+                plan: plan.into(),
+                seats,
+                canonical_previous_invoice: None,
+            };
+            assert!(
+                store
+                    .end_stripe_paid_period("sub_lab", None, &paid, end, now)
+                    .unwrap()
+            );
+            for guild in [None, Some("guild")] {
+                let resolved = resolve_for(&store, guild, now);
+                assert_eq!(resolved.plan, "free", "{plan} {guild:?}");
+                assert_eq!(resolved.expires_at_ms, None, "{plan} {guild:?}");
+            }
+            assert_eq!(
+                seat_operation(&store, "owner", "guild", true, now).unwrap_err(),
+                "no_pass"
+            );
+        }
+    }
+
+    #[test]
     fn vote_reward_expires_at_the_same_time_in_status_and_resolver() {
         let store = SqliteStore::open_in_memory().unwrap();
         // A vote is only counted for a real Discord user id.

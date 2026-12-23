@@ -1,7 +1,7 @@
 //! Isolated QA fixtures: no Stripe calls, real credentials, or production database.
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicI64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
@@ -70,9 +70,21 @@ fn fixture_with_clock(
     value: Option<Value>,
     clock: Arc<AtomicI64>,
 ) -> (Router, Arc<Mutex<SqliteStore>>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookup = Lookup {
+        value,
+        calls: calls.clone(),
+    };
+    let (app, store) = fixture_with_provider(Arc::new(lookup), clock);
+    (app, store, calls)
+}
+
+fn fixture_with_provider(
+    provider: Arc<dyn StripeSubscriptionLookup>,
+    clock: Arc<AtomicI64>,
+) -> (Router, Arc<Mutex<SqliteStore>>) {
     let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
     let price = "price_isolated_fixture".to_string();
-    let calls = Arc::new(AtomicUsize::new(0));
     let app = stripe_router_with_subscription_lookup(
         StripeApiConfig {
             origin: "https://bot.example.com".into(),
@@ -96,13 +108,10 @@ fn fixture_with_clock(
             identity_verifier: Arc::new(NoIdentity),
             now: Arc::new(move || clock.load(Ordering::SeqCst)),
         },
-        Arc::new(Lookup {
-            value,
-            calls: calls.clone(),
-        }),
+        provider,
     )
     .unwrap();
-    (app, store, calls)
+    (app, store)
 }
 
 fn event(id: &str, kind: &str, object: Value) -> Value {
@@ -1262,4 +1271,410 @@ async fn matching_legacy_and_current_invoice_ids_are_accepted() {
             .unwrap(),
         Some(NOW + DAY)
     );
+}
+
+/// Stripe as the refund and dispute events need it: `in_x` was paid by `pi_x`.
+#[derive(Default)]
+struct Billing {
+    subscription: Option<Value>,
+    invoices: Vec<Value>,
+    outage: AtomicBool,
+    refuse_cancel: AtomicBool,
+    shared_payment: AtomicBool,
+    cancelled: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl StripeSubscriptionLookup for Billing {
+    async fn retrieve(&self, _: &str) -> Result<Value, StripeLookupError> {
+        self.subscription
+            .clone()
+            .ok_or(StripeLookupError::Unavailable)
+    }
+    async fn get(&self, route: &str) -> Result<Value, StripeLookupError> {
+        if self.outage.load(Ordering::SeqCst) {
+            return Err(StripeLookupError::Unavailable);
+        }
+        let invoice = |id: &str| self.invoices.iter().find(|invoice| invoice["id"] == id);
+        if let Some(id) = route.strip_prefix("invoices/") {
+            return invoice(id).cloned().ok_or(StripeLookupError::NotFound);
+        }
+        if route == "charges/ch_qa" {
+            return Ok(json!({"id":"ch_qa","payment_intent":"pi_month"}));
+        }
+        let payment = route
+            .strip_prefix(
+                "invoice_payments?status=paid&payment[type]=payment_intent&payment[payment_intent]=pi_",
+            )
+            .expect("a known route");
+        let mut payments: Vec<_> = invoice(&format!("in_{payment}"))
+            .map(|invoice| json!({"id":"inpay_qa","status":"paid","invoice":invoice["id"]}))
+            .into_iter()
+            .collect();
+        if self.shared_payment.load(Ordering::SeqCst) {
+            payments.push(json!({"id":"inpay_shared","status":"paid","invoice":"in_shared"}));
+        }
+        Ok(json!({"object":"list","data":payments}))
+    }
+    async fn cancel(&self, id: &str) -> Result<(), StripeLookupError> {
+        if self.refuse_cancel.load(Ordering::SeqCst) {
+            return Err(StripeLookupError::Unavailable);
+        }
+        self.cancelled.lock().unwrap().push(id.into());
+        Ok(())
+    }
+}
+
+/// The invoice of an `invoice.paid` event as the pinned API version returns it.
+fn stored_invoice(paid: &Value) -> Value {
+    let mut invoice = paid["data"]["object"].clone();
+    let fields = invoice.as_object_mut().unwrap();
+    fields.remove("paid");
+    let subscription = fields.remove("subscription").unwrap();
+    invoice["parent"] = json!({"type":"subscription_details",
+        "subscription_details":{"subscription":subscription}});
+    invoice
+}
+
+fn refund(id: &str, payment: &str, amount: i64) -> Value {
+    event(
+        id,
+        "charge.refunded",
+        json!({"id":"ch_qa","customer":"cus_qa","payment_intent":payment,"amount":699,
+        "amount_captured":699,"amount_refunded":amount,"refunded":amount == 699}),
+    )
+}
+
+fn dispute(id: &str, kind: &str, status: &str) -> Value {
+    event(
+        id,
+        kind,
+        json!({"id":"du_qa","charge":"ch_qa","payment_intent":"pi_month","amount":699,
+        "status":status}),
+    )
+}
+
+/// One month of `plan` paid by `pi_month`, with a server on it. `others` are more invoices that
+/// Stripe knows.
+async fn billed_month(
+    plan: &str,
+    others: &[Value],
+    clock: Arc<AtomicI64>,
+) -> (Router, Arc<Mutex<SqliteStore>>, Arc<Billing>) {
+    let paid = priced_invoice("in_month", plan, NOW, NOW + 30 * DAY);
+    let billing = Arc::new(Billing {
+        invoices: std::iter::once(&paid)
+            .chain(others)
+            .map(stored_invoice)
+            .collect(),
+        ..Default::default()
+    });
+    let (app, store) = fixture_with_provider(billing.clone(), clock);
+    assert_eq!(send(&app, checkout()).await, StatusCode::OK);
+    assert_eq!(send(&app, paid).await, StatusCode::OK);
+    if plan != "plus" {
+        store
+            .lock()
+            .unwrap()
+            .activate_seat("user_qa", "guild_qa", NOW)
+            .unwrap();
+    }
+    assert!(plan_active(&store, NOW), "{plan}");
+    (app, store, billing)
+}
+
+fn plan_active(store: &Mutex<SqliteStore>, now: i64) -> bool {
+    let db = store.lock().unwrap();
+    db.is_user_premium("user_qa", now).unwrap() || db.is_guild_premium("guild_qa", now).unwrap()
+}
+
+fn subscription_status(store: &Mutex<SqliteStore>) -> String {
+    let db = store.lock().unwrap();
+    db.stripe_subscription("sub_qa").unwrap().unwrap().status
+}
+
+fn processed(store: &Mutex<SqliteStore>, event_id: &str) -> bool {
+    let db = store.lock().unwrap();
+    db.stripe_event_processed(event_id).unwrap()
+}
+
+fn fixed_clock() -> Arc<AtomicI64> {
+    Arc::new(AtomicI64::new(NOW))
+}
+
+#[tokio::test]
+async fn full_refund_or_lost_dispute_ends_the_plan_at_once_and_for_good() {
+    let refunded = refund("evt_refund", "pi_month", 699);
+    let lost = dispute("evt_lost", "charge.dispute.closed", "lost");
+    // Nobody can answer this one, so it is lost from the start.
+    let opened_lost = dispute("evt_opened_lost", "charge.dispute.created", "lost");
+    for plan in ["plus", "premium", "max"] {
+        for (first, second) in [
+            (&refunded, &lost),
+            (&lost, &refunded),
+            (&opened_lost, &lost),
+        ] {
+            let (app, store, billing) = billed_month(plan, &[], fixed_clock()).await;
+            // The same event can come twice, and a refund can follow a dispute.
+            for sent in [first, first, second] {
+                assert_eq!(send(&app, sent.clone()).await, StatusCode::OK);
+                assert!(!plan_active(&store, NOW), "{plan} {}", sent["type"]);
+                assert_eq!(subscription_status(&store), "canceled");
+                assert_eq!(*billing.cancelled.lock().unwrap(), ["sub_qa"]);
+            }
+            let updated = event(
+                "evt_updated",
+                "customer.subscription.updated",
+                json!({"id":"sub_qa","status":"active","current_period_end":(NOW+30*DAY)/1000}),
+            );
+            let mut paid_again = priced_invoice("in_month", plan, NOW, NOW + 30 * DAY);
+            paid_again["id"] = json!("evt_paid_again");
+            for late in [updated, paid_again] {
+                assert_eq!(send(&app, late.clone()).await, StatusCode::OK);
+                for now in [NOW, NOW + 15 * DAY] {
+                    assert!(!plan_active(&store, now), "{plan} {}", late["type"]);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn lost_dispute_without_a_payment_intent_is_found_by_its_charge() {
+    let (app, store, billing) = billed_month("premium", &[], fixed_clock()).await;
+    let mut lost = dispute("evt_lost", "charge.dispute.closed", "lost");
+    lost["data"]["object"]["payment_intent"] = Value::Null;
+    assert_eq!(send(&app, lost).await, StatusCode::OK);
+    assert!(!plan_active(&store, NOW));
+    assert_eq!(*billing.cancelled.lock().unwrap(), ["sub_qa"]);
+}
+
+#[tokio::test]
+async fn refund_of_a_payment_for_several_invoices_is_refused_and_changes_nothing() {
+    let (app, store, billing) = billed_month("premium", &[], fixed_clock()).await;
+    billing.shared_payment.store(true, Ordering::SeqCst);
+    let refunded = refund("evt_refund", "pi_month", 699);
+    assert_eq!(send(&app, refunded).await, StatusCode::BAD_REQUEST);
+    assert!(plan_active(&store, NOW));
+    assert!(!processed(&store, "evt_refund"));
+    assert!(billing.cancelled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn partial_refund_and_open_or_won_dispute_change_nothing() {
+    let (app, store, billing) = billed_month("premium", &[], fixed_clock()).await;
+    // None of these needs an answer from Stripe.
+    billing.outage.store(true, Ordering::SeqCst);
+    for sent in [
+        refund("evt_partial", "pi_month", 698),
+        dispute("evt_opened", "charge.dispute.created", "needs_response"),
+        dispute("evt_review", "charge.dispute.updated", "under_review"),
+        dispute("evt_won", "charge.dispute.closed", "won"),
+        dispute("evt_inquiry", "charge.dispute.closed", "warning_closed"),
+    ] {
+        assert_eq!(send(&app, sent.clone()).await, StatusCode::OK, "{sent}");
+        assert!(plan_active(&store, NOW), "{sent}");
+    }
+    assert_eq!(subscription_status(&store), "active");
+    assert!(billing.cancelled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn refund_of_an_earlier_period_changes_nothing() {
+    let end = NOW + 30 * DAY;
+    let renewal = priced_invoice("in_renewal", "premium", end, end + 30 * DAY);
+    let clock = fixed_clock();
+    let (app, store, billing) =
+        billed_month("premium", std::slice::from_ref(&renewal), clock.clone()).await;
+    let charged_at = end + 60 * 60 * 1_000;
+    clock.store(charged_at, Ordering::SeqCst);
+    // Before the renewal is charged and after it.
+    let early = refund("evt_early", "pi_month", 699);
+    let late = refund("evt_late", "pi_month", 699);
+    for sent in [early, renewal, late] {
+        assert_eq!(send_at(&app, sent, charged_at).await, StatusCode::OK);
+        assert!(plan_active(&store, charged_at));
+        assert_eq!(subscription_status(&store), "active");
+        assert!(billing.cancelled.lock().unwrap().is_empty());
+    }
+    let current = refund("evt_current", "pi_renewal", 699);
+    assert_eq!(send_at(&app, current, charged_at).await, StatusCode::OK);
+    assert!(!plan_active(&store, charged_at));
+    assert_eq!(*billing.cancelled.lock().unwrap(), ["sub_qa"]);
+}
+
+#[tokio::test]
+async fn refund_before_the_payment_event_never_opens_access() {
+    for checkout_first in [true, false] {
+        let paid = priced_invoice("in_month", "plus", NOW, NOW + 30 * DAY);
+        let billing = Arc::new(Billing {
+            subscription: Some(provider_subscription()),
+            invoices: vec![stored_invoice(&paid)],
+            ..Default::default()
+        });
+        let (app, store) = fixture_with_provider(billing.clone(), fixed_clock());
+        let refunded = refund("evt_refund", "pi_month", 699);
+        let events = if checkout_first {
+            [checkout(), refunded, paid]
+        } else {
+            [refunded, checkout(), paid]
+        };
+        for sent in events {
+            assert_eq!(send(&app, sent.clone()).await, StatusCode::OK, "{sent}");
+            assert!(!plan_active(&store, NOW), "{checkout_first} {sent}");
+        }
+        assert_eq!(subscription_status(&store), "canceled");
+        assert_eq!(*billing.cancelled.lock().unwrap(), ["sub_qa"]);
+    }
+}
+
+#[tokio::test]
+async fn refund_that_is_not_of_a_vozen_plan_is_accepted_and_changes_nothing() {
+    let mut other_product = priced_invoice("in_other", "plus", NOW, NOW + 30 * DAY);
+    other_product["data"]["object"]["subscription"] = json!("sub_other");
+    other_product["data"]["object"]["customer"] = json!("cus_other");
+    let mut single = stored_invoice(&other_product);
+    single["id"] = json!("in_single");
+    single["parent"] = Value::Null;
+    let mut subscription = provider_subscription();
+    subscription["id"] = json!("sub_other");
+    subscription["customer"] = json!("cus_other");
+    subscription["items"]["data"][0]["price"]["id"] = json!("price_of_another_product");
+    let billing = Arc::new(Billing {
+        subscription: Some(subscription),
+        invoices: vec![stored_invoice(&other_product), single],
+        ..Default::default()
+    });
+    let (app, store) = fixture_with_provider(billing.clone(), fixed_clock());
+    let mut without_payment = refund("evt_without_payment", "", 699);
+    without_payment["data"]["object"]["payment_intent"] = Value::Null;
+    for sent in [
+        refund("evt_other", "pi_other", 699),
+        refund("evt_single", "pi_single", 699),
+        refund("evt_no_invoice", "pi_shop", 699),
+        without_payment,
+    ] {
+        assert_eq!(send(&app, sent.clone()).await, StatusCode::OK, "{sent}");
+        assert!(processed(&store, sent["id"].as_str().unwrap()), "{sent}");
+    }
+    let db = store.lock().unwrap();
+    assert!(db.stripe_subscription("sub_other").unwrap().is_none());
+    assert!(db.stripe_paid_invoice_stamp("sub_other").unwrap().is_none());
+    assert!(billing.cancelled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_cancellation_ends_access_and_is_tried_again() {
+    // Stripe may only confirm it after the next period was announced.
+    let renewing = NOW + 30 * DAY + 60 * 60 * 1_000;
+    for confirmed_at in [NOW, renewing] {
+        let clock = fixed_clock();
+        let (app, store, billing) = billed_month("max", &[], clock.clone()).await;
+        billing.refuse_cancel.store(true, Ordering::SeqCst);
+        let refunded = refund("evt_refund", "pi_month", 699);
+        for _ in 0..2 {
+            assert_eq!(
+                send(&app, refunded.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!plan_active(&store, NOW));
+            assert!(!processed(&store, "evt_refund"));
+            // The account still shows the subscription that Stripe would renew.
+            assert_eq!(subscription_status(&store), "active");
+        }
+        clock.store(confirmed_at, Ordering::SeqCst);
+        if confirmed_at == renewing {
+            let announced = event(
+                "evt_renewing",
+                "customer.subscription.updated",
+                json!({"id":"sub_qa","status":"active","current_period_end":(NOW+60*DAY)/1000}),
+            );
+            let answer = send_at(&app, announced, confirmed_at).await;
+            assert_eq!(answer, StatusCode::OK);
+        }
+        billing.refuse_cancel.store(false, Ordering::SeqCst);
+        let answer = send_at(&app, refunded, confirmed_at).await;
+        assert_eq!(answer, StatusCode::OK);
+        assert!(processed(&store, "evt_refund"));
+        assert!(!plan_active(&store, confirmed_at));
+        assert_eq!(subscription_status(&store), "canceled");
+        assert_eq!(*billing.cancelled.lock().unwrap(), ["sub_qa"]);
+    }
+}
+
+#[tokio::test]
+async fn refund_after_the_subscription_was_cancelled_at_stripe_still_ends_access() {
+    for plan in ["plus", "premium", "max"] {
+        let (app, store, billing) = billed_month(plan, &[], fixed_clock()).await;
+        let deleted = event(
+            "evt_deleted",
+            "customer.subscription.deleted",
+            json!({"id":"sub_qa","status":"canceled","current_period_end":(NOW+30*DAY)/1000}),
+        );
+        assert_eq!(send(&app, deleted).await, StatusCode::OK);
+        assert!(plan_active(&store, NOW), "{plan} is paid until the end");
+        let refunded = refund("evt_refund", "pi_month", 699);
+        assert_eq!(send(&app, refunded).await, StatusCode::OK);
+        assert!(!plan_active(&store, NOW), "{plan}");
+        assert!(billing.cancelled.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn refund_during_a_stripe_outage_is_kept_for_later() {
+    let (app, store, billing) = billed_month("plus", &[], fixed_clock()).await;
+    billing.outage.store(true, Ordering::SeqCst);
+    let refunded = refund("evt_refund", "pi_month", 699);
+    assert_eq!(
+        send(&app, refunded.clone()).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(plan_active(&store, NOW));
+    assert!(!processed(&store, "evt_refund"));
+    billing.outage.store(false, Ordering::SeqCst);
+    assert_eq!(send(&app, refunded).await, StatusCode::OK);
+    assert!(!plan_active(&store, NOW));
+}
+
+#[tokio::test]
+async fn refund_keeps_the_other_plans_of_the_same_person() {
+    let mut second = priced_invoice("in_second", "plus", NOW, NOW + 30 * DAY);
+    let object = &mut second["data"]["object"];
+    object["subscription"] = json!("sub_second");
+    object["lines"]["data"][0]["parent"]["subscription_item_details"]["subscription"] =
+        json!("sub_second");
+    let (app, store, billing) =
+        billed_month("max", std::slice::from_ref(&second), fixed_clock()).await;
+    let mut session = checkout();
+    session["id"] = json!("evt_second_checkout");
+    session["data"]["object"]["subscription"] = json!("sub_second");
+    assert_eq!(send(&app, session).await, StatusCode::OK);
+    assert_eq!(send(&app, second).await, StatusCode::OK);
+    store
+        .lock()
+        .unwrap()
+        .grant_guild_pass("user_qa", 2, 30, "giveaway", NOW)
+        .unwrap();
+    let refunded = refund("evt_refund", "pi_month", 699);
+    assert_eq!(send(&app, refunded).await, StatusCode::OK);
+    let db = store.lock().unwrap();
+    assert!(db.is_user_premium("user_qa", NOW).unwrap());
+    let pass = db.premium_pass_at("user_qa", NOW).unwrap().unwrap();
+    assert_eq!((pass.seats, pass.source.as_str()), (2, "giveaway"));
+    assert_eq!(pass.expires_at, NOW + 30 * DAY);
+    let other = db.stripe_subscription("sub_second").unwrap().unwrap();
+    assert_eq!(other.status, "active");
+    assert_eq!(*billing.cancelled.lock().unwrap(), ["sub_qa"]);
+}
+
+#[tokio::test]
+async fn refund_from_an_api_version_that_names_the_invoice_ends_the_plan() {
+    for invoice in [json!("in_month"), json!({"id":"in_month"})] {
+        let (app, store, _) = billed_month("plus", &[], fixed_clock()).await;
+        let mut refunded = refund("evt_refund", "", 699);
+        refunded["data"]["object"]["payment_intent"] = Value::Null;
+        refunded["data"]["object"]["invoice"] = invoice;
+        assert_eq!(send(&app, refunded).await, StatusCode::OK);
+        assert!(!plan_active(&store, NOW));
+    }
 }

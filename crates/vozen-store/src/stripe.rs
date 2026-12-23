@@ -299,20 +299,7 @@ impl SqliteStore {
                     "invalid Stripe recovery context".into(),
                 ));
             }
-            transaction.execute(
-                "INSERT INTO stripe_subscription
-                 (subscription_id, customer_id, user_id, plan, seats, current_period_end, status, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(subscription_id) DO NOTHING",
-                params![subscription.subscription_id, subscription.customer_id, subscription.user_id,
-                    subscription.plan, subscription.seats, subscription.current_period_end, subscription.status, now],
-            )?;
-            verify_subscription_identity(
-                &transaction,
-                &subscription.subscription_id,
-                &subscription.customer_id,
-                &subscription.user_id,
-            )?;
+            insert_recovered(&transaction, subscription, now)?;
         }
 
         match input {
@@ -462,6 +449,75 @@ impl SqliteStore {
         Ok(StripeEventApplyOutcome::Applied)
     }
 
+    /// Ends the access that a subscription gave for a period whose payment was taken back. The paid
+    /// row stays with no time left, so the `invoice.paid` of that period cannot open it again when it
+    /// comes late or twice, while a later invoice still can. Returns false and changes nothing for
+    /// an invoice whose period is over or ends before the current one, as the last monthly invoice
+    /// does after a change to yearly. Repeating the call is safe. For the invoice of the paid row it
+    /// answers true until an invoice of a later period is paid, because the caller may still have to
+    /// cancel the subscription. `recovered` is only needed for a subscription that is not stored yet,
+    /// under the same rule as for a paid invoice.
+    pub fn end_stripe_paid_period(
+        &self,
+        subscription_id: &str,
+        recovered: Option<&StripeSubscriptionInput>,
+        paid: &StripePaidPlan,
+        period_end: i64,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        // Every early return drops the transaction, which undoes the insert below.
+        let transaction = self.connection().unchecked_transaction()?;
+        if let Some(subscription) = recovered {
+            insert_recovered(&transaction, subscription, now)?;
+        }
+        let (user_id, known_end): (String, i64) = transaction.query_row(
+            "SELECT user_id, current_period_end FROM stripe_subscription WHERE subscription_id=?1",
+            [subscription_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let stored: Option<(String, i64, i64)> = transaction
+            .query_row(
+                "SELECT invoice_id, issued_at, expires_at FROM stripe_paid_entitlement
+                 WHERE subscription_id=?1",
+                [subscription_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let already_ended = stored.as_ref().is_some_and(|(invoice_id, _, expires_at)| {
+            *expires_at == 0 && invoice_id == &paid.invoice_id
+        });
+        // A row that has already ended no longer tells its period; the subscription still does.
+        let current_end = stored
+            .as_ref()
+            .map(|(_, _, expires_at)| *expires_at)
+            .filter(|expires_at| *expires_at > 0)
+            .unwrap_or(known_end);
+        if !already_ended && (period_end <= now || period_end < current_end) {
+            return Ok(false);
+        }
+        if stored.is_none_or(|(_, issued_at, _)| paid.issued_at > issued_at) {
+            write_paid_plan(&transaction, subscription_id, &user_id, paid, 0)?;
+        } else {
+            transaction.execute(
+                "UPDATE stripe_paid_entitlement SET expires_at=0 WHERE subscription_id=?1",
+                [subscription_id],
+            )?;
+        }
+        // Grants from before the paid rows do not name their subscription. Only one that ends at
+        // the very moment this invoice paid for can have come from it.
+        let legacy = if paid.plan == "plus" {
+            "premium_user"
+        } else {
+            "premium_pass"
+        };
+        transaction.execute(
+            &format!("DELETE FROM {legacy} WHERE user_id=?1 AND source='stripe' AND expires_at=?2"),
+            params![user_id, period_end],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     pub fn stripe_event_processed(&self, event_id: &str) -> Result<bool, StoreError> {
         self.connection()
             .query_row(
@@ -508,6 +564,10 @@ fn apply_paid_plan(
             return Ok(()); // A historical invoice cannot replace the current paid projection.
         }
         if invoice == &paid.invoice_id {
+            // Refunded, lost in a dispute or revoked by the owner: this period stays ended.
+            if *expiry == 0 {
+                return Ok(());
+            }
             if issued != &paid.issued_at || plan != &paid.plan || expiry != &period_end {
                 return Err(StoreError::IntegrityCheck(
                     "conflicting Stripe invoice replay".into(),
@@ -538,14 +598,12 @@ fn apply_paid_plan(
     if period_end <= now {
         return Ok(());
     }
-    transaction.execute(
-        "INSERT INTO stripe_paid_entitlement (subscription_id,user_id,invoice_id,issued_at,starts_at,expires_at,plan,seats)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(subscription_id) DO UPDATE SET invoice_id=excluded.invoice_id,
-         issued_at=excluded.issued_at, starts_at=excluded.starts_at, expires_at=excluded.expires_at,
-         plan=excluded.plan, seats=excluded.seats",
-        params![subscription.subscription_id,subscription.user_id,paid.invoice_id,paid.issued_at,
-            paid.starts_at,period_end,paid.plan,paid.seats],
+    write_paid_plan(
+        transaction,
+        &subscription.subscription_id,
+        &subscription.user_id,
+        paid,
+        period_end,
     )?;
     transaction.execute(
         "UPDATE stripe_subscription SET plan=?2,seats=?3,current_period_end=?4,
@@ -553,6 +611,46 @@ fn apply_paid_plan(
         params![subscription.subscription_id,paid.plan,paid.seats,period_end,now],
     )?;
     Ok(())
+}
+
+fn write_paid_plan(
+    transaction: &rusqlite::Transaction<'_>,
+    subscription_id: &str,
+    user_id: &str,
+    paid: &StripePaidPlan,
+    expires_at: i64,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "INSERT INTO stripe_paid_entitlement (subscription_id,user_id,invoice_id,issued_at,starts_at,expires_at,plan,seats)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(subscription_id) DO UPDATE SET invoice_id=excluded.invoice_id,
+         issued_at=excluded.issued_at, starts_at=excluded.starts_at, expires_at=excluded.expires_at,
+         plan=excluded.plan, seats=excluded.seats",
+        params![subscription_id,user_id,paid.invoice_id,paid.issued_at,
+            paid.starts_at,expires_at,paid.plan,paid.seats],
+    )?;
+    Ok(())
+}
+
+fn insert_recovered(
+    transaction: &rusqlite::Transaction<'_>,
+    subscription: &StripeSubscriptionInput,
+    now: i64,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "INSERT INTO stripe_subscription
+         (subscription_id, customer_id, user_id, plan, seats, current_period_end, status, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(subscription_id) DO NOTHING",
+        params![subscription.subscription_id, subscription.customer_id, subscription.user_id,
+            subscription.plan, subscription.seats, subscription.current_period_end, subscription.status, now],
+    )?;
+    verify_subscription_identity(
+        transaction,
+        &subscription.subscription_id,
+        &subscription.customer_id,
+        &subscription.user_id,
+    )
 }
 
 fn verify_subscription_identity(
@@ -1166,6 +1264,225 @@ mod tests {
             store.user_premium_expiry("user_test").unwrap(),
             Some(NOW + 60_000)
         );
+    }
+
+    /// Takes back the payment of a paid plan, as a full refund or a lost dispute does.
+    fn take_back(store: &SqliteStore, paid: &StripeEventInput, now: i64) -> bool {
+        let StripeEventInput::InvoicePaidPlan {
+            subscription_id,
+            period_end,
+            paid,
+        } = paid
+        else {
+            panic!("fixture: a paid plan");
+        };
+        store
+            .end_stripe_paid_period(subscription_id, None, paid, period_end.unwrap(), now)
+            .unwrap()
+    }
+
+    fn has_plan(store: &SqliteStore, now: i64) -> bool {
+        let status = store.premium_status("user_test", now).unwrap();
+        status.plus_active || status.pass.is_some_and(|pass| pass.active)
+    }
+
+    #[test]
+    fn a_payment_taken_back_ends_its_period_for_good_but_not_a_later_one() {
+        for plan in ["plus", "premium", "max"] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            store
+                .apply_stripe_event_once("checkout", &checkout(), NOW)
+                .unwrap();
+            let end = NOW + 60_000;
+            let paid = paid_plan(plan, "in_paid", NOW, NOW, end);
+            store.apply_stripe_event_once("paid", &paid, NOW).unwrap();
+            assert!(has_plan(&store, NOW), "{plan}");
+            for repeat in 0..2 {
+                assert!(take_back(&store, &paid, NOW + 1), "{plan} {repeat}");
+                assert!(!has_plan(&store, NOW + 1), "{plan} {repeat}");
+            }
+            let updated = StripeEventInput::SubscriptionUpdated {
+                subscription_id: "sub_test".into(),
+                period_end: Some(end + 60_000),
+                status: Some("active".into()),
+            };
+            for (event, input) in [("paid_again", &paid), ("updated", &updated)] {
+                store
+                    .apply_stripe_event_once(event, input, NOW + 2)
+                    .unwrap();
+                assert!(!has_plan(&store, NOW + 2), "{plan} {event}");
+            }
+            // The cancellation at Stripe may only succeed after the next period was announced.
+            for now in [NOW + 3, end] {
+                assert!(take_back(&store, &paid, now), "{plan} {now}");
+                assert!(!has_plan(&store, now), "{plan} {now}");
+            }
+            let renewal = paid_plan(plan, "in_renewal", end, end, end + 60_000);
+            store
+                .apply_stripe_event_once("renewal", &renewal, end)
+                .unwrap();
+            assert!(has_plan(&store, end), "{plan} paid again");
+            assert!(!take_back(&store, &paid, end), "{plan} earlier period");
+            assert!(has_plan(&store, end), "{plan} paid again");
+        }
+    }
+
+    #[test]
+    fn a_payment_of_an_earlier_period_taken_back_changes_nothing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .apply_stripe_event_once("checkout", &checkout(), NOW)
+            .unwrap();
+        let end = NOW + 60_000;
+        let first = paid_plan("plus", "in_first", NOW, NOW, end);
+        store.apply_stripe_event_once("first", &first, NOW).unwrap();
+        // The period is over and its renewal is being charged.
+        assert!(!take_back(&store, &first, end));
+        assert!(has_plan(&store, end));
+        // A yearly plan bought in the middle of the month covers a longer period.
+        let yearly = paid_plan("plus", "in_yearly", NOW + 1, NOW + 1, NOW + 900_000);
+        store
+            .apply_stripe_event_once("yearly", &yearly, NOW + 1)
+            .unwrap();
+        assert!(!take_back(&store, &first, NOW + 2));
+        assert!(has_plan(&store, NOW + 2));
+        assert_eq!(
+            store.user_premium_expiry("user_test").unwrap(),
+            Some(NOW + 900_000 + STRIPE_RENEWAL_GRACE_MS)
+        );
+        // Only the yearly payment ends it, and the monthly one still changes nothing afterwards.
+        assert!(take_back(&store, &yearly, NOW + 3));
+        assert!(!has_plan(&store, NOW + 3));
+        assert!(!take_back(&store, &first, NOW + 4));
+    }
+
+    #[test]
+    fn a_first_payment_taken_back_after_an_upgrade_in_its_period_ends_the_plan() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .apply_stripe_event_once("checkout", &checkout(), NOW)
+            .unwrap();
+        let end = NOW + 60_000;
+        let first = paid_plan("plus", "in_first", NOW, NOW, end);
+        let upgrade = paid_plan("max", "in_upgrade", NOW + 1, NOW + 1, end);
+        store.apply_stripe_event_once("first", &first, NOW).unwrap();
+        store
+            .apply_stripe_event_once("upgrade", &upgrade, NOW + 1)
+            .unwrap();
+        for repeat in 0..2 {
+            assert!(take_back(&store, &first, NOW + 2), "{repeat}");
+        }
+        for (event, input) in [("first_again", &first), ("upgrade_again", &upgrade)] {
+            store
+                .apply_stripe_event_once(event, input, NOW + 3)
+                .unwrap();
+            assert!(!has_plan(&store, NOW + 3), "{event}");
+        }
+    }
+
+    #[test]
+    fn a_payment_taken_back_before_it_is_known_never_opens_access() {
+        let end = NOW + 60_000;
+        let paid = paid_plan("plus", "in_paid", NOW, NOW, end);
+        let StripeEventInput::InvoicePaidPlan { paid: line, .. } = &paid else {
+            panic!("fixture: a paid plan");
+        };
+        for current_period_end in [end, end + 60_000] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            let context = StripeSubscriptionInput {
+                current_period_end,
+                ..subscription("sub_test", "cus_test", "plus", "active", NOW)
+            };
+            let ended = store
+                .end_stripe_paid_period("sub_test", Some(&context), line, end, NOW)
+                .unwrap();
+            assert_eq!(ended, current_period_end == end);
+            // An earlier period leaves no trace, not even the subscription.
+            assert_eq!(
+                store.stripe_subscription("sub_test").unwrap().is_some(),
+                ended
+            );
+            if ended {
+                store
+                    .apply_stripe_event_once("checkout", &checkout(), NOW + 1)
+                    .unwrap();
+                store
+                    .apply_stripe_event_once("paid", &paid, NOW + 1)
+                    .unwrap();
+                assert!(!has_plan(&store, NOW + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_payment_taken_back_keeps_every_other_benefit() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .apply_stripe_event_once("checkout", &checkout(), NOW)
+            .unwrap();
+        let end = NOW + 60_000;
+        let paid = paid_plan("max", "in_paid", NOW, NOW, end);
+        store.apply_stripe_event_once("paid", &paid, NOW).unwrap();
+        store
+            .grant_guild_pass("user_test", 2, 30, "giveaway", NOW)
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO vote_reward (user_id, rewarded_at) VALUES ('user_test', ?1)",
+                [NOW],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .premium_pass_at("user_test", NOW)
+                .unwrap()
+                .unwrap()
+                .seats,
+            5
+        );
+        assert!(take_back(&store, &paid, NOW));
+        let pass = store.premium_pass_at("user_test", NOW).unwrap().unwrap();
+        assert_eq!((pass.seats, pass.source.as_str()), (2, "giveaway"));
+        assert!(pass.expires_at > end);
+        assert!(store.is_user_premium("user_test", NOW).unwrap());
+    }
+
+    #[test]
+    fn a_payment_taken_back_removes_only_the_older_grant_with_the_same_end() {
+        let end = NOW + 60_000;
+        for (plan, source, expires_at, kept) in [
+            ("plus", "stripe", end, false),
+            ("plus", "stripe", end + 1, true),
+            ("plus", "manual", end, true),
+            ("premium", "stripe", end, false),
+            ("premium", "stripe", end + 1, true),
+            ("premium", "kofi", end, true),
+        ] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            store
+                .upsert_stripe_subscription(&subscription(
+                    "sub_test", "cus_test", plan, "active", NOW,
+                ))
+                .unwrap();
+            let grant = if plan == "plus" {
+                "INSERT INTO premium_user (user_id, expires_at, source) VALUES ('user_test', ?1, ?2)"
+            } else {
+                "INSERT INTO premium_pass (user_id, seats, expires_at, source) VALUES ('user_test', 2, ?1, ?2)"
+            };
+            store
+                .connection()
+                .execute(grant, params![expires_at, source])
+                .unwrap();
+            assert!(has_plan(&store, NOW));
+            let paid = paid_plan(plan, "in_old", NOW, NOW, end);
+            assert!(take_back(&store, &paid, NOW));
+            assert_eq!(
+                has_plan(&store, NOW),
+                kept,
+                "{plan} {source} until {expires_at}"
+            );
+        }
     }
 
     #[test]

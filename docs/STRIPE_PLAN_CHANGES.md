@@ -46,6 +46,46 @@ an outage never looks like an account without a subscription. A subscription tha
 cannot be changed is listed with a `reason`: `cancelling` (renewal already cancelled),
 `discount` or `other`.
 
+## Refunds and lost disputes
+
+- A full refund of a payment for the current period ends the plan at once and cancels
+  the subscription in Stripe, without a credit or a final invoice. Partial refunds that
+  add up to the whole payment count as a full one. A partial refund changes nothing.
+- A lost dispute does the same as a full refund, whatever the disputed amount. A dispute
+  with any other status changes nothing. If Stripe later turns a lost dispute into a won
+  one, the plan does not come back by itself.
+- A payment for a period that is over, or that ends before the current one, changes
+  nothing. Votes, gifts and other subscriptions of the same person always stay.
+- After an upgrade that keeps the period, such as Plus to Max on monthly billing, a full
+  refund of either payment ends the plan. Vozen does not refund the other one. After a
+  change from monthly to yearly, refunding the monthly payment changes nothing and
+  refunding the yearly one ends the plan.
+
+The Stripe endpoint for `/webhook/stripe` needs `charge.refunded` and
+`charge.dispute.closed` switched on, next to the events already used:
+`checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`,
+`customer.subscription.updated` and `customer.subscription.deleted`. Switch on
+`charge.dispute.created` too. Some disputes cannot be answered and [open as lost](https://docs.stripe.com/disputes/how-disputes-work),
+and Stripe does not say whether `charge.dispute.closed` follows. A restricted key needs
+to read Invoices and write Subscriptions, as plan changes already do. It also needs to
+read Charges, for a dispute that does not name its payment.
+
+`access ended but the subscription is not cancelled at Stripe` in the log means that the
+person has no plan, but Stripe would still charge the next period, and that payment would
+open the plan again. The line names the subscription. Stripe sends the event again for up
+to three days and Vozen repeats the cancellation, so a single line needs no action. If it
+keeps coming, check that the key can write Subscriptions. If the subscription is still
+active in Stripe, cancel it there immediately, without proration. The
+`customer.subscription.deleted` event then closes it in Vozen.
+
+Two rare cases need a look in Stripe:
+
+- After an upgrade that keeps the period, the first payment is refunded and Stripe does not
+  confirm the cancellation before it announces the next period. Vozen then stops repeating
+  the cancellation, so the subscription stays active in Stripe although access has ended.
+- Stripe accepts a refund and the bank rejects it later. The plan has already ended and does
+  not come back by itself.
+
 ## Data and rollback
 
 `stripe_paid_entitlement` is additive and records the latest paid invoice/period per

@@ -12,7 +12,8 @@ pub const STRIPE_RENEWAL_GRACE_MS: i64 = 72 * 60 * 60 * 1_000;
 
 /// SQL for the time access ends on a `stripe_paid_entitlement p` row. The stored `expires_at`
 /// stays the paid-through date, because invoices are ordered by it. The renewal grace never
-/// covers a subscription that is not live, nor a plan revoked by the owner (`expires_at` 0).
+/// covers a subscription that is not live, nor a plan that was refunded, lost in a dispute or
+/// revoked by the owner (`expires_at` 0).
 pub(crate) fn stripe_access_until() -> String {
     format!(
         "(p.expires_at + CASE WHEN p.expires_at > 0 AND EXISTS (
@@ -24,7 +25,8 @@ pub(crate) fn stripe_access_until() -> String {
 
 // Stripe's paid projection is separate from manual/Ko-fi grants. Legacy aggregates have no
 // subscription provenance: retain their original paid-through time rather than attributing
-// them to (and revoking them with) an unrelated subscription. Nothing extends them here.
+// them to (and revoking them with) an unrelated subscription. Nothing extends them here. Only a
+// payment taken back for a period with the very same end removes one (`end_stripe_paid_period`).
 // `expires_at` is when access ends; `paid_until` is the date to show.
 pub(crate) fn pass_sources() -> String {
     format!(

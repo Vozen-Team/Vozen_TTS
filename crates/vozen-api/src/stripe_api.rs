@@ -309,6 +309,14 @@ pub enum StripeLookupError {
 #[async_trait::async_trait]
 pub trait StripeSubscriptionLookup: Send + Sync {
     async fn retrieve(&self, subscription_id: &str) -> Result<Value, StripeLookupError>;
+    /// Reads any other object or list by its route.
+    async fn get(&self, _route: &str) -> Result<Value, StripeLookupError> {
+        Err(StripeLookupError::Unavailable)
+    }
+    /// Ends the subscription now, without a final invoice, a credit or a refund.
+    async fn cancel(&self, _subscription_id: &str) -> Result<(), StripeLookupError> {
+        Err(StripeLookupError::Unavailable)
+    }
     async fn schedule(&self, _schedule_id: &str) -> Result<Value, ()> {
         Err(())
     }
@@ -351,6 +359,24 @@ struct ProviderSubscriptionLookup {
 }
 
 impl ProviderSubscriptionLookup {
+    async fn lookup_call(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, StripeLookupError> {
+        let response = request
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .basic_auth(&self.secret, Some(""))
+            .send()
+            .await
+            .map_err(|_| StripeLookupError::Unavailable)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(StripeLookupError::NotFound);
+        }
+        response
+            .error_for_status()
+            .map_err(|_| StripeLookupError::Unavailable)
+    }
+
     async fn checkout_call(
         &self,
         request: reqwest::RequestBuilder,
@@ -467,23 +493,18 @@ impl StripeSubscriptionLookup for ProviderSubscriptionLookup {
             .map_err(|_| ())
     }
     async fn retrieve(&self, subscription_id: &str) -> Result<Value, StripeLookupError> {
-        let response = self
-            .client
-            .get(format!("{STRIPE_API}/subscriptions/{subscription_id}"))
-            .header("Stripe-Version", STRIPE_API_VERSION)
-            .basic_auth(&self.secret, Some(""))
-            .send()
-            .await
-            .map_err(|_| StripeLookupError::Unavailable)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(StripeLookupError::NotFound);
-        }
-        response
-            .error_for_status()
-            .map_err(|_| StripeLookupError::Unavailable)?
+        self.get(&format!("subscriptions/{subscription_id}")).await
+    }
+    async fn get(&self, route: &str) -> Result<Value, StripeLookupError> {
+        self.lookup_call(self.client.get(format!("{STRIPE_API}/{route}")))
+            .await?
             .json()
             .await
             .map_err(|_| StripeLookupError::Unavailable)
+    }
+    async fn cancel(&self, subscription_id: &str) -> Result<(), StripeLookupError> {
+        let url = format!("{STRIPE_API}/subscriptions/{subscription_id}");
+        self.lookup_call(self.client.delete(url)).await.map(|_| ())
     }
 }
 
@@ -1182,6 +1203,9 @@ async fn apply_webhook(state: &StripeState, event: &Value) -> Result<(), Webhook
     if webhook_store(state, |db| db.stripe_event_processed(event_id))? {
         return Ok(());
     }
+    if payment_taken_back(event_type, &object) {
+        input = end_reversed_plan(state, event_id, &object).await?;
+    }
     let mut ignore_paid_invoice = false;
     if let StripeEventInput::InvoicePaidPlan {
         subscription_id,
@@ -1244,42 +1268,8 @@ async fn apply_webhook(state: &StripeState, event: &Value) -> Result<(), Webhook
             }
             None
         } else {
-            if !subscription_id.starts_with("sub_")
-                || subscription_id.len() > 200
-                || !subscription_id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            {
-                return Err(WebhookRefusal::invalid("invalid subscription id"));
-            }
-            let Some(customer) = object
-                .get("customer")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            else {
-                return Err(WebhookRefusal::invalid("invoice missing customer"));
-            };
-            let mut value = state
-                .subscription_lookup
-                .retrieve(subscription_id)
-                .await
-                .map_err(|_| WebhookRefusal::unsettled("subscription lookup failed"))?;
-            if matches!(input, StripeEventInput::InvoicePaidPlan { .. }) {
-                // Portal changes do not rewrite Checkout metadata. Only the configured Price
-                // identifies today's plan; the immutable Discord identity still comes from Stripe.
-                let Some((plan, seats)) = value
-                    .pointer("/items/data/0/price/id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| state.prices.plan_for_price(id))
-                else {
-                    return Err(WebhookRefusal::invalid("unknown subscription price"));
-                };
-                value["metadata"]["plan"] = json!(plan);
-                value["metadata"]["seats"] = json!(seats.to_string());
-            }
-            let recovered = recovered_subscription(&value, subscription_id, customer, state)
-                .ok_or_else(|| WebhookRefusal::invalid("subscription cannot be recovered"))?;
-            Some(recovered)
+            let priced = matches!(input, StripeEventInput::InvoicePaidPlan { .. });
+            Some(recover_subscription(state, subscription_id, &object, priced).await?)
         }
     } else {
         None
@@ -1296,6 +1286,215 @@ async fn apply_webhook(state: &StripeState, event: &Value) -> Result<(), Webhook
         log_duplicate_subscription(state, event_id, &input);
     }
     Ok(())
+}
+
+/// Reads the subscription of an invoice from Stripe when it is not stored yet.
+async fn recover_subscription(
+    state: &StripeState,
+    subscription_id: &str,
+    invoice: &Value,
+    priced: bool,
+) -> Result<StripeSubscriptionInput, WebhookRefusal> {
+    if !plan_changes::provider_id(subscription_id, "sub_") {
+        return Err(WebhookRefusal::invalid("invalid subscription id"));
+    }
+    let Some(customer) = invoice
+        .get("customer")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(WebhookRefusal::invalid("invoice missing customer"));
+    };
+    let mut value = state
+        .subscription_lookup
+        .retrieve(subscription_id)
+        .await
+        .map_err(|_| WebhookRefusal::unsettled("subscription lookup failed"))?;
+    if priced {
+        // Portal changes do not rewrite Checkout metadata. Only the configured Price
+        // identifies today's plan; the immutable Discord identity still comes from Stripe.
+        let Some((plan, seats)) = value
+            .pointer("/items/data/0/price/id")
+            .and_then(Value::as_str)
+            .and_then(|id| state.prices.plan_for_price(id))
+        else {
+            return Err(WebhookRefusal::invalid("unknown subscription price"));
+        };
+        value["metadata"]["plan"] = json!(plan);
+        value["metadata"]["seats"] = json!(seats.to_string());
+    }
+    recovered_subscription(&value, subscription_id, customer, state)
+        .ok_or_else(|| WebhookRefusal::invalid("subscription cannot be recovered"))
+}
+
+/// Whether the event takes a payment back: a full refund, or a lost dispute of any amount, because a
+/// currency conversion can make the disputed amount lower than the payment. A partial refund, and a
+/// dispute with any other status, take nothing back.
+fn payment_taken_back(event_type: &str, object: &Value) -> bool {
+    match event_type {
+        "charge.refunded" => object.get("refunded").and_then(Value::as_bool) == Some(true),
+        // A dispute that nobody can answer can already be lost when it is created.
+        "charge.dispute.created" | "charge.dispute.closed" => {
+            object.get("status").and_then(Value::as_str) == Some("lost")
+        }
+        _ => false,
+    }
+}
+
+/// The id of a linked object, which Stripe sends as text or as the whole object.
+fn linked_id<'a>(value: Option<&'a Value>, prefix: &str) -> Option<&'a str> {
+    let value = value?;
+    value
+        .as_str()
+        .or_else(|| value.get("id")?.as_str())
+        .filter(|id| plan_changes::provider_id(id, prefix))
+}
+
+/// The payment intent of a charge or a dispute. Stripe can leave it out of a dispute, and then the
+/// disputed charge names it.
+async fn payment_intent_of(
+    state: &StripeState,
+    object: &Value,
+) -> Result<Option<String>, WebhookRefusal> {
+    if let Some(payment) = linked_id(object.get("payment_intent"), "pi_") {
+        return Ok(Some(payment.to_owned()));
+    }
+    let charge = object.get("charge");
+    let Some(id) = linked_id(charge, "ch_").or_else(|| linked_id(charge, "py_")) else {
+        return Ok(None);
+    };
+    let charge = state
+        .subscription_lookup
+        .get(&format!("charges/{id}"))
+        .await
+        .map_err(|_| WebhookRefusal::unsettled("charge lookup failed"))?;
+    Ok(linked_id(charge.get("payment_intent"), "pi_").map(str::to_owned))
+}
+
+/// The invoice that a charge or a dispute belongs to, or `None` for a payment without one. Old API
+/// versions name it on the charge. Since Basil only the invoice payments link the two.
+async fn invoice_of_payment(
+    state: &StripeState,
+    object: &Value,
+) -> Result<Option<Value>, WebhookRefusal> {
+    let mut invoice = linked_id(object.get("invoice"), "in_").map(str::to_owned);
+    if invoice.is_none()
+        && let Some(payment) = payment_intent_of(state, object).await?
+    {
+        let route = format!(
+            "invoice_payments?status=paid&payment[type]=payment_intent&payment[payment_intent]={payment}"
+        );
+        let payments = state
+            .subscription_lookup
+            .get(&route)
+            .await
+            .map_err(|_| WebhookRefusal::unsettled("payment lookup failed"))?;
+        let mut invoices = payments
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|paid| linked_id(paid.get("invoice"), "in_"));
+        let first = invoices.next().flatten();
+        // Stripe allows one payment for several invoices. No Vozen plan is paid like that.
+        if invoices.any(|other| other != first) {
+            return Err(WebhookRefusal::invalid("payment of several invoices"));
+        }
+        invoice = first.map(str::to_owned);
+    }
+    let Some(id) = invoice else {
+        return Ok(None);
+    };
+    state
+        .subscription_lookup
+        .get(&format!("invoices/{id}"))
+        .await
+        .map(Some)
+        .map_err(|_| WebhookRefusal::unsettled("invoice lookup failed"))
+}
+
+/// Ends the plan when a payment for its current period was refunded or lost, and stops its
+/// subscription at Stripe, which would otherwise charge the next period. After an upgrade that keeps
+/// the period, the first payment and the upgrade both count. After a change from monthly to yearly
+/// only the yearly payment does. Access ends first. When Stripe does not confirm the cancellation
+/// the event is refused, so Stripe sends it again and both steps repeat safely.
+async fn end_reversed_plan(
+    state: &StripeState,
+    event_id: &str,
+    object: &Value,
+) -> Result<StripeEventInput, WebhookRefusal> {
+    let unchanged = |reason: &str| {
+        eprintln!(
+            "[stripe] refund or lost dispute ends no plan event_id={event_id} reason={reason:?}"
+        );
+        Ok(StripeEventInput::Ignored)
+    };
+    let Some(invoice) = invoice_of_payment(state, object).await? else {
+        return unchanged("payment without an invoice");
+    };
+    let Ok(subscription_id) = invoice_subscription_id(&invoice) else {
+        return unchanged("invoice without a subscription");
+    };
+    let known = webhook_store(state, |db| db.stripe_subscription(subscription_id))?;
+    let (status, recovered) = match known {
+        Some(known) => {
+            if invoice.get("customer").and_then(Value::as_str) != Some(known.customer_id.as_str()) {
+                return Err(WebhookRefusal::invalid("customer mismatch"));
+            }
+            (known.status, None)
+        }
+        // The refund can arrive before the payment does. Anything that is not a Vozen plan ends here.
+        None => match recover_subscription(state, subscription_id, &invoice, true).await {
+            Ok(found) => (found.status.clone(), Some(found)),
+            Err(refusal) if refusal.status == StatusCode::BAD_REQUEST => {
+                return unchanged("unknown subscription");
+            }
+            Err(refusal) => return Err(refusal),
+        },
+    };
+    let refused =
+        |reason: &str| WebhookRefusal::invalid(format!("{reason} subscription={subscription_id}"));
+    let Some(StripeEventInput::InvoicePaidPlan {
+        period_end: Some(period_end),
+        paid,
+        ..
+    }) = paid_invoice_plan(&invoice, &state.prices).map_err(|reason| refused(&reason))?
+    else {
+        return Err(refused("invoice without a price"));
+    };
+    let ended = webhook_store(state, |db| {
+        db.end_stripe_paid_period(
+            subscription_id,
+            recovered.as_ref(),
+            &paid,
+            period_end,
+            (state.now)(),
+        )
+    })?;
+    if !ended {
+        return unchanged("invoice of a period that is not the current one");
+    }
+    if !matches!(status.as_str(), "canceled" | "incomplete_expired") {
+        match state.subscription_lookup.cancel(subscription_id).await {
+            // Stripe answers 404 for a subscription that was already cancelled. Its reference does
+            // not say so. With any other answer the event is refused until the
+            // `customer.subscription.deleted` event stores the cancellation.
+            Ok(()) | Err(StripeLookupError::NotFound) => {}
+            Err(StripeLookupError::Unavailable) => {
+                return Err(WebhookRefusal::unsettled(format!(
+                    "access ended but the subscription is not cancelled at Stripe subscription={subscription_id}"
+                )));
+            }
+        }
+    }
+    eprintln!(
+        "[stripe] refund or lost dispute ended the plan event_id={event_id} subscription={subscription_id}"
+    );
+    Ok(StripeEventInput::SubscriptionUpdated {
+        subscription_id: subscription_id.into(),
+        period_end: None,
+        status: Some("canceled".into()),
+    })
 }
 
 /// A restart forgets the open Checkout Sessions, so two of them can still both be paid. This only
