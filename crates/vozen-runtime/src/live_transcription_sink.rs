@@ -41,10 +41,10 @@ use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, ReceivedUtterance, SongbirdVoiceReceiver,
-    TranscriptionSessionCommand, VoiceReceiver, VoiceResponseLocalizer,
+    TranscriptionSessionCommand, VoiceReceiver, VoiceResponseLocalizer, note_command_outcome,
     parse_transcription_session_command,
 };
-use vozen_store::SqliteStore;
+use vozen_store::{CommandFailure, CommandOutcome, SqliteStore};
 
 use crate::{
     system_now_ms, transcription_adapter::AttachmentTranscriber,
@@ -683,6 +683,8 @@ impl LiveTranscriptionGatewaySink {
         {
             Ok(message) => message,
             Err(_) => {
+                // The failure text is rendered before every start, so its key says nothing.
+                note_command_outcome(CommandOutcome::Failed(CommandFailure::Discord));
                 songbird_receiver.stop();
                 if let Some(call) = manager.get(guild_id) {
                     let mut handler = call.lock().await;

@@ -48,14 +48,17 @@ use vozen_discord::{
     QueueControlInvocation, QueueControlOutcome, QueueControlService, RandomizerCommand,
     RandomizerSession, RejoinChannelState, RenderedGameAction, SongbirdCommandPlayback,
     SongbirdVoiceSessionTransport, VoiceResponseLocalizer, build_greeting, collect_message_media,
-    consume_planned_rejoin_marker, is_join_into_channel, parse_amount_component_id,
-    parse_cast_component_id, parse_fill_component_id, parse_game_play_command,
-    parse_game_stop_command, parse_modal_options, parse_queue_command, parse_randomizer_command,
-    parse_setup_command, parse_speak_message_command, pick_option, render_game_action,
-    render_game_channel_result, render_game_finish, should_stay_in_empty_call,
+    consume_planned_rejoin_marker, is_join_into_channel, note_command_outcome,
+    parse_amount_component_id, parse_cast_component_id, parse_fill_component_id,
+    parse_game_play_command, parse_game_stop_command, parse_modal_options, parse_queue_command,
+    parse_randomizer_command, parse_setup_command, parse_speak_message_command, pick_option,
+    render_game_action, render_game_channel_result, render_game_finish, should_stay_in_empty_call,
 };
 use vozen_store::CommunityPromoKind;
-use vozen_store::{GuildConfigPatch, RuntimeBatchBuffer, SqliteStore, is_birthday_on, utc_day_key};
+use vozen_store::{
+    CommandFailure, CommandOutcome, CommandRefusal, GuildConfigPatch, RuntimeBatchBuffer,
+    SqliteStore, is_birthday_on, utc_day_key,
+};
 
 use crate::ui::{color_for_content, danger_embed, message_embed};
 use crate::{
@@ -2768,6 +2771,7 @@ impl CoreVoiceGatewaySink {
         let parsed = match parse_randomizer_command(&command.data) {
             Ok(parsed) => parsed,
             Err(_) => {
+                note_command_outcome(CommandOutcome::Refused(CommandRefusal::BadInput));
                 command.create_response(context, CreateInteractionResponse::Message(
                     CreateInteractionResponseMessage::new()
                         .content("Choose a language and voice engine in `/randomizer`, and provide at least two options.")
@@ -4571,6 +4575,7 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(_)) => {
                     eprintln!("[setup] setup flow failed after claiming the interaction");
+                    note_command_outcome(CommandOutcome::Failed(CommandFailure::Internal));
                     command
                         .edit_response(
                             &context,
@@ -4586,6 +4591,7 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                 }
                 Err(_) => {
                     eprintln!("[setup] setup flow timed out after claiming the interaction");
+                    note_command_outcome(CommandOutcome::Failed(CommandFailure::Timeout));
                     command
                         .edit_response(
                             &context,

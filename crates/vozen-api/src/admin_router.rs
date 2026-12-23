@@ -252,13 +252,30 @@ async fn admin_request(
             }
         }
         ("/api/admin/growth", Method::GET) => {
-            let Ok((from_day, to_day)) = growth_range(&uri, (state.now)()) else {
+            let Ok((commands, from_day, to_day)) = growth_query(&uri, (state.now)()) else {
                 return response(
                     StatusCode::BAD_REQUEST,
                     json!({"error":"bad_range"}),
                     &state,
                 );
             };
+            if commands {
+                // The report adds up many rows, so it never runs on an async thread.
+                let api = state.api.clone();
+                let report = move || api.command_usage(&from_day, &to_day);
+                let Ok(Ok(usage)) = tokio::task::spawn_blocking(report).await else {
+                    return response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error":"internal"}),
+                        &state,
+                    );
+                };
+                return response(
+                    StatusCode::OK,
+                    serde_json::to_value(usage).unwrap_or_else(|_| json!({"error":"internal"})),
+                    &state,
+                );
+            }
             match state.api.growth(&from_day, &to_day) {
                 Ok(growth) => response(
                     StatusCode::OK,
@@ -273,7 +290,8 @@ async fn admin_request(
             }
         }
         ("/api/admin/web-analytics", Method::GET) => {
-            let Ok((from_day, to_day)) = growth_range(&uri, (state.now)()) else {
+            let query = uri.query().unwrap_or_default();
+            let Ok((from_day, to_day)) = growth_range(query, (state.now)()) else {
                 return response(
                     StatusCode::BAD_REQUEST,
                     json!({"error":"bad_range"}),
@@ -466,16 +484,28 @@ fn grant_error(error: AdminGrantError) -> &'static str {
     }
 }
 
-fn growth_range(uri: &Uri, now: i64) -> Result<(String, String), ()> {
-    let mut from = None;
-    let mut to = None;
-    let mut product = None;
-    for pair in uri
+/// Only the growth route has a second view, and true asks for it. The view is taken out before the
+/// range check, which the web analytics share and which refuses every other name.
+fn growth_query(uri: &Uri, now: i64) -> Result<(bool, String, String), ()> {
+    let (views, range): (Vec<&str>, Vec<&str>) = uri
         .query()
         .unwrap_or_default()
         .split('&')
-        .filter(|pair| !pair.is_empty())
-    {
+        .partition(|pair| pair.starts_with("view="));
+    let commands = match views.as_slice() {
+        [] => false,
+        ["view=commands"] => true,
+        _ => return Err(()),
+    };
+    let (from, to) = growth_range(&range.join("&"), now)?;
+    Ok((commands, from, to))
+}
+
+fn growth_range(query: &str, now: i64) -> Result<(String, String), ()> {
+    let mut from = None;
+    let mut to = None;
+    let mut product = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let Some((key, value)) = pair.split_once('=') else {
             return Err(());
         };
@@ -607,8 +637,14 @@ mod tests {
     };
     use async_trait::async_trait;
     use axum::{body::Body, body::to_bytes, http::Request};
+    use std::{
+        collections::BTreeSet,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     use tower::ServiceExt;
-    use vozen_store::SqliteStore;
+    use vozen_store::{
+        CommandKind, CommandOutcome, CommandRefusal, CommandRun, RegisteredCommand, SqliteStore,
+    };
 
     const OWNER: &str = "100000000000000001";
     const CLIENT: &str = "100000000000000003";
@@ -678,6 +714,18 @@ mod tests {
             resolve_talker_profiles: None,
             local_day: Arc::new(|| "2026-07-23".into()),
             system_metrics: Some(Arc::new(system_metrics)),
+            commands: vec![
+                RegisteredCommand {
+                    name: "join".into(),
+                    kind: CommandKind::Slash,
+                    restricted: false,
+                },
+                RegisteredCommand {
+                    name: "Speak".into(),
+                    kind: CommandKind::Menu,
+                    restricted: false,
+                },
+            ],
         }));
         admin_router(AdminRouterConfig {
             origin: "https://admin.example.com".into(),
@@ -932,6 +980,183 @@ mod tests {
             .unwrap();
             assert_eq!(body["activeVoiceSessions"], 1);
         }
+    }
+
+    /// Signs the owner in and returns the authorization header.
+    async fn owner_session(app: &Router) -> String {
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/login")
+                    .header("authorization", "Bearer owner-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("login");
+        let login: serde_json::Value =
+            serde_json::from_slice(&to_bytes(login.into_body(), BODY_MAX_BYTES).await.unwrap())
+                .unwrap();
+        format!("Bearer {}", login["token"].as_str().expect("token"))
+    }
+
+    async fn get(app: &Router, uri: &str, authorization: &str) -> (StatusCode, serde_json::Value) {
+        let answer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", authorization)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("answer");
+        let status = answer.status();
+        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_commands_view_is_owner_only_and_refuses_every_other_view() {
+        let app = router();
+        let commands = "/api/admin/growth?view=commands";
+        assert_eq!(get(&app, commands, "").await.0, StatusCode::FORBIDDEN);
+
+        let owner = owner_session(&app).await;
+        let (status, body) = get(&app, commands, &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        // Without days it covers the same seven days as the growth answer.
+        assert_eq!(body["from"], "2023-11-08");
+        assert_eq!(body["to"], "2023-11-14");
+
+        for query in [
+            "growth?view",
+            "growth?view=",
+            "growth?view=other",
+            "growth?view=commands&view=commands",
+            "growth?view=commands&view=other",
+            "growth?view=commands&product=music",
+            "growth?view=commands&from=2023-08-01&to=2023-11-14",
+            "growth?view=commands&from=2023-11-14&to=2023-11-13",
+            // The web analytics share the range check and have no views.
+            "web-analytics?view=commands",
+        ] {
+            let (status, body) = get(&app, &format!("/api/admin/{query}"), &owner).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body, json!({"error":"bad_range"}), "{query}");
+        }
+
+        let (status, growth) = get(&app, "/api/admin/growth?product=tts", &owner).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(growth["currentGuilds"], 0);
+        assert!(growth.get("view").is_none());
+        assert!(growth.get("commands").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_commands_view_has_the_agreed_shape() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        // The counting starts on the real day, so this report needs real days too.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        let today = utc_day_key_from_unix_millis(now);
+        let yesterday = utc_day_key_from_unix_millis(now - 24 * 60 * 60 * 1_000);
+        {
+            let store = store.lock().unwrap();
+            let guild_id = "100000000000000009";
+            store.record_guild_join(guild_id, None, now).expect("join");
+            store
+                .record_command_run(
+                    CommandRun {
+                        guild_id: Some(guild_id),
+                        kind: CommandKind::Slash,
+                        command: "join",
+                        outcome: CommandOutcome::Refused(CommandRefusal::NotInCall),
+                    },
+                    now,
+                )
+                .expect("run");
+            store.record_guild_departure(guild_id, now).expect("leave");
+        }
+        let app = router_with_store(None, store);
+        let owner = owner_session(&app).await;
+        let uri =
+            format!("/api/admin/growth?view=commands&product=tts&from={yesterday}&to={today}");
+        let (status, body) = get(&app, &uri, &owner).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let names: BTreeSet<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "view",
+                "product",
+                "from",
+                "to",
+                "updatedAt",
+                "startedOn",
+                "serversFrom",
+                "totals",
+                "commands",
+                "funnel",
+                "firstCommands",
+                "lastCommands",
+            ])
+        );
+        assert_eq!(body["view"], "commands");
+        assert_eq!(body["product"], "tts");
+        assert_eq!(body["from"], yesterday);
+        assert_eq!(body["to"], today);
+        assert_eq!(body["updatedAt"], NOW);
+        assert_eq!(body["startedOn"], today);
+        assert_eq!(body["serversFrom"], yesterday);
+        assert_eq!(
+            body["totals"],
+            json!({
+                "runs": 1, "previousRuns": null, "ok": 0, "refused": 1, "failed": 0, "servers": 1
+            })
+        );
+        assert_eq!(
+            body["commands"][0],
+            json!({
+                "name": "join", "kind": "slash", "registered": true, "restricted": false,
+                "runs": 1, "previousRuns": null, "servers": 1, "ok": 0, "refused": 1, "failed": 0,
+                "reasons": [{"outcome": "refused", "reason": "not_in_call", "runs": 1}],
+                "lastUsedOn": today, "daily": [{"day": today, "runs": 1}]
+            })
+        );
+        // A registered command that nobody used is listed too.
+        assert_eq!(
+            body["commands"][1],
+            json!({
+                "name": "Speak", "kind": "menu", "registered": true, "restricted": false,
+                "runs": 0, "previousRuns": null, "servers": 0, "ok": 0, "refused": 0, "failed": 0,
+                "reasons": [], "lastUsedOn": null, "daily": []
+            })
+        );
+        assert_eq!(
+            body["funnel"],
+            json!({
+                "from": today, "added": 1, "firstCommand": 1, "setup": 0, "firstUse": 0,
+                "weekLater": 0, "weekLaterEligible": 0, "left": 1, "leftSameDay": 1
+            })
+        );
+        assert_eq!(
+            body["firstCommands"],
+            json!([{"name": "join", "kind": "slash", "servers": 1}])
+        );
+        assert_eq!(
+            body["lastCommands"],
+            json!([{"name": "join", "kind": "slash", "outcome": "refused", "servers": 1}])
+        );
     }
 
     #[tokio::test]

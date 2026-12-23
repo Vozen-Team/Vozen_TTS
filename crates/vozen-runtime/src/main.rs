@@ -16,6 +16,7 @@ mod autocomplete_sink;
 mod automatic_translation_sink;
 mod birthday_sink;
 mod bot_stats_sink;
+mod command_usage_recorder;
 mod config_blockword_sink;
 mod config_channel_sink;
 mod config_default_voice_sink;
@@ -2962,13 +2963,12 @@ async fn run() -> Result<(), RuntimeError> {
     )? {
         event_sinks.push(sink);
     }
-    let event_sink = match event_sinks.len() {
-        0 => None,
-        1 => event_sinks.into_iter().next(),
-        _ => {
-            Some(Arc::new(CompositeGatewayEventSink::new(event_sinks)) as Arc<dyn GatewayEventSink>)
-        }
-    };
+    // A single feature goes through the composite too, because that is where commands are counted.
+    let recorder = command_usage_recorder::CommandUsageRecorder::new(store.clone());
+    let event_sink = (!event_sinks.is_empty()).then(|| {
+        let composite = CompositeGatewayEventSink::new(event_sinks);
+        Arc::new(composite.with_command_observer(Arc::new(recorder))) as Arc<dyn GatewayEventSink>
+    });
     // Accounts blocked after an under-13 report never reach any feature.
     let event_sink = event_sink.map(|inner| {
         Arc::new(processing_block_filter::ProcessingBlockGatewayFilter::new(
@@ -3350,6 +3350,7 @@ fn build_http_router(
                         )
                     }
                 })),
+                commands: vozen_discord::registered_commands().to_vec(),
             });
             Ok::<AdminRouterConfig, RuntimeError>(AdminRouterConfig {
                 origin: admin.panel_origin,
@@ -3681,6 +3682,10 @@ fn spawn_vote_retention(store: Arc<Mutex<SqliteStore>>) {
                 let today = vozen_store::utc_day_key_from_unix_millis(now);
                 if let Err(error) = store.purge_old_usage_counters(&today) {
                     eprintln!("[retention] usage counter purge failed: {error}");
+                }
+                // Server rows of the command counter after 30 days, its totals after 400.
+                if let Err(error) = store.purge_old_command_usage(now) {
+                    eprintln!("[retention] command usage purge failed: {error}");
                 }
             }
         }

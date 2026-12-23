@@ -6,7 +6,7 @@
 
 use rusqlite::params;
 
-use crate::{SqliteStore, StoreError};
+use crate::{SqliteStore, StoreError, command_usage::delete_guild_rows};
 
 use std::{
     collections::HashMap,
@@ -204,6 +204,8 @@ impl SqliteStore {
         if legacy_persona_exists(&transaction)? {
             transaction.execute("DELETE FROM user_persona WHERE guild_id = ?1", [guild_id])?;
         }
+        // Local to SQLite, so they are not in the specs that the Postgres mirror shares.
+        delete_guild_rows(&transaction, guild_id)?;
         enqueue_privacy_tombstone(&transaction, "guild", guild_id)?;
         transaction.commit()?;
         Ok(())

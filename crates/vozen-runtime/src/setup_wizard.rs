@@ -21,8 +21,9 @@ use std::{
 };
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, GatewayState, VoiceResponseLocalizer,
+    note_command_outcome,
 };
-use vozen_store::{GuildConfigPatch, SqliteStore};
+use vozen_store::{CommandFailure, CommandOutcome, GuildConfigPatch, SqliteStore};
 
 pub const OPEN_ID: &str = "vozen:setup:open";
 const PREFIX: &str = "vozen:setup:";
@@ -1126,7 +1127,10 @@ impl GatewayEventSink for SetupGatewaySink {
                 other => EditInteractionResponse::new()
                     .content(match other {
                         Ok(Err(text)) => text,
-                        _ => self.text(locale, "wizard.reopen"),
+                        _ => {
+                            note_command_outcome(CommandOutcome::Failed(CommandFailure::Timeout));
+                            self.text(locale, "wizard.reopen")
+                        }
                     })
                     .allowed_mentions(no_mentions()),
             }

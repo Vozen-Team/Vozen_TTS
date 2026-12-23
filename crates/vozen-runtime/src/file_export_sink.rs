@@ -110,7 +110,7 @@ fn export_response_kind(
 
 /// Discord sends the server id even when only the member installed Vozen. That server has no
 /// Vozen settings and nobody can save a voice there, so the export counts as private.
-fn installed_guild_id(command: &CommandInteraction) -> Option<String> {
+pub(crate) fn installed_guild_id(command: &CommandInteraction) -> Option<String> {
     let owners = &command.authorizing_integration_owners.0;
     let only_the_member_installed = owners
         .iter()

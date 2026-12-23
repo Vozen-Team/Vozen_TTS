@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use vozen_contracts::{VoiceResponseCatalog, VoiceResponseContractError};
 
-use crate::CoreVoiceResponse;
+use crate::{
+    CoreVoiceResponse,
+    command_outcome::{note_key, note_voice_response},
+};
 
 const VOICE_RESPONSE_I18N: &str = include_str!("../../../contracts/voice-response-i18n.json");
 
@@ -43,6 +46,7 @@ impl VoiceResponseLocalizer {
         parameters: &BTreeMap<&str, String>,
     ) -> Option<String> {
         let key = response.catalog_key()?;
+        note_voice_response(response);
         self.render_key(key, interaction_locale, guild_locale, parameters)
     }
 
@@ -57,6 +61,7 @@ impl VoiceResponseLocalizer {
         guild_locale: Option<&str>,
         parameters: &BTreeMap<&str, String>,
     ) -> Option<String> {
+        note_key(key);
         let locale = self
             .catalog
             .resolve_locale(interaction_locale, guild_locale);

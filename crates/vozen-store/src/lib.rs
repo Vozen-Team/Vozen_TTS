@@ -22,6 +22,7 @@ mod admin_passes;
 mod admin_stats;
 mod blocklist;
 mod channel_profile;
+mod command_usage;
 mod data_lifecycle;
 mod game_score;
 mod gcloud_usage;
@@ -62,6 +63,11 @@ pub use admin_stats::{
 };
 pub use blocklist::{AddBlockwordResult, MAX_BLOCKWORDS};
 pub use channel_profile::{ChannelProfile, ChannelProfilePatch, MAX_CHANNEL_PROFILES_PER_GUILD};
+pub use command_usage::{
+    CommandDay, CommandFailure, CommandFunnel, CommandKind, CommandOutcome, CommandReasonCount,
+    CommandRefusal, CommandRun, CommandUsage, CommandUsageRow, CommandUsageTotals, FirstCommand,
+    LastCommand, PRIVATE_COMMANDS, REAL_USE_COMMANDS, RegisteredCommand,
+};
 pub use data_lifecycle::{
     GUILD_PURGE_SPECS, GUILD_PURGE_TABLES, PendingUserData, PrivacyPurgeKey, PrivacyPurgeSpec,
     USER_ERASE_SPECS, USER_ERASE_TABLES,
@@ -384,6 +390,7 @@ impl SqliteStore {
         migration::migrate_legacy_schema(&transaction)?;
         runtime_outbox::install_runtime_outbox_schema(&transaction)?;
         processing_block::install_processing_block_schema(&transaction)?;
+        command_usage::install_command_usage_schema(&transaction)?;
         verify_connection_integrity(&transaction)?;
         transaction.commit()?;
         Ok(Self {

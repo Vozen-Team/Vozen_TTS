@@ -18,11 +18,11 @@ use serenity::{
 };
 use vozen_discord::{
     GatewayEventDispatchError, GatewayEventSink, PremiumCommand, VoiceResponseLocalizer,
-    parse_premium_command,
+    note_command_outcome, parse_premium_command,
 };
 use vozen_store::{
-    ActivateResult, ActivateStatus, EntitlementGrant, PremiumKind, SqliteStore,
-    VOTE_REDEMPTION_SECRET_MIN_LENGTH,
+    ActivateResult, ActivateStatus, CommandOutcome, CommandRefusal, EntitlementGrant, PremiumKind,
+    SqliteStore, VOTE_REDEMPTION_SECRET_MIN_LENGTH,
 };
 
 const ACTIVATION_TTL_SECONDS: i64 = 30;
@@ -498,6 +498,7 @@ impl PremiumGatewaySink {
                 .map_err(|_| GatewayEventDispatchError)?
             else {
                 if !self.payments_enabled {
+                    note_command_outcome(CommandOutcome::Refused(CommandRefusal::Unavailable));
                     return Ok(CreateInteractionResponseMessage::new()
                         .content(self.message(
                             "premium.paymentsDisabled",
@@ -514,6 +515,7 @@ impl PremiumGatewaySink {
             };
             if pass.expires_at <= now {
                 if !self.payments_enabled {
+                    note_command_outcome(CommandOutcome::Refused(CommandRefusal::Unavailable));
                     return Ok(CreateInteractionResponseMessage::new()
                         .content(self.message(
                             "premium.paymentsDisabled",

@@ -38,6 +38,8 @@ mod birthday_command;
 mod bot_stats_command;
 mod cast;
 mod chess_driver;
+mod command_observer;
+mod command_outcome;
 mod command_registration;
 mod command_routing;
 mod command_speech_pipeline;
@@ -168,6 +170,8 @@ pub use cast::{
     cast_theme_by_key, chunk_cast_speech, parse_cast_component_id,
 };
 pub use chess_driver::{ChessDriver, ChessDriverAction, ChessGameDriver};
+pub use command_observer::{CommandObserver, registered_command_name, registered_commands};
+pub use command_outcome::note_command_outcome;
 pub use command_registration::{
     CommandRegistrationClient, CommandRegistrationConfig, CommandRegistrationError,
     CommandRegistrationOutcome, DiscordHttpCommandRegistrationClient, register_commands,
