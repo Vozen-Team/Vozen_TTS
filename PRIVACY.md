@@ -2,7 +2,7 @@
 
 > _type it, hear it._
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 Vozen is an **open-source**, **self-hosted** Text-to-Speech (TTS) bot for Discord: each operator runs their own instance on their own computer or server (VPS). This policy describes **faithfully** what data the instance stores, where, and how to remove it.
 
