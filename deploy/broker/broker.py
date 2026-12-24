@@ -200,6 +200,21 @@ def copy_artifact(request, target):
         os.close(descriptor)
 
 
+def discard_incoming(request):
+    # The publishing account owns this path, so root never follows a symlink here either.
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in ("home", "vozen", "vozen-publish-incoming", request["sha"]):
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        os.unlink("vozen-rust-" + request["sha"] + ".tar.gz", dir_fd=descriptor)
+    except FileNotFoundError:
+        pass  # The publisher may already have removed it.
+    finally:
+        os.close(descriptor)
+
+
 def load_validator():
     path = LIB / "validate_archive.py"
     trusted_path(path)
@@ -446,6 +461,8 @@ def deploy(request):
         try:
             copy_artifact(request, archive)
             expanded = load_validator()(archive, request["sha"])
+            # Only the private copy is needed now; both would count against the space check.
+            discard_incoming(request)
             require_disk_headroom([(IMAGE_CONTENT, expanded), (IMAGE_SNAPSHOTS, expanded)])
             docker("load", "--input", str(archive), timeout=900)
             metadata = inspect_image("vozen-rust:" + request["sha"])

@@ -41,6 +41,8 @@ filesystem. Space checks reserve the archive before copying, then both validated
 content and snapshot allocations, including implicit parent directories, with
 10% margin and 1 GiB spare. The authoritative OCI graph must match the Docker
 image metadata before loading; archive and entry limits remain enforced.
+The incoming archive is deleted once its private copy passes validation. A new
+upload first deletes what earlier attempts left behind, then needs 3 GiB free.
 
 Broker state is root-only and records the accepted CI revision/run/digest. An
 identical verified retry checks health without recreating the container. A

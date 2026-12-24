@@ -8,7 +8,7 @@ import pathlib
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -269,6 +269,28 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(images, ["candidate", "previous"])
 
 
+class ComposeTests(unittest.TestCase):
+    def setUp(self):
+        self.compose = pathlib.Path(broker.__file__).with_name("compose.yml").read_text(encoding="utf-8")
+
+    def test_compose_keeps_production_limits(self):
+        lines = self.compose.splitlines()
+        for line in ("    read_only: true", "    cap_drop: [ALL]", "    mem_limit: 3g", "    memswap_limit: 3g",
+                     "    cpus: 2.0", "    pids_limit: 256", "      - no-new-privileges:true"):
+            with self.subTest(line=line):
+                self.assertIn(line, lines)
+        self.assertIn("    logging:\n      driver: json-file\n      options:\n"
+                      "        max-size: 10m\n        max-file: '2'\n", self.compose)
+        # The read-only root and noexec /tmp leave Kokoro this one place to load its native library from.
+        self.assertIn("      KOKORO_CMD: /usr/bin/env TMPDIR=/run/vozen-kokoro-native "
+                      "/app/tools/kokoro-venv/bin/python /app/tools/kokoro_server.py", lines)
+        self.assertIn("      - /run/vozen-kokoro-native:rw,exec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=8m",
+                      lines)
+
+    def test_compose_allows_every_mapped_kokoro_language(self):
+        self.assertIn("      KOKORO_LANGS: en,es,fr,hi,it,pt,ja,zh", self.compose.splitlines())
+
+
 @unittest.skipUnless(os.name == "posix", "requires Linux no-follow dirfds")
 class ArtifactTests(unittest.TestCase):
     def test_forced_publisher_command_scope(self):
@@ -309,6 +331,68 @@ class ArtifactTests(unittest.TestCase):
                 directory.symlink_to(pathlib.Path(root))
                 with self.assertRaises(OSError):
                     broker.copy_artifact(request, pathlib.Path(root) / "parent-copy")
+
+    def incoming(self, root):
+        source = root / "home/vozen/vozen-publish-incoming" / ("a" * 40) / ("vozen-rust-" + "a" * 40 + ".tar.gz")
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"fixture archive")
+        return source
+
+    def rooted(self, root):
+        real_open = os.open
+        return patch.object(broker.os, "open", side_effect=lambda path, *args, **kwargs: real_open(
+            root if path == "/" else path, *args, **kwargs))
+
+    def deploy_on_full_disk(self, root, digest):
+        """Runs deploy() with the host mocked; space runs out just before the image load."""
+        state = root / "state"
+        state.mkdir()
+        (state / "state.json").write_text(json.dumps({"run_id": "1", "image": "previous"}))
+        request = {"sha": "a" * 40, "run_id": "2", "sha256": digest, "token": ""}
+        full = broker.Refusal("insufficient deployment disk headroom")
+        with patch.multiple(broker, STATE=state, STAGING=state, live=lambda: {"Image": "previous"},
+                            load_validator=lambda: lambda archive, sha: 1024), \
+                patch.multiple(broker, trusted_path=DEFAULT, command=DEFAULT, get_json=DEFAULT,
+                               verify_oidc=DEFAULT, verify_run=DEFAULT, require_storage_layout=DEFAULT), \
+                patch.object(broker.os, "geteuid", return_value=0), \
+                patch.object(broker.socket, "gethostname", return_value="vps-4a10dd35"), \
+                patch.object(broker.sys, "argv", ["broker"]), \
+                patch.object(broker, "docker", side_effect=AssertionError("image load")), \
+                patch.object(broker, "require_disk_headroom", side_effect=[None, full]), self.rooted(root):
+            try:
+                broker.deploy(request)
+            finally:
+                self.assertEqual([path.name for path in state.glob("stage-*")], [])
+
+    def test_incoming_archive_is_removed_after_validation(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as name:
+            root = pathlib.Path(name)
+            source = self.incoming(root)
+            with self.assertRaisesRegex(broker.Refusal, "disk headroom"):
+                self.deploy_on_full_disk(root, hashlib.sha256(source.read_bytes()).hexdigest())
+            self.assertFalse(source.exists())
+            with self.rooted(root):
+                broker.discard_incoming({"sha": "a" * 40})
+
+    def test_incoming_archive_is_kept_when_checksum_fails(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = pathlib.Path(name)
+            source = self.incoming(root)
+            with self.assertRaisesRegex(broker.Refusal, "checksum mismatch"):
+                self.deploy_on_full_disk(root, "0" * 64)
+            self.assertTrue(source.exists())
+
+    def test_incoming_archive_removal_never_follows_symlinks(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = pathlib.Path(name)
+            source = self.incoming(root)
+            outside = root / "outside"
+            source.parent.rename(outside)
+            source.parent.symlink_to(outside)
+            with self.rooted(root), self.assertRaises(OSError):
+                broker.discard_incoming({"sha": "a" * 40})
+            self.assertTrue((outside / source.name).exists())
 
 
 if __name__ == "__main__":

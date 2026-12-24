@@ -12,6 +12,15 @@ assert(!text.includes('sudo docker'));
 assert(!text.includes('prune'));
 assert(!text.includes('bash scripts/'));
 assert(!text.includes('debug: true'));
+const active = readFileSync(new URL('../../.github/workflows/deploy-bot.yml', import.meta.url), 'utf8');
+assert.equal(active.replace(/\r\n/g, '\n'), text, 'the active workflow must match this copy');
+const steps = text.split(/^ {6}- /m).slice(1);
+const cleanup = steps.findIndex((step) => step.includes('"cleanup $DEPLOY_SHA"'));
+const credentials = steps.findIndex((step) => step.startsWith('name: Remove runner credentials\n'));
+assert(steps.some((step) => step.includes('"put $DEPLOY_SHA"') && step.includes('\n        id: upload\n')));
+assert(steps[cleanup].includes("\n        if: always() && steps.upload.outcome != 'skipped'\n"));
+assert(steps[credentials].includes('\n        if: always()\n'));
+assert(credentials > cleanup, 'the SSH key must outlive the archive cleanup');
 const lines = text.split('\n');
 let checked = 0;
 for (let i = 0; i < lines.length; i++) {
