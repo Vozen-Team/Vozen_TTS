@@ -29,6 +29,9 @@ use crate::system_now_ms;
 
 const PRON_FORM_TTL_MS: i64 = 5 * 60_000;
 const PRON_FORM_MAX: usize = 256;
+/// Discord rejects a card with more than 4,000 characters of text; the rest is for the line that
+/// counts the hidden words.
+const LIST_TEXT_BUDGET_UTF16: usize = 3_500;
 
 #[derive(Debug, Clone)]
 struct PendingPronunciationForm {
@@ -188,8 +191,41 @@ impl PronunciationGatewaySink {
         context: &Context,
         modal: ModalInteraction,
     ) -> Result<bool, GatewayEventDispatchError> {
-        let Some((prefix, session_id)) = parse_pronunciation_modal_id(&modal.data.custom_id) else {
+        let Some(content) = self.modal_content(&modal)? else {
             return Ok(false);
+        };
+        context
+            .http
+            .create_interaction_response(
+                modal.id,
+                &modal.token,
+                &Self::card_response_payload(&content),
+                Vec::new(),
+            )
+            .await
+            .map_err(|error| {
+                eprintln!("[pronunciation] modal card response failed: {error}");
+                GatewayEventDispatchError
+            })?;
+        Ok(true)
+    }
+
+    /// Runs a submitted form and returns the answer, or `None` for a form of another feature.
+    fn modal_content(
+        &self,
+        modal: &ModalInteraction,
+    ) -> Result<Option<String>, GatewayEventDispatchError> {
+        let Some((prefix, session_id)) = parse_pronunciation_modal_id(&modal.data.custom_id) else {
+            return Ok(None);
+        };
+        let expired = || {
+            self.localized(
+                "error.generic",
+                Some(&modal.locale),
+                modal.guild_locale.as_deref(),
+                &BTreeMap::new(),
+            )
+            .map(Some)
         };
         let now_ms = system_now_ms();
         self.prune_forms(now_ms);
@@ -199,7 +235,7 @@ impl PronunciationGatewaySink {
             .map_err(|_| GatewayEventDispatchError)?
             .remove(session_id);
         let Some(session) = session else {
-            return Ok(true);
+            return expired();
         };
         let guild_id = modal.guild_id.map(|id| id.get().to_string());
         if session.user_id != modal.user.id.get().to_string()
@@ -207,7 +243,7 @@ impl PronunciationGatewaySink {
             || session.scope != prefix
             || now_ms.saturating_sub(session.issued_at_ms) > PRON_FORM_TTL_MS
         {
-            return Ok(true);
+            return expired();
         }
         let value = |custom_id: &str| {
             modal
@@ -254,20 +290,7 @@ impl PronunciationGatewaySink {
             );
             self.response_localized(&session.locale, session.guild_locale.as_deref(), outcome)?
         };
-        context
-            .http
-            .create_interaction_response(
-                modal.id,
-                &modal.token,
-                &Self::card_response_payload(&content),
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| {
-                eprintln!("[pronunciation] modal card response failed: {error}");
-                GatewayEventDispatchError
-            })?;
-        Ok(true)
+        Ok(Some(content))
     }
 
     fn response(
@@ -292,7 +315,8 @@ impl PronunciationGatewaySink {
                 limit,
             } => {
                 parameters.insert("count", entries.len().to_string());
-                parameters.insert("limit", limit.to_string());
+                // Words saved under a plan that ended keep working, so never show 50/3.
+                parameters.insert("limit", limit.max(entries.len()).to_string());
                 let key = match scope {
                     PronunciationScope::Personal => "pron.listHeader",
                     PronunciationScope::Server => "spron.listHeader",
@@ -305,11 +329,32 @@ impl PronunciationGatewaySink {
                 let body = if entries.is_empty() {
                     self.localized(empty_key, Some(locale), guild_locale, &BTreeMap::new())?
                 } else {
-                    entries
+                    let mut used = header.encode_utf16().count();
+                    let mut lines = entries
                         .iter()
                         .map(|entry| format!("- {} -> {}", entry.term, entry.replacement))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                        .take_while(|line| {
+                            used += 1 + line.encode_utf16().count();
+                            used <= LIST_TEXT_BUDGET_UTF16
+                        })
+                        .collect::<Vec<_>>();
+                    let hidden = entries.len() - lines.len();
+                    if hidden > 0 {
+                        let command = match scope {
+                            PronunciationScope::Personal => "/pronunciation remove",
+                            PronunciationScope::Server => "/server-pronunciation remove",
+                        };
+                        lines.push(self.localized(
+                            "pron.listMore",
+                            Some(locale),
+                            guild_locale,
+                            &BTreeMap::from([
+                                ("count", hidden.to_string()),
+                                ("command", command.to_owned()),
+                            ]),
+                        )?);
+                    }
+                    lines.join("\n")
                 };
                 Ok(format!("{header}\n{body}"))
             }
@@ -495,7 +540,7 @@ mod tests {
     fn list_response_keeps_node_shape_and_scope_copy() {
         let sink = PronunciationGatewaySink::new(
             Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
-            "https://vozen.org/#premium".into(),
+            "https://vozen.org/premium#plans".into(),
             true,
         )
         .expect("sink");
@@ -517,6 +562,159 @@ mod tests {
             .expect("response");
         assert!(content.contains("Your pronunciations"));
         assert!(content.contains("- gg -> good game"));
+    }
+
+    #[test]
+    fn an_expired_pronunciation_form_gets_an_answer() {
+        let sink = PronunciationGatewaySink::new(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            "https://vozen.org/#premium".into(),
+            true,
+        )
+        .expect("sink");
+        let form = |custom_id: &str| {
+            let modal = json!({
+                "id": "1", "application_id": "1", "channel_id": "3", "guild_id": "2",
+                "data": {"custom_id": custom_id, "components": [
+                    {"type": 1, "components": [{"type": 4, "custom_id": "term", "value": "gg"}]},
+                    {"type": 1, "components": [{"type": 4, "custom_id": "say", "value": "good game"}]}
+                ]},
+                "user": {"id": "4", "username": "user", "discriminator": "0"},
+                "token": "token", "version": 1, "locale": "pt-BR", "entitlements": [],
+                "attachment_size_limit": 0
+            });
+            let modal: ModalInteraction = serde_json::from_value(modal).expect("modal");
+            sink.modal_content(&modal).expect("content")
+        };
+        let expired = "Ocorreu um erro. Tenta outra vez.";
+        let id = Uuid::new_v4().to_string();
+        let form_id = format!("pronAdd:{id}");
+        assert_eq!(form("another:form"), None);
+        // Nobody opened this form since the last restart.
+        assert_eq!(form(&form_id).as_deref(), Some(expired));
+
+        let mut pending = PendingPronunciationForm {
+            user_id: "4".into(),
+            guild_id: Some("2".into()),
+            scope: PronunciationScope::Personal,
+            locale: "pt-BR".into(),
+            guild_locale: None,
+            issued_at_ms: system_now_ms(),
+        };
+        let open = |pending: &PendingPronunciationForm| {
+            let mut forms = sink.pending_forms.lock().expect("forms");
+            forms.insert(id.clone(), pending.clone());
+        };
+        open(&pending);
+        assert!(form(&form_id).expect("answer").contains("good game"));
+        pending.user_id = "5".into();
+        open(&pending);
+        assert_eq!(form(&form_id).as_deref(), Some(expired));
+    }
+
+    #[test]
+    fn list_never_shows_more_saved_words_than_its_limit() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let sink = PronunciationGatewaySink::new(
+            store.clone(),
+            "https://vozen.org/premium#plans".into(),
+            false,
+        )
+        .expect("sink");
+        let user = |user_id| PronunciationInvocation {
+            user_id,
+            guild_id: None,
+            can_manage_guild: false,
+            now_ms: 1_700_000_000_000,
+        };
+        for (user_id, saved, header) in [("ended-plan", 50, "(50/50)"), ("free", 2, "(2/3)")] {
+            for index in 0..saved {
+                store
+                    .lock()
+                    .expect("store")
+                    .add_user_pronunciation(user_id, &format!("word{index}"), "say", 50)
+                    .expect("saved word");
+            }
+            let list = PronunciationCommand::List {
+                scope: PronunciationScope::Personal,
+            };
+            let content = sink
+                .response_localized("en-US", None, sink.service.execute(user(user_id), list))
+                .expect("list");
+            assert!(content.contains(header), "{content}");
+        }
+        assert_eq!(
+            sink.service.execute(
+                user("ended-plan"),
+                PronunciationCommand::Add {
+                    scope: PronunciationScope::Personal,
+                    term: "one more".into(),
+                    replacement: "say".into(),
+                },
+            ),
+            PronunciationOutcome::Limit {
+                scope: PronunciationScope::Personal,
+                limit: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn long_lists_fit_one_discord_card_and_say_how_many_words_are_hidden() {
+        let sink = PronunciationGatewaySink::new(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            "https://vozen.org/premium#plans".into(),
+            true,
+        )
+        .expect("sink");
+        let list = |scope, locale, entries| {
+            sink.response_localized(
+                locale,
+                None,
+                PronunciationOutcome::List {
+                    scope,
+                    entries,
+                    limit: 50,
+                },
+            )
+            .expect("list")
+        };
+        for (scope, command) in [
+            (PronunciationScope::Personal, "`/pronunciation remove`"),
+            (PronunciationScope::Server, "`/server-pronunciation remove`"),
+        ] {
+            for locale in ["en-US", "pt-BR", "el", "hu", "ka", "ja"] {
+                for (term, replacement) in [("t", "r"), ("\u{1F600}", "\u{1F600}")] {
+                    let entries = (0..50)
+                        .map(|_| PronunciationEntry {
+                            term: term.repeat(100),
+                            replacement: replacement.repeat(200),
+                        })
+                        .collect::<Vec<_>>();
+                    let whole_line = format!("- {} -> {}", entries[0].term, entries[0].replacement);
+                    let content = list(scope, locale, entries);
+                    assert!(content.encode_utf16().count() < 4_000, "{locale}");
+                    let shown = content.lines().filter(|line| *line == whole_line).count();
+                    assert!(shown > 0, "{locale}");
+                    assert_eq!(content.lines().count(), shown + 2, "{locale}");
+                    let more = content.lines().last().expect("last line");
+                    assert!(more.contains(&(50 - shown).to_string()), "{more}");
+                    assert!(more.contains(command), "{more}");
+                }
+            }
+        }
+        let short = list(
+            PronunciationScope::Personal,
+            "en-US",
+            vec![PronunciationEntry {
+                term: "gg".into(),
+                replacement: "good game".into(),
+            }],
+        );
+        assert_eq!(
+            short.lines().skip(1).collect::<Vec<_>>(),
+            ["- gg -> good game"]
+        );
     }
 
     #[test]

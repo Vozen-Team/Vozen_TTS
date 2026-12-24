@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::admin_api::{AdminAuthorization, AdminAuthorizationResolver};
-use crate::premium_api::{DiscordIdentity, DiscordIdentityVerifier};
+use crate::premium_api::{DiscordIdentity, DiscordIdentityVerifier, IdentityError};
 
 const DISCORD_ME: &str = "https://discord.com/api/v10/users/@me";
 const DISCORD_OAUTH_ME: &str = "https://discord.com/api/v10/oauth2/@me";
@@ -297,12 +297,17 @@ impl DiscordOAuthVerifier {
 
 #[async_trait]
 impl DiscordIdentityVerifier for DiscordOAuthVerifier {
-    async fn resolve_identity(&self, bearer: &str) -> Result<DiscordIdentity, ()> {
+    async fn resolve_identity(&self, bearer: &str) -> Result<DiscordIdentity, IdentityError> {
         self.resolve_claim_identity(bearer).await.map_err(|error| {
             eprintln!(
                 "[oauth] account identity rejected reason={}",
                 error.as_str()
             );
+            match error {
+                IdentityResolutionError::OAuthUnavailable
+                | IdentityResolutionError::UserUnavailable => IdentityError::Unavailable,
+                _ => IdentityError::Invalid,
+            }
         })
     }
 }
@@ -550,8 +555,12 @@ mod tests {
             bot_user: Err(DiscordHttpError::Unavailable),
         });
         let verifier = verifier(http.clone());
-        assert!(verifier.resolve_identity("sensitive-token").await.is_err());
-        assert!(verifier.resolve_identity("sensitive-token").await.is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                verifier.resolve_identity("sensitive-token").await,
+                Err(IdentityError::Invalid)
+            );
+        }
         assert_eq!(http.calls.lock().unwrap().as_slice(), [DISCORD_OAUTH_ME]);
         let cache = verifier.cache.lock().unwrap();
         assert!(cache.contains_key(&token_cache_key("sensitive-token")));
@@ -576,8 +585,12 @@ mod tests {
                 bot_user: Err(DiscordHttpError::Unavailable),
             });
             let verifier = verifier(http.clone());
-            assert!(verifier.resolve_identity("sensitive-token").await.is_err());
-            assert!(verifier.resolve_identity("sensitive-token").await.is_err());
+            for _ in 0..2 {
+                assert_eq!(
+                    verifier.resolve_identity("sensitive-token").await,
+                    Err(IdentityError::Unavailable)
+                );
+            }
             // Both attempts reached Discord: the outage was retried, not served from the cache.
             let oauth_calls = http
                 .calls

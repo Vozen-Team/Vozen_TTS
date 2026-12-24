@@ -18,6 +18,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use thiserror::Error;
 
+#[cfg(feature = "voice-driver")]
+use crate::core_voice_service::log_not_played;
 use crate::{CommandPlaybackError, CommandPlaybackState, CommandVoicePlayback, VoiceDestination};
 
 #[cfg(feature = "voice-driver")]
@@ -345,6 +347,53 @@ impl QueueReservations {
     }
 }
 
+/// A connected driver answers within milliseconds, so this many tracks in a row without an answer
+/// mean that the call plays nothing any more.
+#[cfg(any(feature = "voice-driver", test))]
+const TIMEOUTS_BEFORE_RECOVERY: u8 = 2;
+
+/// Tracks in a row, per guild, that the voice driver never answered for.
+#[cfg(any(feature = "voice-driver", test))]
+#[derive(Debug, Default)]
+struct UnansweredTracks {
+    by_guild: BTreeMap<String, u8>,
+}
+
+#[cfg(any(feature = "voice-driver", test))]
+impl UnansweredTracks {
+    /// Returns `true` when the call has to be replaced; the count then starts again.
+    fn record(&mut self, guild_id: &str) -> bool {
+        let unanswered = self.by_guild.entry(guild_id.to_owned()).or_default();
+        *unanswered += 1;
+        if *unanswered < TIMEOUTS_BEFORE_RECOVERY {
+            return false;
+        }
+        self.by_guild.remove(guild_id);
+        true
+    }
+
+    fn reset(&mut self, guild_id: &str) {
+        self.by_guild.remove(guild_id);
+    }
+}
+
+/// Takes a track out of Songbird's queue. The queue only moves on when its first track reports its
+/// end, and a driver without a connection never handles `stop`, so the track would stay there.
+#[cfg(feature = "voice-driver")]
+fn remove_queued_track(handler: &songbird::Call, id: Uuid) {
+    songbird_driver(handler).queue().modify_queue(|queued| {
+        let Some(index) = queued.iter().position(|track| track.uuid() == id) else {
+            return;
+        };
+        queued.remove(index);
+        if index == 0 {
+            while queued.front().is_some_and(|next| next.play().is_err()) {
+                queued.pop_front();
+            }
+        }
+    });
+}
+
 /// Production adapter for the command service's bounded guild FIFO.
 ///
 /// It only sees an existing Songbird call: `/join` remains responsible for creating it and the
@@ -369,6 +418,10 @@ pub struct SongbirdCommandPlayback {
     messages_spoken: Arc<AtomicU64>,
     #[cfg(feature = "voice-driver")]
     metrics: Arc<RuntimeMetrics>,
+    #[cfg(feature = "voice-driver")]
+    unanswered_tracks: Arc<Mutex<UnansweredTracks>>,
+    #[cfg(feature = "voice-driver")]
+    transport: Option<crate::SongbirdVoiceSessionTransport>,
 }
 
 impl SongbirdCommandPlayback {
@@ -412,7 +465,19 @@ impl SongbirdCommandPlayback {
             messages_spoken,
             #[cfg(feature = "voice-driver")]
             metrics,
+            #[cfg(feature = "voice-driver")]
+            unanswered_tracks: Arc::new(Mutex::new(UnansweredTracks::default())),
+            #[cfg(feature = "voice-driver")]
+            transport: None,
         }
+    }
+
+    /// Lets playback replace a call whose driver stopped answering.
+    #[cfg(feature = "voice-driver")]
+    #[must_use]
+    pub fn with_call_recovery(mut self, transport: crate::SongbirdVoiceSessionTransport) -> Self {
+        self.transport = Some(transport);
+        self
     }
 
     #[cfg(feature = "voice-driver")]
@@ -434,6 +499,28 @@ impl SongbirdCommandPlayback {
             .parse::<u64>()
             .map(serenity::model::id::GuildId::new)
             .map_err(|_| CommandPlaybackError)
+    }
+
+    #[cfg(feature = "voice-driver")]
+    fn note_driver_answer(&self, guild_id: &str) {
+        if let Ok(mut unanswered) = self.unanswered_tracks.lock() {
+            unanswered.reset(guild_id);
+        }
+    }
+
+    #[cfg(feature = "voice-driver")]
+    fn note_unanswered_track(&self, guild_id: &str, destination: &VoiceDestination) {
+        let dead_call = self
+            .unanswered_tracks
+            .lock()
+            .is_ok_and(|mut unanswered| unanswered.record(guild_id));
+        if dead_call
+            && let Some(transport) = self.transport.clone()
+            && let Ok(guild_id) = Self::guild_id(guild_id)
+            && let Ok(channel_id) = destination.channel_id().parse::<u64>()
+        {
+            tokio::spawn(transport.recover_call(guild_id, channel_id, None));
+        }
     }
 
     #[cfg(feature = "voice-driver")]
@@ -541,14 +628,12 @@ impl CommandVoicePlayback for SongbirdCommandPlayback {
         let manager = songbird::get(&self.context)
             .await
             .ok_or(CommandPlaybackError)?;
-        let call = manager.get(guild_id).ok_or(CommandPlaybackError)?;
+        let Some(call) = manager.get(guild_id) else {
+            return Ok(command_playback_state(None));
+        };
         let handler = call.lock().await;
 
-        Ok(if songbird_driver(&handler).queue().current().is_some() {
-            CommandPlaybackState::Active
-        } else {
-            CommandPlaybackState::Idle
-        })
+        Ok(call_playback_state(&handler))
     }
 
     async fn reserve(
@@ -582,6 +667,9 @@ impl CommandVoicePlayback for SongbirdCommandPlayback {
         // Consume before acquiring Songbird. If the call disappeared during synthesis the core
         // service will invoke the idempotent cancellation path below; no reservation can leak.
         if !self.release_reservation(guild_id) {
+            if !is_cancelled() {
+                log_not_played(guild_id, "reservation_lost");
+            }
             return Err(CommandPlaybackError);
         }
 
@@ -589,22 +677,34 @@ impl CommandVoicePlayback for SongbirdCommandPlayback {
         let manager = songbird::get(&self.context)
             .await
             .ok_or(CommandPlaybackError)?;
-        let call = manager.get(discord_guild_id).ok_or(CommandPlaybackError)?;
+        let Some(call) = manager.get(discord_guild_id) else {
+            log_not_played(guild_id, "no_connection");
+            return Err(CommandPlaybackError);
+        };
         let mut handler = call.lock().await;
         // Re-check cancellation under the call lock: `/shut-up` and `/skip` take the same lock,
         // so a request cancelled during the awaits above must not reach the queue.
-        if is_cancelled()
-            || !destination.is_current()
+        if is_cancelled() {
+            return Err(CommandPlaybackError);
+        }
+        let refusal = if !destination.is_current()
             || handler.current_channel().map(|channel| channel.0.get())
                 != Some(
                     destination
                         .channel_id()
                         .parse::<u64>()
                         .map_err(|_| CommandPlaybackError)?,
-                )
-            || handler.current_connection().is_none()
-            || songbird_driver(&handler).is_mute()
-        {
+                ) {
+            Some("moved")
+        } else if handler.current_connection().is_none() {
+            Some("no_connection")
+        } else if songbird_driver(&handler).is_mute() {
+            Some("muted")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            log_not_played(guild_id, reason);
             return Err(CommandPlaybackError);
         }
         handler.set_stop_queue_on_voice_change(true);
@@ -667,10 +767,15 @@ impl CommandVoicePlayback for SongbirdCommandPlayback {
         .await
         {
             Ok(Ok(())) => {
+                self.note_driver_answer(guild_id);
                 eprintln!("[voice:playback] queued track passed decoder readiness");
             }
             Ok(Err(error)) => {
-                eprintln!("[voice:playback] queued track decoder failed: {error:?}");
+                self.note_driver_answer(guild_id);
+                // `/shut-up` also ends the track here.
+                if !is_cancelled() {
+                    log_not_played(guild_id, &format!("decoder_failed error={error:?}"));
+                }
                 let _ = handle.stop();
                 self.queue_metadata
                     .lock()
@@ -679,8 +784,10 @@ impl CommandVoicePlayback for SongbirdCommandPlayback {
                 return Err(CommandPlaybackError);
             }
             Err(_) => {
-                eprintln!("[voice:playback] queued track decoder readiness timed out");
+                log_not_played(guild_id, "decoder_timeout");
+                remove_queued_track(&*call.lock().await, id);
                 let _ = handle.stop();
+                self.note_unanswered_track(guild_id, destination);
                 self.queue_metadata
                     .lock()
                     .map_err(|_| CommandPlaybackError)?
@@ -1008,9 +1115,62 @@ pub async fn leave_voice(
     Err(VoicePlaybackError::DriverUnavailable)
 }
 
+/// `track_playing` is absent when Vozen is in no call in the guild, which is not a failure: the
+/// member is told to use `/join`.
+#[cfg(any(feature = "voice-driver", test))]
+fn command_playback_state(track_playing: Option<bool>) -> CommandPlaybackState {
+    match track_playing {
+        None => CommandPlaybackState::NoSession,
+        Some(false) => CommandPlaybackState::Idle,
+        Some(true) => CommandPlaybackState::Active,
+    }
+}
+
+/// Songbird keeps a guild's call after a moderator disconnects Vozen, only without a channel.
+#[cfg(feature = "voice-driver")]
+fn call_playback_state(handler: &songbird::Call) -> CommandPlaybackState {
+    command_playback_state(
+        handler
+            .current_channel()
+            .map(|_| songbird_driver(handler).queue().current().is_some()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "voice-driver")]
+    #[tokio::test]
+    async fn a_call_without_a_channel_is_reported_as_no_session() {
+        use serenity::model::id::{ChannelId, GuildId, UserId};
+
+        let mut call = songbird::Call::standalone(GuildId::new(1), UserId::new(9));
+        assert_eq!(call_playback_state(&call), CommandPlaybackState::NoSession);
+
+        // Without a gateway the request itself fails, but the call is in the channel from here on.
+        let _ = call.join_gateway(ChannelId::new(5)).await;
+        assert_eq!(call_playback_state(&call), CommandPlaybackState::Idle);
+
+        call.update_state("session".to_owned(), None::<ChannelId>);
+        assert_eq!(call_playback_state(&call), CommandPlaybackState::NoSession);
+    }
+
+    #[test]
+    fn a_missing_call_is_reported_as_no_session() {
+        assert_eq!(
+            command_playback_state(None),
+            CommandPlaybackState::NoSession
+        );
+        assert_eq!(
+            command_playback_state(Some(false)),
+            CommandPlaybackState::Idle
+        );
+        assert_eq!(
+            command_playback_state(Some(true)),
+            CommandPlaybackState::Active
+        );
+    }
 
     #[test]
     fn clearing_the_pause_after_a_skip_lets_the_queue_be_paused_again() {
@@ -1034,6 +1194,48 @@ mod tests {
         assert_eq!(accessibility_insert_index(&[A, A, A, S]), 4);
         assert_eq!(accessibility_insert_index(&[A, A, A]), 3);
         assert_eq!(accessibility_insert_index(&[A, A, A, S, S]), 4);
+    }
+
+    #[cfg(feature = "voice-driver")]
+    #[tokio::test]
+    async fn timed_out_track_is_removed_from_the_songbird_queue() {
+        use serenity::model::id::{GuildId, UserId};
+
+        let mut call = songbird::Call::standalone(GuildId::new(1), UserId::new(9));
+        let tracks = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        for id in tracks {
+            let input = songbird::input::File::new("voice.wav");
+            let track = songbird::tracks::Track::new_with_uuid(input.into(), id);
+            let _ = songbird_driver_mut(&mut call).enqueue_with_preload(track, None);
+        }
+        let queued = |call: &songbird::Call| {
+            songbird_driver(call)
+                .queue()
+                .current_queue()
+                .iter()
+                .map(songbird::tracks::TrackHandle::uuid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(queued(&call), tracks);
+
+        remove_queued_track(&call, tracks[1]);
+        assert_eq!(queued(&call), [tracks[0], tracks[2]]);
+        // The first track must not keep the ones behind it waiting.
+        remove_queued_track(&call, tracks[0]);
+        assert_eq!(queued(&call), [tracks[2]]);
+        remove_queued_track(&call, tracks[0]);
+        assert_eq!(queued(&call), [tracks[2]]);
+    }
+
+    #[test]
+    fn a_call_is_replaced_after_two_unanswered_tracks_in_a_row() {
+        let mut unanswered = UnansweredTracks::default();
+        assert!(!unanswered.record("guild"));
+        unanswered.reset("guild");
+        assert!(!unanswered.record("guild"));
+        assert!(!unanswered.record("other"));
+        assert!(unanswered.record("guild"));
+        assert!(!unanswered.record("guild"));
     }
 
     #[cfg(feature = "voice-driver")]

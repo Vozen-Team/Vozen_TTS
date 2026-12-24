@@ -53,7 +53,7 @@ impl BirthdayGatewaySink {
         parsed: BirthdayCommand,
     ) -> Result<String, GatewayEventDispatchError> {
         let Some(guild_id) = command.guild_id else {
-            return self.message("error.guildOnly", command, &BTreeMap::new());
+            return self.message("birthday.guildOnly", command, &BTreeMap::new());
         };
         let guild_id = guild_id.get().to_string();
         let user_id = command.user.id.get().to_string();

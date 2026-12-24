@@ -3,6 +3,8 @@
 //! The marker is intentionally separate from the purge job: a reconnect or re-invite can clear
 //! it before the 30-day window expires, while a failed maintenance pass leaves it retryable.
 
+use std::collections::HashSet;
+
 use rusqlite::params;
 
 use crate::{SqliteStore, StoreError};
@@ -27,6 +29,46 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Servers of one shard that this database knows, that are not marked as departed and that are
+    /// absent from the shard's READY list: Discord does not replay a removal that happened while
+    /// the bot was offline. An empty list proves nothing, so it returns no server. A server that
+    /// joined at or after `ready_at` cannot be in that list and is left out too.
+    pub fn guilds_missing_from_ready(
+        &self,
+        shard_id: u32,
+        shard_total: u32,
+        ready_guild_ids: &[String],
+        ready_at: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        if ready_guild_ids.is_empty() || shard_total == 0 {
+            return Ok(Vec::new());
+        }
+        let ready: HashSet<&str> = ready_guild_ids.iter().map(String::as_str).collect();
+        let mut statement = self.connection().prepare(
+            "SELECT guild_id FROM guild_growth_lifecycle WHERE last_joined_at < ?1
+             UNION
+             SELECT guild_id FROM guild_config
+             WHERE NOT EXISTS (SELECT 1 FROM guild_growth_lifecycle lifecycle
+                               WHERE lifecycle.guild_id = guild_config.guild_id)
+             EXCEPT
+             SELECT guild_id FROM guild_departed",
+        )?;
+        let known = statement
+            .query_map([ready_at], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(known
+            .into_iter()
+            .filter(|guild_id| {
+                !ready.contains(guild_id.as_str())
+                    && guild_id
+                        .parse::<u64>()
+                        .is_ok_and(|id| (id >> 22) % u64::from(shard_total) == u64::from(shard_id))
+            })
+            .collect())
+    }
+
+    /// Erases every server whose grace period is over. A server that fails keeps its marker for
+    /// the next pass and never blocks the others; the first failure is returned at the end.
     pub fn purge_departed_guilds(
         &self,
         now: i64,
@@ -45,14 +87,21 @@ impl SqliteStore {
         drop(statement);
 
         let mut purged = Vec::with_capacity(guild_ids.len());
+        let mut first_error = None;
         for guild_id in guild_ids {
-            self.purge_guild_data(&guild_id)?;
             // `guild_departed` is part of the purge table set; keep this explicit as a safety net
             // if the set is ever narrowed for a compatibility reason.
-            self.unmark_guild_departed(&guild_id)?;
-            purged.push(guild_id);
+            match self
+                .purge_guild_data(&guild_id)
+                .and_then(|()| self.unmark_guild_departed(&guild_id))
+            {
+                Ok(()) => purged.push(guild_id),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
-        Ok(purged)
+        first_error.map_or(Ok(purged), Err)
     }
 }
 
@@ -77,6 +126,98 @@ mod tests {
                 .purge_departed_guilds(100 + DEPARTURE_GRACE_MS + 1, DEPARTURE_GRACE_MS)
                 .expect("purge"),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn ready_ignores_other_shards_and_empty_lists() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let on_shard = |shard: u64, sequence: u64| (((sequence * 2 + shard) << 22) | 7).to_string();
+        let (present, missing, configured, other_shard, just_joined) = (
+            on_shard(0, 1),
+            on_shard(0, 2),
+            on_shard(0, 3),
+            on_shard(1, 4),
+            on_shard(0, 5),
+        );
+        for guild_id in [&present, &missing, &other_shard] {
+            store.record_guild_join(guild_id, None, 1).expect("join");
+        }
+        store
+            .record_guild_join(&just_joined, None, 1_000)
+            .expect("join after ready");
+        store
+            .update_guild_config(&configured, crate::GuildConfigPatch::default())
+            .expect("config without lifecycle");
+        let ready = [present];
+
+        let mut found = store
+            .guilds_missing_from_ready(0, 2, &ready, 1_000)
+            .expect("missing");
+        found.sort();
+        let mut expected = vec![missing.clone(), configured];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            store
+                .guilds_missing_from_ready(1, 2, &ready, 1_000)
+                .expect("other shard"),
+            vec![other_shard]
+        );
+        assert!(
+            store
+                .guilds_missing_from_ready(0, 2, &[], 1_000)
+                .expect("empty ready")
+                .is_empty()
+        );
+
+        store.mark_guild_departed(&missing, 5).expect("mark");
+        assert!(
+            !store
+                .guilds_missing_from_ready(0, 2, &ready, 1_000)
+                .expect("already marked")
+                .contains(&missing)
+        );
+    }
+
+    #[test]
+    fn one_failed_purge_does_not_block_the_others() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        for guild_id in ["1", "2", "3"] {
+            store
+                .set_nickname(guild_id, "user", "Rexy")
+                .expect("nickname");
+            store.mark_guild_departed(guild_id, 100).expect("mark");
+        }
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER purge_fails BEFORE DELETE ON user_nickname
+                 WHEN OLD.guild_id = '2' BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+            )
+            .expect("trigger");
+
+        assert!(
+            store
+                .purge_departed_guilds(100 + DEPARTURE_GRACE_MS, DEPARTURE_GRACE_MS)
+                .is_err()
+        );
+        assert_eq!(store.nickname("1", "user").expect("nickname"), None);
+        assert_eq!(store.nickname("3", "user").expect("nickname"), None);
+        assert_eq!(
+            store.nickname("2", "user").expect("nickname").as_deref(),
+            Some("Rexy")
+        );
+
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER purge_fails")
+            .expect("drop trigger");
+        assert_eq!(
+            store
+                .purge_departed_guilds(100 + DEPARTURE_GRACE_MS, DEPARTURE_GRACE_MS)
+                .expect("retry"),
+            vec!["2".to_owned()]
         );
     }
 

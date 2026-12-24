@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use vozen_core::{CoinSide, GameWinner, GuessResult, HeadsOrTailsGame};
+use vozen_core::{CoinNames, CoinSide, GameWinner, GuessResult, HeadsOrTailsGame};
 
 use crate::{GameAnnouncementAction, GameDriver, GameDriverAction, GameMessage};
 
 const GUESS_WINDOW_MS: i64 = 8_000;
 const NEXT_ROUND_DELAY_MS: i64 = 2_500;
+/// The spoken introduction runs after the first round's clock has started.
+const OPENING_ALLOWANCE_MS: i64 = 2_500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadsOrTailsDriverAction {
@@ -57,6 +59,13 @@ impl HeadsOrTailsGameDriver {
         }
     }
 
+    /// Also accepts the names of the two sides in the language of the match.
+    #[must_use]
+    pub fn with_names(mut self, names: CoinNames) -> Self {
+        self.inner.game = self.inner.game.with_names(names);
+        self
+    }
+
     #[must_use]
     pub fn inner(&self) -> &HeadsOrTailsDriver {
         &self.inner
@@ -70,7 +79,10 @@ impl GameDriver for HeadsOrTailsGameDriver {
         let mut intro = GameAnnouncementAction::message("game.headsOrTails.intro", parameters);
         intro.speech_key = Some("game.headsOrTails.introVoice");
         let mut actions = vec![GameDriverAction::Announcement(intro)];
-        actions.extend(to_manager_actions(self.inner.start(now_ms)));
+        actions.extend(to_manager_actions(
+            self.inner
+                .start(now_ms.saturating_add(OPENING_ALLOWANCE_MS)),
+        ));
         actions
     }
 
@@ -293,10 +305,22 @@ mod tests {
             },
             1_000,
         );
-        let event = manager.advance(8_000);
+        let event = manager.advance(10_500);
         assert!(matches!(
             event.as_slice(),
             [GameManagerEvent::Consumed { .. }]
         ));
+    }
+
+    #[test]
+    fn only_the_first_round_waits_for_the_spoken_introduction() {
+        let mut driver = HeadsOrTailsGameDriver::new(42);
+        let _ = driver.on_start(0);
+        assert!(driver.on_tick(10_499).is_empty());
+        assert!(!driver.on_tick(10_500).is_empty());
+        assert!(!driver.on_tick(13_000).is_empty());
+        assert_eq!(driver.inner().deadline_ms(), Some(21_000));
+        assert!(driver.on_tick(20_999).is_empty());
+        assert!(!driver.on_tick(21_000).is_empty());
     }
 }

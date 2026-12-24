@@ -141,7 +141,7 @@ pub fn sanitize_dashboard_patch(
         patch.default_voice = Some(model.to_owned());
     }
     if let Some(value) = source.get("priorityRoleId") {
-        match nullable_authorised_id(value, &options.role_ids) {
+        match nullable_role_id(value, &options.role_ids, &current.priority_role_id) {
             Some(id) => patch.priority_role_id = Some(id),
             None => {
                 return SanitizeDashboardPatch::Invalid(InvalidDashboardSetting::PriorityRoleId);
@@ -149,7 +149,7 @@ pub fn sanitize_dashboard_patch(
         }
     }
     if let Some(value) = source.get("blockedRoleId") {
-        match nullable_authorised_id(value, &options.role_ids) {
+        match nullable_role_id(value, &options.role_ids, &current.blocked_role_id) {
             Some(id) => patch.blocked_role_id = Some(id),
             None => return SanitizeDashboardPatch::Invalid(InvalidDashboardSetting::BlockedRoleId),
         }
@@ -228,7 +228,6 @@ pub fn sanitize_channel_profile_patch(
                 "google" => Some(Some(UserEngine::Google)),
                 "piper" => Some(Some(UserEngine::Piper)),
                 "kokoro" => Some(Some(UserEngine::Kokoro)),
-                "gcloud" => Some(Some(UserEngine::Gcloud)),
                 _ => return SanitizeChannelProfilePatch::Invalid(InvalidChannelProfile::Engine),
             },
             _ => return SanitizeChannelProfilePatch::Invalid(InvalidChannelProfile::Engine),
@@ -330,6 +329,19 @@ fn nullable_authorised_id(value: &Value, authorised: &HashSet<String>) -> Option
     }
     let id = value.as_str()?;
     authorised.contains(id).then(|| Some(id.to_owned()))
+}
+
+/// The live options leave out managed roles (Server Booster, integrations), but the slash command
+/// accepts them. Sending the stored role back therefore keeps it instead of being refused.
+fn nullable_role_id(
+    value: &Value,
+    authorised: &HashSet<String>,
+    stored: &Option<String>,
+) -> Option<Option<String>> {
+    if stored.is_some() && value.as_str() == stored.as_deref() {
+        return Some(stored.clone());
+    }
+    nullable_authorised_id(value, authorised)
 }
 
 fn clamp_number(value: f64, lower: i64, upper: i64) -> i64 {
@@ -452,6 +464,85 @@ mod tests {
                 blocked_role_id: Some(Some("blocked".into())),
                 ..GuildConfigPatch::default()
             }))
+        );
+    }
+
+    #[test]
+    fn gcloud_is_rejected_for_new_channel_overrides() {
+        let options = ChannelProfileValidationOptions {
+            dashboard: options(),
+            voice_channel_ids: Default::default(),
+        };
+        assert_eq!(
+            sanitize_channel_profile_patch(&json!({"engine":"gcloud"}), &options),
+            SanitizeChannelProfilePatch::Invalid(InvalidChannelProfile::Engine)
+        );
+        for engine in ["google", "piper", "kokoro"] {
+            assert!(matches!(
+                sanitize_channel_profile_patch(&json!({"engine":engine}), &options),
+                SanitizeChannelProfilePatch::Valid(_)
+            ));
+        }
+        // An edit that does not mention the engine keeps whatever an older row stores.
+        let SanitizeChannelProfilePatch::Valid(update) =
+            sanitize_channel_profile_patch(&json!({"autoRead":true}), &options)
+        else {
+            panic!("valid")
+        };
+        let merged = update.apply_to(ChannelProfilePatch {
+            engine: Some(UserEngine::Gcloud),
+            ..ChannelProfilePatch::default()
+        });
+        assert_eq!(merged.engine, Some(UserEngine::Gcloud));
+    }
+
+    #[test]
+    fn a_stored_role_outside_the_options_can_be_kept_but_not_newly_chosen() {
+        let current = GuildConfig {
+            priority_role_id: Some("booster".into()),
+            blocked_role_id: Some("integration".into()),
+            ..GuildConfig::default()
+        };
+        assert_eq!(
+            sanitize_dashboard_patch(
+                &json!({"priorityRoleId":"booster","blockedRoleId":"integration"}),
+                &options(),
+                &current
+            ),
+            SanitizeDashboardPatch::Valid(Box::new(GuildConfigPatch {
+                priority_role_id: Some(Some("booster".into())),
+                blocked_role_id: Some(Some("integration".into())),
+                ..GuildConfigPatch::default()
+            }))
+        );
+        for (input, field) in [
+            (
+                json!({"priorityRoleId":"forged"}),
+                InvalidDashboardSetting::PriorityRoleId,
+            ),
+            // Stored for the other setting, so it is still a new choice here.
+            (
+                json!({"priorityRoleId":"integration","blockedRoleId":null}),
+                InvalidDashboardSetting::PriorityRoleId,
+            ),
+            (
+                json!({"blockedRoleId":"forged"}),
+                InvalidDashboardSetting::BlockedRoleId,
+            ),
+        ] {
+            assert_eq!(
+                sanitize_dashboard_patch(&input, &options(), &current),
+                SanitizeDashboardPatch::Invalid(field),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            sanitize_dashboard_patch(
+                &json!({"priorityRoleId":"booster"}),
+                &options(),
+                &GuildConfig::default()
+            ),
+            SanitizeDashboardPatch::Invalid(InvalidDashboardSetting::PriorityRoleId)
         );
     }
 

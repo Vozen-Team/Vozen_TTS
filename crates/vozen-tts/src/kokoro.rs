@@ -83,6 +83,16 @@ pub fn language_key(model: &str) -> String {
         .map_or_else(|| "en".to_owned(), |(prefix, _)| prefix.to_owned())
 }
 
+/// Whether this server speaks the model's language with Kokoro. No list means every language.
+pub fn language_allowed(allowed: Option<&[String]>, model: &str) -> bool {
+    allowed.is_none_or(|languages| {
+        let key = language_key(model);
+        languages
+            .iter()
+            .any(|language| language.eq_ignore_ascii_case(&key))
+    })
+}
+
 /// A shell-free executable plus argument vector. The command is never passed through a shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KokoroCommand {
@@ -349,16 +359,7 @@ impl KokoroEngine {
     async fn synth_single(&self, request: &SynthRequest) -> Result<PathBuf, TtsError> {
         let voice =
             kokoro_voice_for_model(&request.model).ok_or(TtsError::KokoroUnsupportedLanguage)?;
-        if self
-            .options
-            .allowed_languages
-            .as_ref()
-            .is_some_and(|langs| {
-                !langs
-                    .iter()
-                    .any(|language| language.eq_ignore_ascii_case(&language_key(&request.model)))
-            })
-        {
+        if !language_allowed(self.options.allowed_languages.as_deref(), &request.model) {
             return Err(TtsError::KokoroUnsupportedLanguage);
         }
         let key = cache_key(request);
@@ -499,17 +500,18 @@ async fn evict_cache(directory: &Path, just_written: &Path, max_files: usize) {
         if path.extension().and_then(|ext| ext.to_str()) != Some("wav") || path == just_written {
             continue;
         }
-        let modified = entry
+        let last_used = entry
             .metadata()
             .await
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        files.push((path, modified));
+            .map_or(std::time::SystemTime::UNIX_EPOCH, |metadata| {
+                crate::last_used(&metadata)
+            });
+        files.push((path, last_used));
     }
     if files.len() < max_files {
         return;
     }
-    files.sort_by_key(|(_, modified)| *modified);
+    files.sort_by_key(|(_, last_used)| *last_used);
     let remove_count = files.len().saturating_sub(max_files - 1);
     for (path, _) in files.into_iter().take(remove_count) {
         let _ = tokio::fs::remove_file(path).await;
@@ -518,7 +520,10 @@ async fn evict_cache(directory: &Path, just_written: &Path, max_files: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+    use crate::tests::{modified_time, request, set_file_times};
 
     #[test]
     fn maps_the_same_languages_as_node() {
@@ -568,6 +573,7 @@ mod tests {
             single_voice: None,
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         };
         let mut multi = single.clone();
         multi.segments = Some(vec![
@@ -581,5 +587,66 @@ mod tests {
             },
         ]);
         assert_ne!(cache_key(&single), cache_key(&multi));
+    }
+
+    /// An engine whose cache already holds the speech of `request`, with no sidecar to make more.
+    /// Returns the engine, its cache directory and the cached file.
+    async fn engine_with_cached_speech() -> (KokoroEngine, PathBuf, PathBuf) {
+        let cache = std::env::temp_dir().join(format!("vozen-kokoro-cache-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&cache).await.expect("cache");
+        let cached = cache.join(format!("{}.wav", cache_key(&request())));
+        tokio::fs::write(&cached, b"wav")
+            .await
+            .expect("cached speech");
+        let command = KokoroCommand {
+            executable: cache.join("no-kokoro"),
+            args: Vec::new(),
+        };
+        let engine = KokoroEngine::new(KokoroOptions::production(command, &cache)).expect("engine");
+        (engine, cache, cached)
+    }
+
+    #[tokio::test]
+    async fn a_kokoro_cache_hit_becomes_the_newest_entry_for_eviction() {
+        let (engine, cache, cached) = engine_with_cached_speech().await;
+        let idle = cache.join("idle.wav");
+        let just_written = cache.join("new.wav");
+        for path in [&idle, &just_written] {
+            tokio::fs::write(path, b"wav").await.expect("cache entry");
+        }
+        let now = SystemTime::now();
+        let three_hours_ago = now - Duration::from_secs(3 * 60 * 60);
+        let two_hours_ago = now - Duration::from_secs(2 * 60 * 60);
+        set_file_times(&cached, three_hours_ago, three_hours_ago);
+        set_file_times(&idle, two_hours_ago, two_hours_ago);
+        let written = modified_time(&cached);
+
+        assert_eq!(engine.synth(&request()).await.expect("hit"), cached);
+        assert_eq!(modified_time(&cached), written);
+
+        evict_cache(&cache, &just_written, 2).await;
+        assert!(cached.is_file());
+        assert!(!idle.exists());
+        assert!(just_written.is_file());
+        let _ = tokio::fs::remove_dir_all(cache).await;
+    }
+
+    #[tokio::test]
+    async fn a_replayed_kokoro_file_still_expires_after_seven_days() {
+        let (engine, cache, cached) = engine_with_cached_speech().await;
+        let now = SystemTime::now();
+        let six_days_ago = now - Duration::from_secs(6 * 24 * 60 * 60);
+        set_file_times(&cached, six_days_ago, six_days_ago);
+
+        assert_eq!(engine.synth(&request()).await.expect("replay"), cached);
+        let a_day_later = now + Duration::from_secs(25 * 60 * 60);
+        assert_eq!(
+            crate::purge_expired_audio_cache(&cache, a_day_later)
+                .await
+                .expect("sweep"),
+            1
+        );
+        assert!(!cached.exists());
+        let _ = tokio::fs::remove_dir_all(cache).await;
     }
 }

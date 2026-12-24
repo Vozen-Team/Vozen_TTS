@@ -45,19 +45,20 @@ impl ConfigRoleService {
         let Some(guild_id) = invocation.guild_id else {
             return Err(ConfigRoleFailure::GuildRequired);
         };
+        // @everyone has the server's own id and is never listed in a member's roles: choosing it
+        // means "no restriction", not "nobody".
+        let role_id = command.role_id.filter(|role_id| role_id != guild_id);
         self.store
             .lock()
             .map_err(|_| ConfigRoleFailure::StoreUnavailable)?
             .update_guild_config(
                 guild_id,
                 GuildConfigPatch {
-                    tts_role_id: Some(command.role_id.clone()),
+                    tts_role_id: Some(role_id.clone()),
                     ..Default::default()
                 },
             )
-            .map(|_| ConfigRoleOutcome::Saved {
-                role_id: command.role_id,
-            })
+            .map(|_| ConfigRoleOutcome::Saved { role_id })
             .map_err(|_| ConfigRoleFailure::StoreUnavailable)
     }
 }
@@ -65,6 +66,39 @@ impl ConfigRoleService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_everyone_removes_the_role_restriction() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let service = ConfigRoleService::new(store.clone());
+        let invocation = ConfigRoleInvocation {
+            guild_id: Some("900"),
+            can_manage_guild: true,
+        };
+        for role_id in ["123", "900"] {
+            let saved = service.execute(
+                invocation,
+                ConfigRoleCommand {
+                    role_id: Some(role_id.into()),
+                },
+            );
+            assert_eq!(
+                saved,
+                Ok(ConfigRoleOutcome::Saved {
+                    role_id: (role_id == "123").then(|| role_id.to_owned())
+                })
+            );
+        }
+        assert_eq!(
+            store
+                .lock()
+                .expect("store")
+                .guild_config("900")
+                .expect("config")
+                .tts_role_id,
+            None
+        );
+    }
 
     #[test]
     fn saves_and_clears_only_the_tts_role_and_requires_manage_guild() {

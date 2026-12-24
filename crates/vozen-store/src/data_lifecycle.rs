@@ -6,7 +6,7 @@
 
 use rusqlite::params;
 
-use crate::{SqliteStore, StoreError};
+use crate::{SqliteStore, StoreError, command_usage::delete_guild_rows};
 
 use std::{
     collections::HashMap,
@@ -204,6 +204,8 @@ impl SqliteStore {
         if legacy_persona_exists(&transaction)? {
             transaction.execute("DELETE FROM user_persona WHERE guild_id = ?1", [guild_id])?;
         }
+        // Local to SQLite, so they are not in the specs that the Postgres mirror shares.
+        delete_guild_rows(&transaction, guild_id)?;
         enqueue_privacy_tombstone(&transaction, "guild", guild_id)?;
         transaction.commit()?;
         Ok(())
@@ -279,6 +281,8 @@ fn legacy_persona_exists(transaction: &rusqlite::Transaction<'_>) -> Result<bool
     )
 }
 
+/// The marker carries the raw ID and only the mirror worker removes it, so it is written only while
+/// the mirror runs. A mirror enabled later starts from a fresh import, without the erased rows.
 fn enqueue_privacy_tombstone(
     transaction: &rusqlite::Transaction<'_>,
     scope: &str,
@@ -286,9 +290,11 @@ fn enqueue_privacy_tombstone(
 ) -> Result<(), rusqlite::Error> {
     transaction.execute(
         "INSERT INTO runtime_outbox_batch (batch_id, created_at, payload)
-         VALUES (?1 || lower(hex(randomblob(16))),
-                 CAST(strftime('%s', 'now') AS INTEGER) * 1000,
-                 json_object('version', 1, 'privacy', json_object('scope', ?2, 'id', ?3)))",
+         SELECT ?1 || lower(hex(randomblob(16))),
+                CAST(strftime('%s', 'now') AS INTEGER) * 1000,
+                json_object('version', 1, 'privacy', json_object('scope', ?2, 'id', ?3))
+         WHERE EXISTS (SELECT 1 FROM runtime_replica_state
+                       WHERE singleton = 1 AND status = 'enabled')",
         params![format!("privacy-{scope}-"), scope, id],
     )?;
     Ok(())
@@ -351,6 +357,7 @@ mod tests {
     #[test]
     fn legacy_persona_failure_rolls_back_other_privacy_deletions() {
         let store = SqliteStore::open_in_memory().expect("store");
+        store.enable_postgres_replica_outbox().expect("mirror on");
         store
             .set_nickname("guild-a", "user-a", "synthetic")
             .expect("nickname");
@@ -381,6 +388,7 @@ mod tests {
     #[test]
     fn privacy_erase_removes_personal_rows_but_retains_paid_rights() {
         let store = SqliteStore::open_in_memory().expect("store");
+        store.enable_postgres_replica_outbox().expect("mirror on");
         store
             .connection()
             .execute(
@@ -475,6 +483,37 @@ mod tests {
             .filter(|batch| batch.payload.contains("\"scope\":\"user\""))
             .count();
         assert_eq!(tombstones, 2);
+    }
+
+    #[test]
+    fn erase_leaves_no_raw_id_when_the_mirror_is_off() {
+        // `None` is a store that never had a mirror; `Some(false)` is a start with it switched off.
+        for (mirror, expected) in [(None, 0), (Some(false), 0), (Some(true), 3)] {
+            let store = SqliteStore::open_in_memory().expect("store");
+            if let Some(enabled) = mirror {
+                store
+                    .configure_postgres_replica_outbox(enabled)
+                    .expect("mirror state");
+            }
+            store.erase_user_data("123456789012345678").expect("erase");
+            assert!(
+                store
+                    .erase_and_block_user(
+                        "223456789012345678",
+                        crate::ProcessingBlockReason::UnderAge,
+                        1,
+                    )
+                    .expect("erase and block")
+            );
+            store.purge_guild_data("323456789012345678").expect("purge");
+            let queued: i64 = store
+                .connection()
+                .query_row("SELECT COUNT(*) FROM runtime_outbox_batch", [], |row| {
+                    row.get(0)
+                })
+                .expect("queued rows");
+            assert_eq!(queued, expected, "mirror {mirror:?}");
+        }
     }
 
     #[test]

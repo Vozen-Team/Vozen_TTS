@@ -2,22 +2,22 @@
 //
 // Generates the wordlists for the "word chain" (word-chain) minigame from the
 // hermitdave/FrequencyWords frequency lists (OpenSubtitles, CC-BY-SA-4.0).
-// One language per file: assets/wordlists/{lang}.txt (one word per line, already
+// One language per file: crates/vozen-discord/assets/wordlists/{lang}.txt (one word per line, already
 // NORMALIZED, only a-z, >=3 letters, no duplicates, sorted, no obvious profanity).
 //
-// The runtime only loads the Set — zero processing at startup. NOT in
+// The lists are compiled into the bot; each one is parsed the first time it is played. NOT in
 // package.json (build tool); run by hand when you want to regenerate:
 //   node tools/build-wordlists.mjs
 //
 // Attribution (CC-BY-SA-4.0): data derived from hermitdave/FrequencyWords.
-// See assets/wordlists/NOTICE.txt.
+// See crates/vozen-discord/assets/wordlists/NOTICE.txt.
 
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const OUT = join(root, 'assets', 'wordlists');
+const OUT = join(root, 'crates', 'vozen-discord', 'assets', 'wordlists');
 const CACHE = join(root, 'scratchpad', 'dict-spike'); // reuses the spike download if it exists
 
 const LANGS = ['pt', 'en', 'es', 'fr'];
@@ -195,6 +195,8 @@ for (const lang of LANGS) {
   }
   const sorted = [...seen].sort();
   writeFileSync(join(OUT, `${lang}.txt`), sorted.join('\n') + '\n', 'utf8');
-  console.log(`  ${lang}: ${sorted.length} palavras -> assets/wordlists/${lang}.txt`);
+  console.log(
+    `  ${lang}: ${sorted.length} palavras -> crates/vozen-discord/assets/wordlists/${lang}.txt`,
+  );
 }
 console.log('done.');

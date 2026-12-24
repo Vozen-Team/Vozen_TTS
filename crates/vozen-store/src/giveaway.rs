@@ -3,16 +3,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     SqliteStore, StoreError,
-    premium::{grant_guild_pass_on, grant_user_premium_on},
+    premium::{grant_guild_pass_on, grant_user_premium_on, stripe_access_until},
 };
 
 const HOUR: i64 = 3_600_000;
 const FIELDS: &str =
     "id,guild_id,channel_id,message_id,title,description,plan,days,seats,winner_count,
     starts_at,ends_at,claim_hours,status,publish_attempt_at,revision,synced,error,cancel_reason";
-const PAID: &str =
-    "SELECT 1 FROM stripe_paid_entitlement p WHERE p.user_id=a.user_id AND p.expires_at>?1
-    AND (p.plan=g.plan OR (g.plan='premium' AND p.plan='max'))";
+
+/// A paid subscription still covers the winner, so the prize waits. A renewal that is being
+/// charged counts as paid.
+fn paid() -> String {
+    format!(
+        "SELECT 1 FROM stripe_paid_entitlement p WHERE p.user_id=a.user_id AND {}>?1
+    AND (p.plan=g.plan OR (g.plan='premium' AND p.plan='max'))",
+        stripe_access_until()
+    )
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -33,6 +40,13 @@ pub enum GiveawayAction {
     Replace {
         id: i64,
         award_id: i64,
+    },
+    /// Puts a campaign that could not be published back in draft, so it can be corrected.
+    Retry {
+        id: i64,
+        /// The owner checked that an unconfirmed announcement is not in the channel.
+        #[serde(default)]
+        confirmed: bool,
     },
 }
 
@@ -59,7 +73,7 @@ impl GiveawayDraft {
             && self.description.encode_utf16().count() <= 500
             && matches!(
                 (self.plan.as_str(), self.seats),
-                ("plus", 0) | ("premium", 3 | 8)
+                ("plus", 0) | ("premium", 2 | 5)
             )
             && matches!(self.days, 30 | 365)
             && (1..=10).contains(&self.winner_count)
@@ -284,6 +298,16 @@ impl SqliteStore {
                 tx.commit()?;
                 (changed == 1).then_some(id)
             }
+            // The attempt time is only left behind when the announcement may have been posted.
+            GiveawayAction::Retry { id, confirmed } => {
+                let changed = db.execute(
+                    "UPDATE giveaway SET status='draft',error=NULL,publish_attempt_at=NULL
+                    WHERE id=?1 AND guild_id=?2 AND status='scheduled' AND error IS NOT NULL
+                    AND message_id IS NULL AND (publish_attempt_at IS NULL OR ?3)",
+                    params![id, guild, confirmed],
+                )?;
+                (changed == 1).then_some(id)
+            }
             _ => None,
         };
         Ok(id)
@@ -299,6 +323,7 @@ impl SqliteStore {
 
     pub fn giveaway_jobs(&self, guild: &str, now: i64) -> Result<Vec<Giveaway>, StoreError> {
         let db = self.connection();
+        let paid = paid();
         let mut stmt = db.prepare(&format!("SELECT {FIELDS} FROM giveaway g WHERE guild_id=?2 AND (
             (status='scheduled' AND starts_at<=?1 AND error IS NULL) OR (status='open' AND ends_at<=?1)
             OR (message_id IS NOT NULL AND synced<revision)
@@ -306,7 +331,7 @@ impl SqliteStore {
                 WHERE a.giveaway_id=g.id AND a.replaced=0 AND a.accepted_at IS NULL AND a.deadline>?1
                 AND d.message_id IS NULL AND COALESCE(d.blocked,0)=0 AND COALESCE(d.last_attempt,0)<=?1-60000)
             OR EXISTS(SELECT 1 FROM giveaway_award a WHERE a.giveaway_id=g.id AND (a.replace_requested=1
-              OR (a.accepted_at IS NOT NULL AND a.expires_at IS NULL AND NOT EXISTS ({PAID}))))
+              OR (a.accepted_at IS NOT NULL AND a.expires_at IS NULL AND NOT EXISTS ({paid}))))
             )
             ORDER BY id LIMIT 100"))?;
         let mut jobs = stmt
@@ -349,6 +374,22 @@ impl SqliteStore {
         self.connection().execute(
             "UPDATE giveaway SET error=?2 WHERE id=?1",
             params![id, error],
+        )?;
+        Ok(())
+    }
+
+    /// Records that Discord refused the attempt made at `attempt`. Nothing was posted, so the
+    /// attempt is forgotten, unless an earlier one is still unconfirmed.
+    pub fn giveaway_publish_refused(
+        &self,
+        id: i64,
+        attempt: i64,
+        error: &str,
+    ) -> Result<(), StoreError> {
+        self.connection().execute(
+            "UPDATE giveaway SET error=?3,publish_attempt_at=NULLIF(publish_attempt_at,?2)
+            WHERE id=?1",
+            params![id, attempt, error],
         )?;
         Ok(())
     }
@@ -598,12 +639,13 @@ impl SqliteStore {
         let db = self.connection();
         let result = (|| -> Result<GiveawayClick, StoreError> {
             let tx = db.unchecked_transaction()?;
+            let paid = paid();
             let pending = tx
                 .query_row(
                     &format!(
                         "SELECT a.user_id,g.plan,g.days,g.seats FROM giveaway_award a
                 JOIN giveaway g ON g.id=a.giveaway_id WHERE a.id=?2 AND a.accepted_at IS NOT NULL
-                AND a.replaced=0 AND a.expires_at IS NULL AND NOT EXISTS ({PAID})"
+                AND a.replaced=0 AND a.expires_at IS NULL AND NOT EXISTS ({paid})"
                     ),
                     params![now, award],
                     |r| {
@@ -650,7 +692,7 @@ mod tests {
         let draft = serde_json::from_value::<GiveawayAction>(serde_json::json!({
             "action": "save", "request_id": "ea01298f-a728-489a-9639-856befd711cc",
             "channel_id": "200", "title": "Test", "description": "", "plan": plan,
-            "days": 30, "seats": if plan=="premium" { 3 } else { 0 },
+            "days": 30, "seats": if plan=="premium" { 2 } else { 0 },
             "winner_count": 2, "starts_at": 0, "ends_at": NOW+HOUR, "claim_hours": 48
         }))
         .unwrap();
@@ -708,6 +750,147 @@ mod tests {
         (db, id)
     }
 
+    fn premium_draft(seats: i64) -> GiveawayAction {
+        serde_json::from_value(serde_json::json!({
+            "action": "save", "request_id": uuid::Uuid::new_v4().to_string(),
+            "channel_id": "200", "title": "Test", "description": "", "plan": "premium",
+            "days": 30, "seats": seats, "winner_count": 1, "starts_at": 0, "ends_at": NOW+HOUR,
+            "claim_hours": 48
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn premium_giveaway_seats_match_the_paid_plans() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        for seats in [2, 5] {
+            assert!(
+                db.giveaway_admin("100", premium_draft(seats), NOW)
+                    .unwrap()
+                    .is_some(),
+                "{seats} servers"
+            );
+        }
+        for seats in [0, 1, 3, 4, 8] {
+            assert!(
+                db.giveaway_admin("100", premium_draft(seats), NOW)
+                    .unwrap()
+                    .is_none(),
+                "{seats} servers"
+            );
+        }
+        assert_eq!(db.giveaways("100").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stored_premium_giveaways_keep_their_number_of_servers() {
+        for seats in [3_i64, 8] {
+            let db = SqliteStore::open_in_memory().unwrap();
+            let id = db
+                .giveaway_admin("100", premium_draft(2), NOW)
+                .unwrap()
+                .unwrap();
+            db.connection()
+                .execute("UPDATE giveaway SET seats=?1 WHERE id=?2", [seats, id])
+                .unwrap();
+            db.giveaway_admin("100", GiveawayAction::Schedule { id }, NOW)
+                .unwrap()
+                .unwrap();
+            assert!(db.giveaway_publish_attempt(id, NOW).unwrap());
+            db.giveaway_published(id, "300").unwrap();
+            db.giveaway_click("100", "300", id, "501", "join", NOW)
+                .unwrap();
+            db.giveaway_draw(id, None, &["501".into()], NOW + HOUR)
+                .unwrap();
+            assert!(matches!(
+                db.giveaway_click("100", "300", id, "501", "claim", NOW + HOUR)
+                    .unwrap(),
+                GiveawayClick::Delivered(_)
+            ));
+            assert_eq!(db.premium_pass("501").unwrap().unwrap().seats, seats);
+        }
+    }
+
+    #[test]
+    fn failed_publication_can_be_edited_and_published_again() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = db
+            .giveaway_admin("100", premium_draft(2), NOW)
+            .unwrap()
+            .unwrap();
+        let retry = |guild: &str| {
+            let action = GiveawayAction::Retry {
+                id,
+                confirmed: false,
+            };
+            db.giveaway_admin(guild, action, NOW).unwrap()
+        };
+        assert_eq!(retry("100"), None, "a draft has nothing to retry");
+        db.giveaway_admin("100", GiveawayAction::Schedule { id }, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry("100"), None, "still waiting to be published");
+        assert!(db.giveaway_publish_attempt(id, NOW).unwrap());
+        db.giveaway_publish_refused(id, NOW, "no permission")
+            .unwrap();
+        assert!(db.giveaway_jobs("100", NOW).unwrap().is_empty());
+        assert_eq!(retry("999"), None, "another server");
+        assert_eq!(retry("100"), Some(id));
+
+        let edited = serde_json::from_value(serde_json::json!({
+            "action": "save", "id": id, "request_id": uuid::Uuid::new_v4().to_string(),
+            "channel_id": "201", "title": "Test", "description": "", "plan": "premium",
+            "days": 30, "seats": 5, "winner_count": 1, "starts_at": 0, "ends_at": NOW+HOUR,
+            "claim_hours": 48
+        }))
+        .unwrap();
+        assert_eq!(db.giveaway_admin("100", edited, NOW).unwrap(), Some(id));
+        let later = NOW + 10 * 60_000;
+        db.giveaway_admin("100", GiveawayAction::Schedule { id }, later)
+            .unwrap()
+            .unwrap();
+        let jobs = db.giveaway_jobs("100", later).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].channel_id, "201");
+        assert!(db.giveaway_publish_attempt(id, later).unwrap());
+    }
+
+    #[test]
+    fn unconfirmed_publication_needs_explicit_confirmation() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let id = db
+            .giveaway_admin("100", premium_draft(2), NOW)
+            .unwrap()
+            .unwrap();
+        db.giveaway_admin("100", GiveawayAction::Schedule { id }, NOW)
+            .unwrap()
+            .unwrap();
+        let retry = |confirmed: bool| {
+            db.giveaway_admin("100", GiveawayAction::Retry { id, confirmed }, NOW)
+                .unwrap()
+        };
+        // The first attempt got no answer. A refusal of the next one says nothing about it.
+        assert!(db.giveaway_publish_attempt(id, NOW).unwrap());
+        assert!(db.giveaway_publish_attempt(id, NOW + 5_000).unwrap());
+        db.giveaway_publish_refused(id, NOW + 5_000, "no permission")
+            .unwrap();
+        assert_eq!(retry(false), None);
+        let stored = db.giveaways("100").unwrap().remove(0);
+        assert_eq!(stored.status, "scheduled");
+        assert_eq!(stored.publish_attempt_at, Some(NOW));
+        assert_eq!(stored.error.as_deref(), Some("no permission"));
+
+        assert_eq!(retry(true), Some(id));
+        let later = NOW + 10 * 60_000;
+        db.giveaway_admin("100", GiveawayAction::Schedule { id }, later)
+            .unwrap()
+            .unwrap();
+        assert!(db.giveaway_publish_attempt(id, later).unwrap());
+        db.giveaway_published(id, "300").unwrap();
+        db.giveaway_error(id, "later failure").unwrap();
+        assert_eq!(retry(true), None, "a published giveaway stays published");
+    }
+
     #[test]
     fn active_plus_extends_once_and_only_the_winner_can_claim() {
         let (db, id) = setup("plus");
@@ -760,6 +943,42 @@ mod tests {
         assert_eq!(awards[0].expires_at, Some(expiry));
         assert!(awards[1].replaced);
         assert_eq!(awards[2].deadline, expired.deadline + 48 * HOUR);
+    }
+
+    #[test]
+    fn prize_waits_while_a_renewal_is_being_charged() {
+        let (db, id) = setup("plus");
+        let end = NOW + 30 * DAY_MS;
+        db.connection()
+            .execute(
+                "INSERT INTO stripe_subscription VALUES ('sub','cus','501','plus',1,?1,'active',?2)",
+                params![end, NOW],
+            )
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO stripe_paid_entitlement VALUES
+                ('sub','501','invoice',?1,?1,?2,'plus',1)",
+                params![NOW, end],
+            )
+            .unwrap();
+        db.giveaway_click("100", "300", id, "501", "claim", NOW + HOUR)
+            .unwrap();
+        let campaigns = db.giveaways("100").unwrap();
+        let g = &campaigns[0];
+        db.giveaway_sync(id, g.revision).unwrap();
+        assert!(db.giveaway_jobs("100", end + HOUR).unwrap().is_empty());
+        assert_eq!(
+            db.giveaway_deliver(g.awards[0].id, end + HOUR).unwrap(),
+            GiveawayClick::Waiting
+        );
+        db.connection()
+            .execute("UPDATE stripe_subscription SET status='canceled'", [])
+            .unwrap();
+        assert_eq!(
+            db.giveaway_deliver(g.awards[0].id, end + HOUR).unwrap(),
+            GiveawayClick::Delivered(end + HOUR + 30 * DAY_MS)
+        );
     }
 
     #[test]

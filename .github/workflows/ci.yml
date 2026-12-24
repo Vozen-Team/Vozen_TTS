@@ -9,6 +9,36 @@ on:
   pull_request:
 
 jobs:
+  entitlement-release:
+    name: Central entitlement Linux release
+    runs-on: ubuntu-24.04
+    needs: [rust, vendored-voice]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo +1.97.1 build --release --locked -p vozen-entitlementd
+      - name: Package central service independently of the TTS image
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          mkdir -p entitlement-release/bin
+          cp target/release/vozen-entitlementd entitlement-release/bin/
+          printf '%s\n' "$revision" > entitlement-release/REVISION
+          tar -czf "vozen-entitlementd-$revision.tar.gz" -C entitlement-release .
+          sha256sum "vozen-entitlementd-$revision.tar.gz" > "vozen-entitlementd-$revision.tar.gz.sha256"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vozen-entitlementd-linux-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            vozen-entitlementd-*.tar.gz
+            vozen-entitlementd-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
   # Site-specific gate used by both pull requests and the Pages deployment. Keeping this
   # separate from the native bot matrix makes the deploy gate fast while still testing the
   # exact static bundle that will be uploaded.
@@ -24,6 +54,7 @@ jobs:
       # Vitest loads esbuild. Rebuild only that audited binary after globally blocking
       # dependency install scripts, matching the allow-list posture of the main CI job.
       - run: npm rebuild esbuild
+      - run: python3 tools/whisper_sidecar_test.py
       - run: npm run check:site
         env:
           VOZEN_PUBLIC_CLIENT_ID: ${{ vars.VOZEN_PUBLIC_CLIENT_ID }}
@@ -63,8 +94,16 @@ jobs:
       - run: npm run check:rust-voice
       # The VPS image is optimized; keep the release + Songbird path green in CI as well.
       - run: cargo test --release -p vozen-runtime --features voice-driver
+
+  # A machine of its own: after all the builds of `rust` there is no disk left for these.
+  vendored-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: cargo install cargo-audit --locked --version 0.22.2
       # Vendored dependencies are excluded from normal workspace tests. Temporarily enroll
-      # Songbird only after those gates, restoring the production manifests even on failure.
+      # Songbird only here, restoring the production manifests even on failure.
       - name: Test vendored voice security regressions
         shell: bash
         run: |
@@ -122,7 +161,7 @@ jobs:
   rust-image:
     # The production broker validates the Docker save layout emitted on Ubuntu 24.04.
     runs-on: ubuntu-24.04
-    needs: rust
+    needs: [rust, vendored-voice]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - run: >-
@@ -162,6 +201,14 @@ jobs:
             /app/tools/whisper-venv/bin/python /app/tools/whisper_sidecar.py --help >/dev/null
             /app/tools/whisper-venv/bin/python -c "from faster_whisper import WhisperModel"
           '
+      # Outside the image there is no numpy, and the tests of the shortened analysis are skipped.
+      - name: Test the transcription sidecar with the packaged libraries
+        run: >-
+          docker run --rm --read-only --network none
+          --volume "$PWD/tools/whisper_sidecar_test.py:/test/whisper_sidecar_test.py:ro"
+          --env PYTHONPATH=/app/tools --env PYTHONDONTWRITEBYTECODE=1
+          --entrypoint /app/tools/whisper-venv/bin/python "vozen-rust:$GITHUB_SHA"
+          /test/whisper_sidecar_test.py
       - name: Verify production entrypoint remains credential-gated
         shell: bash
         run: |

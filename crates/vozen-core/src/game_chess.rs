@@ -4,8 +4,18 @@
 //! than accepting coordinates as if they were valid. Discord rendering, idle timers and scoring
 //! remain adapter concerns.
 
+use regex::Regex;
 use shakmaty::{Chess, Color, EnPassantMode, Move, Position, fen::Fen, san::San, uci::UciMove};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, sync::LazyLock};
+
+/// A whole message that is a move: castling, coordinates or standard notation. A sentence that
+/// only mentions a square is ordinary chat.
+static RE_MOVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:o-o(?:-o)?|[kqrbnp]?[a-h]?[1-8]?x?[a-h][1-8](?:=?[qrbn])?)[+#]?(?: e\.p\.)?$",
+    )
+    .expect("valid chess move regex")
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChessColor {
@@ -59,6 +69,8 @@ pub enum ChessEvent {
 #[derive(Debug, Clone)]
 pub struct ChessGame {
     game: Chess,
+    /// Earlier positions since the last capture or pawn move; only those can be repeated.
+    history: Vec<Chess>,
     white_id: Option<String>,
     black_id: Option<String>,
     white_name: Option<String>,
@@ -77,6 +89,7 @@ impl ChessGame {
     pub fn new() -> Self {
         Self {
             game: Chess::default(),
+            history: Vec::new(),
             white_id: None,
             black_id: None,
             white_name: None,
@@ -128,8 +141,8 @@ impl ChessGame {
             .to_string()
     }
 
-    /// Applies a move or resignation. The first two distinct users who submit a valid-looking
-    /// move take White and Black, matching the Node game; later users become spectators.
+    /// Applies a move or resignation. The first two distinct users who play a legal move take
+    /// White and Black; later users become spectators.
     #[must_use]
     pub fn play(&mut self, user_id: &str, name: &str, raw: &str) -> ChessEvent {
         if self.over {
@@ -139,11 +152,11 @@ impl ChessGame {
         if is_resignation(text) {
             return self.resign(user_id, name);
         }
-        if !looks_like_move(text) {
+        if !RE_MOVE.is_match(text) {
             return ChessEvent::Ignored;
         }
 
-        let Some(color) = self.seat(user_id, name) else {
+        let Some(color) = self.color_of(user_id).or_else(|| self.free_color()) else {
             return ChessEvent::Spectator;
         };
         let turn = self.game.turn();
@@ -161,6 +174,12 @@ impl ChessGame {
             return ChessEvent::IllegalMove {
                 text: text.to_owned(),
             };
+        }
+        self.seat(color, user_id, name);
+        if chess_move.is_zeroing() {
+            self.history.clear();
+        } else {
+            self.history.push(self.game.clone());
         }
         self.game.play_unchecked(chess_move);
         if self.game.is_checkmate() {
@@ -181,7 +200,7 @@ impl ChessGame {
                 winner_name,
                 text: text.to_owned(),
             }
-        } else if self.game.is_stalemate() {
+        } else if self.is_draw() {
             self.over = true;
             ChessEvent::Draw {
                 text: text.to_owned(),
@@ -197,26 +216,38 @@ impl ChessGame {
         }
     }
 
-    fn seat(&mut self, user_id: &str, name: &str) -> Option<ChessColor> {
-        if self.white_id.as_deref() == Some(user_id) {
-            self.white_name = Some(name.to_owned());
-            return Some(ChessColor::White);
-        }
-        if self.black_id.as_deref() == Some(user_id) {
-            self.black_name = Some(name.to_owned());
-            return Some(ChessColor::Black);
-        }
+    /// Stalemate, insufficient material, fifty moves by each side without a capture or pawn move,
+    /// or the same position for the third time.
+    fn is_draw(&self) -> bool {
+        self.game.is_stalemate()
+            || self.game.is_insufficient_material()
+            || self.game.halfmoves() >= 100
+            || self
+                .history
+                .iter()
+                .filter(|earlier| **earlier == self.game)
+                .count()
+                >= 2
+    }
+
+    /// The side the next new player would take.
+    fn free_color(&self) -> Option<ChessColor> {
         if self.white_id.is_none() {
-            self.white_id = Some(user_id.to_owned());
-            self.white_name = Some(name.to_owned());
-            return Some(ChessColor::White);
+            Some(ChessColor::White)
+        } else if self.black_id.is_none() {
+            Some(ChessColor::Black)
+        } else {
+            None
         }
-        if self.black_id.is_none() {
-            self.black_id = Some(user_id.to_owned());
-            self.black_name = Some(name.to_owned());
-            return Some(ChessColor::Black);
-        }
-        None
+    }
+
+    fn seat(&mut self, color: ChessColor, user_id: &str, name: &str) {
+        let (seat_id, seat_name) = match color {
+            ChessColor::White => (&mut self.white_id, &mut self.white_name),
+            ChessColor::Black => (&mut self.black_id, &mut self.black_name),
+        };
+        *seat_id = Some(user_id.to_owned());
+        *seat_name = Some(name.to_owned());
     }
 
     fn resign(&mut self, user_id: &str, user_name: &str) -> ChessEvent {
@@ -273,33 +304,41 @@ fn is_resignation(text: &str) -> bool {
     )
 }
 
-fn looks_like_move(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    if (4..=5).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && (b'1'..=b'8').contains(&bytes[1])
-        && bytes[2].is_ascii_lowercase()
-        && (b'1'..=b'8').contains(&bytes[3])
-    {
-        return bytes.len() == 4 || matches!(bytes[4], b'q' | b'r' | b'b' | b'n');
-    }
-    let normalized = lower.strip_suffix(['+', '#']).unwrap_or(&lower);
-    let castle = matches!(normalized, "o-o" | "o-o-o");
-    let destination = normalized
-        .as_bytes()
-        .windows(2)
-        .any(|pair| (b'a'..=b'h').contains(&pair[0]) && (b'1'..=b'8').contains(&pair[1]));
-    castle || destination
+/// Reads the text as typed first. Phone keyboards capitalise the first letter ("E4") and players
+/// type pieces in lower case ("nf3"), so a text without a legal reading is tried once more with
+/// the first letter in the other case. A legal literal reading is never replaced.
+fn parse_move(board: &Chess, text: &str) -> Option<Move> {
+    parse_typed_move(board, text)
+        .or_else(|| parse_typed_move(board, &with_first_letter_flipped(text)?))
 }
 
-fn parse_move(board: &Chess, text: &str) -> Option<Move> {
+fn with_first_letter_flipped(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let first = *bytes.first()?;
+    let flipped = match first {
+        // A doubled letter names a piece: the bishop in "Bb4", or the knight in "Cc3" and the queen
+        // in "Dd4" in other languages. It must not become a push of the pawn on that file.
+        b'A'..=b'H'
+            if bytes
+                .get(1)
+                .is_some_and(|next| next.eq_ignore_ascii_case(&first)) =>
+        {
+            return None;
+        }
+        b'A'..=b'H' => first.to_ascii_lowercase(),
+        b'n' | b'r' | b'q' | b'k' => first.to_ascii_uppercase(),
+        _ => return None,
+    };
+    Some(format!("{}{}", char::from(flipped), &text[1..]))
+}
+
+fn parse_typed_move(board: &Chess, text: &str) -> Option<Move> {
     let lower = text.to_ascii_lowercase();
     let coordinate = lower.as_bytes();
     if (4..=5).contains(&coordinate.len())
-        && coordinate[0].is_ascii_lowercase()
+        && (b'a'..=b'h').contains(&coordinate[0])
         && (b'1'..=b'8').contains(&coordinate[1])
-        && coordinate[2].is_ascii_lowercase()
+        && (b'a'..=b'h').contains(&coordinate[2])
         && (b'1'..=b'8').contains(&coordinate[3])
     {
         return UciMove::from_ascii(coordinate).ok()?.to_move(board).ok();
@@ -318,7 +357,10 @@ fn parse_move(board: &Chess, text: &str) -> Option<Move> {
     let mut normalized = san.to_owned();
     let bytes = core.as_bytes();
     if bytes.len() >= 2
-        && matches!(bytes[bytes.len() - 1], b'Q' | b'R' | b'B' | b'N')
+        && matches!(
+            bytes[bytes.len() - 1].to_ascii_uppercase(),
+            b'Q' | b'R' | b'B' | b'N'
+        )
         && matches!(bytes[bytes.len() - 2], b'1' | b'8')
     {
         normalized.insert(core.len() - 1, '=');
@@ -364,25 +406,61 @@ mod tests {
     }
 
     #[test]
-    fn illegal_move_still_claims_a_seat_but_chat_does_not() {
+    fn only_a_legal_move_takes_a_seat() {
         let mut game = ChessGame::new();
         assert!(matches!(
-            game.play("w", "White", "e2e5"),
+            game.play("early", "Early", "e2e5"),
             ChessEvent::IllegalMove { .. }
         ));
-        assert_eq!(game.white_id(), Some("w"));
+        assert_eq!(game.white_id(), None);
         assert!(matches!(
-            game.play("chat", "Chat", "hello"),
-            ChessEvent::Ignored
+            game.play("w", "White", "e4"),
+            ChessEvent::Moved { .. }
+        ));
+        assert_eq!(game.white_id(), Some("w"));
+        for chat in ["hello", "he should play e5", "web3", "e5 is good", "h1n1"] {
+            assert_eq!(
+                game.play("chat", "Chat", chat),
+                ChessEvent::Ignored,
+                "{chat}"
+            );
+        }
+        assert!(matches!(
+            game.play("chat", "Chat", "e5e4"),
+            ChessEvent::IllegalMove { .. }
         ));
         assert_eq!(game.black_id(), None);
         assert!(matches!(
-            game.play("b", "Black", "e7e5"),
-            ChessEvent::NotYourTurn {
-                color: ChessColor::White
-            }
+            game.play("b", "Black", "e5"),
+            ChessEvent::Moved { .. }
         ));
         assert_eq!(game.black_id(), Some("b"));
+        assert_eq!(game.black_name(), Some("Black"));
+        assert_eq!(game.play("chat", "Chat", "Nf3"), ChessEvent::Spectator);
+    }
+
+    #[test]
+    fn whole_message_moves_are_recognised_in_every_notation() {
+        for text in [
+            "e4",
+            "E2E4",
+            "e7e8q",
+            "Nf3",
+            "Nbd2",
+            "R1e2",
+            "Qa1xb2#",
+            "exd5",
+            "O-O",
+            "o-o-o+",
+            "a8=Q",
+            "a8Q",
+            "exf6 e.p.",
+        ] {
+            assert!(RE_MOVE.is_match(text), "{text}");
+        }
+        for text in ["", "e", "e9", "i4", "e4 e5", "go e4", "b2b4b6", "O-O-O-O"] {
+            assert!(!RE_MOVE.is_match(text), "{text}");
+        }
     }
 
     #[test]
@@ -517,7 +595,7 @@ mod tests {
     #[test]
     fn all_promotions_are_legal_but_missing_promotion_is_rejected() {
         for (suffix, piece) in [('q', 'Q'), ('r', 'R'), ('b', 'B'), ('n', 'N')] {
-            let mut game = position("7k/P7/8/8/8/8/8/K7 w - - 0 1");
+            let mut game = position("7k/P7/8/8/8/8/7P/K7 w - - 0 1");
             let text = format!("a7a8{suffix}");
             assert!(matches!(
                 game.play("w", "White", &text),
@@ -525,7 +603,7 @@ mod tests {
             ));
             assert!(game.board_fen().starts_with(&format!("{piece}6k/")));
         }
-        let mut game = position("7k/P7/8/8/8/8/8/K7 w - - 0 1");
+        let mut game = position("7k/P7/8/8/8/8/7P/K7 w - - 0 1");
         assert!(matches!(
             game.play("w", "White", "a7a8"),
             ChessEvent::IllegalMove { .. }
@@ -536,7 +614,7 @@ mod tests {
     fn legacy_san_promotion_and_en_passant_aliases_remain_legal() {
         for piece in ['Q', 'R', 'B', 'N'] {
             for text in [format!("a8{piece}"), format!("a8={piece}")] {
-                let mut game = position("7k/P7/8/8/8/8/8/K7 w - - 0 1");
+                let mut game = position("7k/P7/8/8/8/8/7P/K7 w - - 0 1");
                 assert!(
                     matches!(game.play("w", "White", &text), ChessEvent::Moved { .. }),
                     "{text}"
@@ -561,6 +639,98 @@ mod tests {
             game.play("w", "White", "e4 e.p."),
             ChessEvent::IllegalMove { .. }
         ));
+    }
+
+    #[test]
+    fn the_case_of_the_first_letter_does_not_stop_a_legal_move() {
+        let mut game = ChessGame::new();
+        for (index, text) in ["E4", "D5", "Exd5", "nf6", "qe2", "kd7"]
+            .into_iter()
+            .enumerate()
+        {
+            let user = if index % 2 == 0 { "w" } else { "b" };
+            assert!(
+                matches!(game.play(user, user, text), ChessEvent::Moved { .. }),
+                "{text}"
+            );
+        }
+        assert!(
+            game.board_fen()
+                .starts_with("rnbq1b1r/pppkpppp/5n2/3P4/8/8/PPPPQPPP/RNB1KBNR w")
+        );
+        for (fen, text, expected) in [
+            (
+                "7k/P7/8/8/8/8/8/K7 w - - 0 1",
+                "A8q",
+                "Q6k/8/8/8/8/8/8/K7 b",
+            ),
+            (
+                "k7/8/8/8/4R3/8/8/4R1K1 w - - 0 1",
+                "R1e2",
+                "k7/8/8/8/4R3/8/4R3/6K1 b",
+            ),
+            (
+                "k7/8/8/8/4R3/8/8/4R1K1 w - - 0 1",
+                "r1e2",
+                "k7/8/8/8/4R3/8/4R3/6K1 b",
+            ),
+        ] {
+            let mut game = position(fen);
+            assert!(
+                matches!(game.play("w", "White", text), ChessEvent::Moved { .. }),
+                "{text}"
+            );
+            assert!(game.board_fen().starts_with(expected), "{text}");
+        }
+        let mut game = position("7k/P7/8/8/8/8/8/K7 w - - 0 1");
+        assert!(matches!(
+            game.play("w", "White", "A8"),
+            ChessEvent::IllegalMove { .. }
+        ));
+    }
+
+    #[test]
+    fn a_doubled_letter_names_a_piece_and_never_pushes_a_pawn() {
+        let mut game = ChessGame::new();
+        let before = game.board_fen();
+        for text in ["Bb4", "Cc3", "Cc4", "Dd3", "Dd4", "Aa3", "CC3"] {
+            assert!(
+                matches!(
+                    game.play("w", "White", text),
+                    ChessEvent::IllegalMove { .. }
+                ),
+                "{text}"
+            );
+            assert_eq!(game.board_fen(), before, "{text}");
+            assert_eq!(game.white_id(), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_leading_b_is_the_pawn_only_when_the_bishop_cannot_be_meant() {
+        let mut game = ChessGame::new();
+        assert!(matches!(
+            game.play("w", "White", "B4"),
+            ChessEvent::Moved { .. }
+        ));
+        assert!(
+            game.board_fen()
+                .starts_with("rnbqkbnr/pppppppp/8/8/1P6/8/P1PPPPPP/RNBQKBNR b")
+        );
+        let only_pawn = "4k3/8/8/8/8/2n5/1P6/4K3 w - - 0 1";
+        let both = "4k3/8/8/8/8/2n5/1P1B4/4K3 w - - 0 1";
+        for (fen, text, expected) in [
+            (only_pawn, "Bxc3", "4k3/8/8/8/8/2P5/8/4K3 b"),
+            (both, "Bxc3", "4k3/8/8/8/8/2B5/1P6/4K3 b"),
+            (both, "bxc3", "4k3/8/8/8/8/2P5/3B4/4K3 b"),
+        ] {
+            let mut game = position(fen);
+            assert!(
+                matches!(game.play("w", "White", text), ChessEvent::Moved { .. }),
+                "{fen} {text}"
+            );
+            assert!(game.board_fen().starts_with(expected), "{fen} {text}");
+        }
     }
 
     #[test]
@@ -602,27 +772,47 @@ mod tests {
     }
 
     #[test]
-    fn engine_replacement_does_not_introduce_automatic_draws() {
+    fn the_third_repetition_of_a_position_is_a_draw() {
         let mut game = ChessGame::new();
-        for _ in 0..3 {
-            for (index, text) in ["Nf3", "Nf6", "Ng1", "Ng8"].into_iter().enumerate() {
-                let user = if index % 2 == 0 { "w" } else { "b" };
-                assert!(matches!(
-                    game.play(user, user, text),
-                    ChessEvent::Moved { .. }
-                ));
+        let shuffle = ["Nf3", "Nf6", "Ng1", "Ng8"];
+        for (index, text) in shuffle.iter().chain(&shuffle).enumerate() {
+            let user = if index % 2 == 0 { "w" } else { "b" };
+            let event = game.play(user, user, text);
+            // The start position returns after four moves and again after eight.
+            if index == 7 {
+                assert!(matches!(event, ChessEvent::Draw { .. }), "{event:?}");
+            } else {
+                assert!(matches!(event, ChessEvent::Moved { .. }), "{event:?}");
             }
         }
-        assert!(!game.is_over());
-        let mut bare_kings = position("7k/8/6K1/8/8/8/8/8 w - - 0 1");
+        assert!(game.is_over());
+    }
+
+    #[test]
+    fn bare_kings_and_the_hundredth_quiet_half_move_are_draws() {
+        for (fen, text, draw) in [
+            ("7k/8/6K1/8/8/8/8/8 w - - 0 1", "g6f6", true),
+            ("7k/8/8/8/8/8/P7/KR6 w - - 99 50", "b1b2", true),
+            ("7k/8/8/8/8/8/P7/KR6 w - - 98 50", "b1b2", false),
+            ("7k/8/8/8/8/8/P7/KR6 w - - 99 50", "a2a3", false),
+        ] {
+            let mut game = position(fen);
+            let event = game.play("w", "White", text);
+            assert_eq!(
+                matches!(event, ChessEvent::Draw { .. }),
+                draw,
+                "{fen} {text}"
+            );
+            assert_eq!(game.is_over(), draw, "{fen} {text}");
+        }
+    }
+
+    #[test]
+    fn checkmate_on_the_hundredth_quiet_half_move_still_wins() {
+        let mut game = position("7k/8/6K1/8/8/8/8/R7 w - - 99 50");
         assert!(matches!(
-            bare_kings.play("w", "White", "g6f6"),
-            ChessEvent::Moved { .. }
-        ));
-        let mut move_count = position("7k/8/8/8/8/8/8/KN6 w - - 99 50");
-        assert!(matches!(
-            move_count.play("w", "White", "b1c3"),
-            ChessEvent::Moved { .. }
+            game.play("w", "White", "a1a8"),
+            ChessEvent::Checkmate { winner_id, .. } if winner_id == "w"
         ));
     }
 

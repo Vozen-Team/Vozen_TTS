@@ -12,9 +12,9 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use vozen_store::{
-    AdminMemberHistoryPoint, AdminPassRow, AdminPassesView, AdminPlusRow, DominantTalkUsageOptions,
-    KofiPendingGrant, SqliteStore, StripeSubscription, TalkUsageSource, TopggSyncDetail,
-    TopggSyncStatus, UserEngine,
+    AdminMemberHistoryPoint, AdminPassRow, AdminPassesView, AdminPlusRow, CommandUsage,
+    DominantTalkUsageOptions, KofiPendingGrant, RegisteredCommand, SqliteStore, StripeSubscription,
+    TalkUsageSource, TopggSyncDetail, TopggSyncStatus, UserEngine,
 };
 
 use crate::admin_auth::{
@@ -401,6 +401,7 @@ pub struct AdminApi {
     resolve_talker_profiles: Option<Arc<dyn AdminTalkerProfileResolver>>,
     local_day: Arc<dyn Fn() -> String + Send + Sync>,
     system_metrics: Option<Arc<dyn Fn() -> AdminSystemMetrics + Send + Sync>>,
+    commands: Vec<RegisteredCommand>,
 }
 
 pub struct AdminApiConfig {
@@ -416,6 +417,8 @@ pub struct AdminApiConfig {
     pub resolve_talker_profiles: Option<Arc<dyn AdminTalkerProfileResolver>>,
     pub local_day: Arc<dyn Fn() -> String + Send + Sync>,
     pub system_metrics: Option<Arc<dyn Fn() -> AdminSystemMetrics + Send + Sync>>,
+    /// Every command that the bot registers, so that the report also shows the unused ones.
+    pub commands: Vec<RegisteredCommand>,
 }
 
 impl AdminApi {
@@ -449,6 +452,7 @@ impl AdminApi {
             resolve_talker_profiles: config.resolve_talker_profiles,
             local_day: config.local_day,
             system_metrics: config.system_metrics,
+            commands: config.commands,
         }
     }
 
@@ -603,6 +607,18 @@ impl AdminApi {
             guilds,
             member_history,
         })
+    }
+
+    pub fn command_usage(
+        &self,
+        from_day: &str,
+        to_day: &str,
+    ) -> Result<CommandUsage, AdminGrantError> {
+        self.store
+            .lock()
+            .map_err(|_| AdminGrantError::Store)?
+            .command_usage(&self.commands, from_day, to_day, (self.now)())
+            .map_err(|_| AdminGrantError::Store)
     }
 
     pub fn growth(&self, from_day: &str, to_day: &str) -> Result<AdminGrowth, AdminGrantError> {
@@ -1010,6 +1026,7 @@ mod tests {
             resolve_talker_profiles: None,
             local_day: Arc::new(|| "2026-07-23".into()),
             system_metrics: None,
+            commands: Vec::new(),
         })
     }
 
@@ -1198,6 +1215,7 @@ mod tests {
             resolve_talker_profiles: Some(Arc::new(TalkerProfiles)),
             local_day: Arc::new(|| "2026-07-23".into()),
             system_metrics: None,
+            commands: Vec::new(),
         });
         assert_eq!(api.list_guilds().expect("guilds")[0].messages, 2);
         let guilds = api.list_guilds_with_history().expect("guilds with history");
@@ -1249,6 +1267,7 @@ mod tests {
             resolve_talker_profiles: Some(Arc::new(TalkerProfiles)),
             local_day: Arc::new(|| "2026-07-23".into()),
             system_metrics: None,
+            commands: Vec::new(),
         });
 
         let result = api

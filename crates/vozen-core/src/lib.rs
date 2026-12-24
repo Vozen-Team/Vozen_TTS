@@ -10,6 +10,7 @@ mod game_guess_language;
 mod game_hangman;
 mod game_heads_or_tails;
 mod game_math;
+mod game_outcome;
 mod game_quiz;
 mod game_reflexes;
 mod game_roulette;
@@ -46,9 +47,10 @@ pub use game_guess_language::{
 };
 pub use game_hangman::{HangmanEvent, HangmanGame};
 pub use game_heads_or_tails::{
-    CoinReveal, CoinSide, GameWinner, GuessResult, HeadsOrTailsGame, parse_coin_side,
+    CoinNames, CoinReveal, CoinSide, GameWinner, GuessResult, HeadsOrTailsGame, parse_coin_side,
 };
 pub use game_math::{MathGame, MathGuessResult, MathOperation, MathProblem, first_integer};
+pub use game_outcome::{MatchOutcome, match_outcome};
 pub use game_quiz::{QuizAnswer, QuizRoundOpened, QuizState};
 pub use game_reflexes::{ReflexesEvent, ReflexesGame, ReflexesScore};
 pub use game_roulette::{RouletteEvent, RouletteGame};
@@ -77,12 +79,12 @@ pub use rate_limiter::{
 pub use runtime_metrics::{RuntimeMetrics, RuntimeMetricsSnapshot};
 pub use speech_preparation::{
     MediaAnnouncement, MediaAnnouncementKind, PreparedSpeech, SpeechPreparationInput,
-    VoicePreference, prepare_speech,
+    VoicePreference, body_model, generic_channel_word, generic_member_word, prepare_speech,
 };
 pub use speech_safety::{
-    GcloudBudget, GcloudBudgetScope, MAX_SYNTH_CHARS, PronunciationEntry, SpeechSegment,
-    SynthRequest, SynthesisEngine, apply_pronunciation, cap_synth_request, has_readable_text,
-    is_blocked, redact_blocked, redact_request,
+    GcloudBudget, GcloudBudgetScope, MAX_SYNTH_CHARS, PronunciationEntry, SpeechEffect,
+    SpeechSegment, SynthRequest, SynthesisEngine, apply_pronunciation, blocked_word_key,
+    cap_synth_request, has_readable_text, is_blocked, redact_blocked, redact_request,
 };
 pub use text_cleaning::{
     CleanTextOptions, MediaKind, clean_text, collect_markdown_media, collect_url_media,

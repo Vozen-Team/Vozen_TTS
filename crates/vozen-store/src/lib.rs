@@ -22,6 +22,7 @@ mod admin_passes;
 mod admin_stats;
 mod blocklist;
 mod channel_profile;
+mod command_usage;
 mod data_lifecycle;
 mod game_score;
 mod gcloud_usage;
@@ -62,6 +63,11 @@ pub use admin_stats::{
 };
 pub use blocklist::{AddBlockwordResult, MAX_BLOCKWORDS};
 pub use channel_profile::{ChannelProfile, ChannelProfilePatch, MAX_CHANNEL_PROFILES_PER_GUILD};
+pub use command_usage::{
+    CommandDay, CommandFailure, CommandFunnel, CommandKind, CommandOutcome, CommandReasonCount,
+    CommandRefusal, CommandRun, CommandUsage, CommandUsageRow, CommandUsageTotals, FirstCommand,
+    LastCommand, PRIVATE_COMMANDS, REAL_USE_COMMANDS, RegisteredCommand,
+};
 pub use data_lifecycle::{
     GUILD_PURGE_SPECS, GUILD_PURGE_TABLES, PendingUserData, PrivacyPurgeKey, PrivacyPurgeSpec,
     USER_ERASE_SPECS, USER_ERASE_TABLES,
@@ -74,7 +80,7 @@ pub use guild_departed::DEPARTURE_GRACE_MS;
 pub use kofi_pending::{KofiPendingGrant, KofiPendingGrantInput, KofiPendingPlan};
 pub use premium::{
     ActivateResult, ActivateStatus, EntitlementGrant, EntitlementSyncResult, GuildPassOwner,
-    PremiumKind, PremiumPass, PremiumPassStatus, PremiumStatusView,
+    PremiumKind, PremiumPass, PremiumPassStatus, PremiumStatusView, STRIPE_RENEWAL_GRACE_MS,
 };
 pub use premium_code::{
     PremiumCode, PremiumCodeInput, PremiumCodePlan, RedeemCodeResult, RedeemCodeStatus,
@@ -106,7 +112,7 @@ pub use translation::{
     TranslationMapping, TranslationPreference, TranslationPreferencePatch, TranslationReservation,
     TranslationReservationDenial,
 };
-pub use user_profile::{Birthday, is_valid_birthday};
+pub use user_profile::{Birthday, is_birthday_on, is_valid_birthday};
 pub use user_voice::{MAX_RECENT_VOICES, MAX_VOICE_FAVORITES, UserEngine, UserVoice};
 pub use voice_effect::VoiceEffect;
 pub use voice_presence::VoicePresence;
@@ -384,6 +390,7 @@ impl SqliteStore {
         migration::migrate_legacy_schema(&transaction)?;
         runtime_outbox::install_runtime_outbox_schema(&transaction)?;
         processing_block::install_processing_block_schema(&transaction)?;
+        command_usage::install_command_usage_schema(&transaction)?;
         verify_connection_integrity(&transaction)?;
         transaction.commit()?;
         Ok(Self {
@@ -769,7 +776,7 @@ mod tests {
                     |row| row.get::<_, String>(0),
                 )
                 .expect("preserved guild row"),
-            "pt_PT-google-medium"
+            "pt_BR-cadu-medium"
         );
         drop(store);
         let _ = remove_file(&path);

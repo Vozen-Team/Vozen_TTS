@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::{SqliteStore, StoreError};
+use crate::{SqliteStore, StoreError, translation::delete_translation_config};
 
 /// Persistent server settings. Field names and defaults intentionally match the current Node
 /// `GuildConfig` contract so Discord, the dashboard and the voice policy can migrate one
@@ -150,7 +150,7 @@ impl SqliteStore {
                         max_chars: row.get::<_, Option<i64>>(3)?.unwrap_or(300),
                         rate_per_min: row.get::<_, Option<i64>>(4)?.unwrap_or(8),
                         enabled: bool_or_default(row.get(5)?, true),
-                        tts_role_id: row.get(6)?,
+                        tts_role_id: member_role(row.get(6)?, guild_id),
                         locale: row.get::<_, Option<String>>(7)?.unwrap_or_else(|| "en".into()),
                         xsaid: bool_or_default(row.get(8)?, true),
                         autojoin: bool_or_default(row.get(9)?, false),
@@ -163,8 +163,8 @@ impl SqliteStore {
                         streak_announce: bool_or_default(row.get(16)?, true),
                         soundboard: bool_or_default(row.get(17)?, true),
                         vote_promos: bool_or_default(row.get(18)?, false),
-                        priority_role_id: row.get(19)?,
-                        blocked_role_id: row.get(20)?,
+                        priority_role_id: member_role(row.get(19)?, guild_id),
+                        blocked_role_id: member_role(row.get(20)?, guild_id),
                         translation_enabled: bool_or_default(row.get(21)?, false),
                         translation_daily_char_limit: row.get::<_, Option<i64>>(22)?.unwrap_or(10_000),
                         translation_per_user_daily_char_limit: row
@@ -193,9 +193,40 @@ impl SqliteStore {
         Ok(config)
     }
 
+    /// Drops every role setting that points at a role deleted in Discord. Returns whether the
+    /// server had one.
+    pub fn clear_deleted_guild_role(
+        &self,
+        guild_id: &str,
+        role_id: &str,
+    ) -> Result<bool, StoreError> {
+        let config = self.guild_config(guild_id)?;
+        let cleared = |current: Option<String>| {
+            (current.as_deref() == Some(role_id)).then_some(None::<String>)
+        };
+        let patch = GuildConfigPatch {
+            tts_role_id: cleared(config.tts_role_id),
+            priority_role_id: cleared(config.priority_role_id),
+            blocked_role_id: cleared(config.blocked_role_id),
+            ..GuildConfigPatch::default()
+        };
+        if patch == GuildConfigPatch::default() {
+            return Ok(false);
+        }
+        self.update_guild_config(guild_id, patch).map(|_| true)
+    }
+
+    /// Restores the server's settings to their defaults. The channel profiles go too: an explicit
+    /// override wins over the server settings, so a channel would keep being read after the reset.
     pub fn reset_guild_config(&self, guild_id: &str) -> Result<(), StoreError> {
-        self.connection()
-            .execute("DELETE FROM guild_config WHERE guild_id = ?1", [guild_id])?;
+        let transaction = self.connection().unchecked_transaction()?;
+        transaction.execute("DELETE FROM guild_config WHERE guild_id = ?1", [guild_id])?;
+        transaction.execute(
+            "DELETE FROM channel_profile WHERE guild_id = ?1",
+            [guild_id],
+        )?;
+        delete_translation_config(&transaction, guild_id)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -271,6 +302,12 @@ fn bool_or_default(value: Option<i64>, default: bool) -> bool {
     value.map_or(default, |raw| raw == 1)
 }
 
+/// Discord gives @everyone the server's own id and never lists it in a member's roles, so a stored
+/// @everyone cannot restrict, prioritise or block anybody.
+fn member_role(role_id: Option<String>, guild_id: &str) -> Option<String> {
+    role_id.filter(|role_id| role_id != guild_id)
+}
+
 fn tts_ready(config: &GuildConfig) -> bool {
     config.enabled && config.autoread && config.tts_channel_id.is_some()
 }
@@ -328,6 +365,72 @@ mod tests {
         assert_eq!(cleared.tts_channel_id, None);
         assert_eq!(cleared.priority_role_id, None);
         assert!(cleared.autoread);
+    }
+
+    #[test]
+    fn a_stored_everyone_role_reads_as_no_role() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO guild_config (guild_id, tts_role_id, priority_role_id, blocked_role_id)
+                 VALUES ('900', '900', '900', '900'), ('901', '900', '902', '903')",
+                [],
+            )
+            .expect("stored rows");
+        let everyone = store.guild_config("900").expect("read config");
+        assert_eq!(everyone.tts_role_id, None);
+        assert_eq!(everyone.priority_role_id, None);
+        assert_eq!(everyone.blocked_role_id, None);
+        let other = store.guild_config("901").expect("read config");
+        assert_eq!(other.tts_role_id.as_deref(), Some("900"));
+        assert_eq!(other.priority_role_id.as_deref(), Some("902"));
+        assert_eq!(other.blocked_role_id.as_deref(), Some("903"));
+    }
+
+    #[test]
+    fn a_deleted_role_clears_only_the_settings_that_use_it() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        for guild_id in ["guild", "other"] {
+            store
+                .update_guild_config(
+                    guild_id,
+                    GuildConfigPatch {
+                        tts_role_id: Some(Some("123".into())),
+                        priority_role_id: Some(Some("123".into())),
+                        blocked_role_id: Some(Some("456".into())),
+                        ..GuildConfigPatch::default()
+                    },
+                )
+                .expect("save config");
+        }
+        assert!(
+            !store
+                .clear_deleted_guild_role("guild", "789")
+                .expect("unrelated role")
+        );
+        assert!(
+            store
+                .clear_deleted_guild_role("guild", "123")
+                .expect("deleted role")
+        );
+        let config = store.guild_config("guild").expect("read config");
+        assert_eq!(config.tts_role_id, None);
+        assert_eq!(config.priority_role_id, None);
+        assert_eq!(config.blocked_role_id.as_deref(), Some("456"));
+        assert_eq!(
+            store
+                .guild_config("other")
+                .expect("read config")
+                .tts_role_id
+                .as_deref(),
+            Some("123")
+        );
+        assert!(
+            !store
+                .clear_deleted_guild_role("missing", "123")
+                .expect("missing server")
+        );
     }
 
     #[test]

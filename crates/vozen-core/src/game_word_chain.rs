@@ -4,7 +4,7 @@
 //! messages) remains outside the core. Dictionaries are supplied by the adapter as already
 //! normalised words, so validation never performs I/O.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyz";
 
@@ -54,7 +54,7 @@ impl Default for WordChainConfig {
 
 #[derive(Debug, Clone)]
 pub struct WordChainEngine {
-    words: BTreeSet<String>,
+    words: Arc<BTreeSet<String>>,
     played: BTreeSet<String>,
     first_letters: BTreeSet<char>,
     config: WordChainConfig,
@@ -69,7 +69,20 @@ impl WordChainEngine {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let words = words.into_iter().map(Into::into).collect::<BTreeSet<_>>();
+        Self::with_dictionary(
+            Arc::new(words.into_iter().map(Into::into).collect()),
+            seed,
+            config,
+        )
+    }
+
+    /// Plays with a dictionary shared between matches, so a full word list is never copied.
+    #[must_use]
+    pub fn with_dictionary(
+        words: Arc<BTreeSet<String>>,
+        seed: u64,
+        config: WordChainConfig,
+    ) -> Self {
         let first_letters = words
             .iter()
             .filter_map(|word| word.chars().next())

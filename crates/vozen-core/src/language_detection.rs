@@ -6,6 +6,8 @@
 
 use whatlang::detect;
 
+use crate::text_cleaning::detection_text;
+
 // `whatlang`'s built-in `is_reliable` threshold (0.9) is calibrated for documents and rejects
 // normal chat sentences. This conservative floor accepts only stronger chat-sized results; short
 // messages still require the curated lexical match above it.
@@ -19,7 +21,7 @@ const MIN_CONFIDENCE: f64 = 0.65;
 /// persisted Node contract and [`crate::pick_voice_for_language`].
 #[must_use]
 pub fn detect_language(text: &str) -> Option<&'static str> {
-    let normalized = normalize(text);
+    let normalized = normalize(&detection_text(text));
     if normalized.is_empty() {
         return None;
     }
@@ -123,6 +125,38 @@ mod tests {
         assert_eq!(
             detect_language("This is a clear English sentence written for language detection."),
             Some("eng")
+        );
+    }
+
+    #[test]
+    fn a_leading_mention_or_emoji_does_not_hide_a_greeting() {
+        assert_eq!(detect_language("<@123> olá"), Some("por"));
+        assert_eq!(detect_language("<:pog:1> hello"), Some("eng"));
+        assert_eq!(detect_language("</play:123> bonjour"), Some("fra"));
+    }
+
+    #[test]
+    fn a_link_does_not_decide_the_language() {
+        assert_eq!(
+            detect_language(
+                "mdr regarde https://www.reddit.com/r/funny/this_is_the_best_thing_ever/"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_language(
+                "Cette phrase est clairement écrite en français pour tout le monde \
+                 https://en.wikipedia.org/wiki/History_of_the_world"
+            ),
+            Some("fra")
+        );
+    }
+
+    #[test]
+    fn a_message_with_only_a_link_is_undetected() {
+        assert_eq!(
+            detect_language("https://en.wikipedia.org/wiki/History_of_the_world"),
+            None
         );
     }
 

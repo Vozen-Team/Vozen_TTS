@@ -121,6 +121,8 @@ pub struct DiscordDashboardAuthorizer {
 
 #[derive(Clone)]
 struct CachedGuilds {
+    // Every server the person manages, also those without the bot. Presence is applied each time
+    // the rows are returned, so a new install shows up without waiting for this entry to expire.
     guilds: Option<Vec<ManageableGuild>>,
     expires_at: i64,
 }
@@ -204,8 +206,7 @@ impl DiscordDashboardAuthorizer {
                 return Err(DashboardDiscordError::InvalidToken);
             }
             let guilds = self.http.get_json(DISCORD_GUILDS, bearer).await?;
-            parse_manageable_guilds(guilds, &self.bot_has_guild)
-                .ok_or(DashboardDiscordError::Unavailable)
+            parse_manageable_guilds(guilds).ok_or(DashboardDiscordError::Unavailable)
         }
         .await;
         match &guilds {
@@ -257,7 +258,11 @@ impl DiscordDashboardAuthorizer {
 impl DashboardAuthorizer for DiscordDashboardAuthorizer {
     async fn manageable_guilds(&self, bearer: &str) -> DashboardAccess<Vec<ManageableGuild>> {
         match self.fetch_manageable(bearer).await {
-            Ok(rows) => DashboardAccess::Allowed(rows),
+            Ok(rows) => DashboardAccess::Allowed(
+                rows.into_iter()
+                    .filter(|guild| (self.bot_has_guild)(&guild.id))
+                    .collect(),
+            ),
             Err(DashboardDiscordError::InvalidToken) => DashboardAccess::Unauthenticated,
             Err(DashboardDiscordError::Unavailable) => DashboardAccess::Unavailable,
         }
@@ -301,19 +306,14 @@ fn oauth_authorized(value: &Value, expected_client_ids: &[Arc<str>]) -> bool {
         && scopes.contains(&"guilds")
 }
 
-fn parse_manageable_guilds(
-    value: Value,
-    bot_has_guild: &BotPresence,
-) -> Option<Vec<ManageableGuild>> {
+fn parse_manageable_guilds(value: Value) -> Option<Vec<ManageableGuild>> {
     let rows = value.as_array()?;
     Some(
         rows.iter()
             .filter_map(|row| {
                 let object = row.as_object()?;
                 let id = object.get("id")?.as_str()?;
-                if !(bot_has_guild)(id)
-                    || !can_manage(object.get("permissions"), object.get("owner"))
-                {
+                if !can_manage(object.get("permissions"), object.get("owner")) {
                     return None;
                 }
                 Some(ManageableGuild {
@@ -715,6 +715,65 @@ mod tests {
                 before_config
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cached_guild_list_follows_the_bot_joining_and_leaving() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingHttp(AtomicUsize);
+        #[async_trait]
+        impl DashboardDiscordHttp for CountingHttp {
+            async fn get_json(
+                &self,
+                url: &'static str,
+                _bearer: &str,
+            ) -> Result<Value, DashboardDiscordError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(match url {
+                    DISCORD_OAUTH_ME => {
+                        json!({"application":{"id":"our-app"},"scopes":["identify","guilds"]})
+                    }
+                    _ => json!([
+                        {"id":"guild-a","name":"A","permissions":"32"},
+                        {"id":"guild-b","name":"B","permissions":"32"},
+                        {"id":"guild-c","name":"C","permissions":"0"}
+                    ]),
+                })
+            }
+        }
+        let http = Arc::new(CountingHttp(AtomicUsize::new(0)));
+        let present = Arc::new(Mutex::new(vec!["guild-a", "guild-c"]));
+        let live = present.clone();
+        let auth = DiscordDashboardAuthorizer::new(
+            "our-app",
+            http.clone(),
+            Arc::new(move |id: &str| live.lock().unwrap().contains(&id)),
+            Arc::new(|| 1_000),
+        );
+        for (joined, listed) in [
+            (vec!["guild-a", "guild-c"], vec!["guild-a"]),
+            (
+                vec!["guild-a", "guild-b", "guild-c"],
+                vec!["guild-a", "guild-b"],
+            ),
+            (vec!["guild-b", "guild-c"], vec!["guild-b"]),
+        ] {
+            *present.lock().unwrap() = joined;
+            let DashboardAccess::Allowed(rows) = auth.manageable_guilds("synthetic").await else {
+                panic!("the guild list must be available");
+            };
+            let ids: Vec<_> = rows.iter().map(|guild| guild.id.as_str()).collect();
+            assert_eq!(ids, listed);
+        }
+        assert_eq!(http.0.load(Ordering::SeqCst), 2, "one Discord read");
+        assert_eq!(
+            auth.authorize_guild("synthetic", "guild-a").await,
+            DashboardAccess::Forbidden
+        );
+        assert_eq!(
+            auth.authorize_guild("synthetic", "guild-b").await,
+            DashboardAccess::Allowed(())
+        );
     }
 
     struct Fake {

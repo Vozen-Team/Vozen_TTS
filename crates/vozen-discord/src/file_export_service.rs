@@ -9,8 +9,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use vozen_core::{GuildRateLimiters, detect_language, has_readable_text};
-use vozen_store::SqliteStore;
+use vozen_core::{
+    GuildRateLimiters, SynthRequest, detect_language, has_readable_text, pick_voice,
+    pick_voice_for_language,
+};
+use vozen_store::{SqliteStore, UserEngine};
 
 use crate::{
     CommandSpeechSynthesizer, CoreVoiceSettings, MessagePreparationInput,
@@ -40,6 +43,15 @@ pub enum TtsFileExportOutcome {
     SynthesisFailed,
     Ready(PathBuf),
     StoreUnavailable,
+}
+
+/// An accepted export. Files are always made with an installed Piper voice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedTtsFile {
+    pub request: SynthRequest,
+    /// The member saved an engine or model that files cannot use, so `request.model` is another
+    /// voice and the reply has to say so.
+    pub saved_voice_replaced: bool,
 }
 
 pub struct TtsFileExportService<S> {
@@ -84,7 +96,7 @@ where
         synthesizer: &impl CommandSpeechSynthesizer,
     ) -> TtsFileExportOutcome {
         match self.prepare(invocation) {
-            Ok(request) => synthesize_prepared(&request, synthesizer).await,
+            Ok(prepared) => synthesize_prepared(&prepared.request, synthesizer).await,
             Err(outcome) => outcome,
         }
     }
@@ -108,7 +120,7 @@ impl<S> TtsFileExportService<S> {
     pub fn prepare(
         &self,
         invocation: TtsFileExportInvocation<'_>,
-    ) -> Result<vozen_core::SynthRequest, TtsFileExportOutcome> {
+    ) -> Result<PreparedTtsFile, TtsFileExportOutcome> {
         let raw = invocation.raw.trim();
         // Mirror the command handler: reject non-readable input before spending a token.
         if !has_readable_text(raw) {
@@ -120,7 +132,22 @@ impl<S> TtsFileExportService<S> {
             return Err(TtsFileExportOutcome::TooLong);
         }
         let now_ms = (self.now_ms)();
-        let prepared = {
+        let text_language = detect_language(raw);
+        // Outside a server nobody can save a voice or turn detection on, so the text decides. With
+        // no detected language, or no installed voice for it, the default voice stays.
+        let private_voice = invocation
+            .guild_id
+            .is_none()
+            .then_some(text_language)
+            .flatten()
+            .map(|language| {
+                pick_voice_for_language(
+                    language,
+                    &self.settings.available_models,
+                    &self.settings.default_voice,
+                )
+            });
+        let (prepared, chosen_voice, saved_voice_replaced) = {
             let store = match self.store.lock() {
                 Ok(store) => store,
                 Err(_) => return Err(TtsFileExportOutcome::StoreUnavailable),
@@ -141,12 +168,22 @@ impl<S> TtsFileExportService<S> {
             ) {
                 return Err(TtsFileExportOutcome::RateLimited);
             }
+            let saved_voice =
+                match store.get_user_voice(invocation.preference_scope, invocation.user_id) {
+                    Ok(voice) => voice,
+                    Err(_) => return Err(TtsFileExportOutcome::StoreUnavailable),
+                };
+            let saved_voice_replaced = saved_voice.as_ref().is_some_and(|voice| {
+                matches!(voice.engine, UserEngine::Kokoro | UserEngine::Gcloud)
+                    || !self.settings.available_models.contains(&voice.model)
+            });
+            let chosen_voice = saved_voice.map_or(config.default_voice, |voice| voice.model);
             let detected_language = store
                 .is_detection_on(invocation.preference_scope, invocation.user_id)
                 .ok()
                 .filter(|enabled| *enabled)
-                .and_then(|_| detect_language(raw));
-            prepare_message_speech(
+                .and(text_language);
+            let prepared = prepare_message_speech(
                 &store,
                 MessagePreparationInput {
                     guild_id: invocation.preference_scope,
@@ -157,16 +194,19 @@ impl<S> TtsFileExportService<S> {
                     raw,
                     max_chars_override: Some(MAX_TTS_FILE_CHARS),
                     available_models: &self.settings.available_models,
-                    runtime_default_voice: &self.settings.default_voice,
+                    runtime_default_voice: private_voice
+                        .as_deref()
+                        .unwrap_or(&self.settings.default_voice),
                     runtime_default_speed: self.settings.default_speed,
                     runtime_default_engine: self.settings.default_engine,
                     detected_language,
                     announce_speaker: None,
                     media: &[],
-                    resolve_user: &|_| "someone".to_owned(),
-                    resolve_channel: &|_| "channel".to_owned(),
+                    resolve_user: &|_| String::new(),
+                    resolve_channel: &|_| String::new(),
                 },
-            )
+            );
+            (prepared, chosen_voice, saved_voice_replaced)
         };
 
         let request = match prepared {
@@ -177,10 +217,15 @@ impl<S> TtsFileExportService<S> {
             }
             Err(_) => return Err(TtsFileExportOutcome::StoreUnavailable),
         };
-        if !request_models_available(&request, &self.settings.available_models) {
+        if !request_models_available(&request, &self.settings.available_models)
+            || chosen_language_is_lost(&chosen_voice, &request.model, text_language)
+        {
             return Err(TtsFileExportOutcome::VoiceUnavailable);
         }
-        Ok(request)
+        Ok(PreparedTtsFile {
+            request,
+            saved_voice_replaced,
+        })
     }
 
     pub fn forget_scope(&self, scope: &str) {
@@ -199,6 +244,16 @@ fn request_models_available(request: &vozen_core::SynthRequest, available: &[Str
         })
 }
 
+/// Whether the export would speak another language than the chosen voice. Exports only use installed
+/// models, so a chosen Google voice gives way to the next default. That is fine in the same language
+/// or in the one detected in the text; otherwise an English voice would read, say, Chinese.
+fn chosen_language_is_lost(chosen: &str, spoken: &str, text_language: Option<&str>) -> bool {
+    let language = |model: &str| model.split('_').next().map(str::to_owned);
+    chosen.contains("-google-")
+        && language(chosen) != language(spoken)
+        && text_language.is_none_or(|text| pick_voice(text, &[spoken.to_owned()], "").is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -207,7 +262,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use vozen_store::{GuildConfigPatch, SqliteStore};
+    use vozen_store::{GuildConfigPatch, SqliteStore, UserVoice};
 
     use super::*;
     use crate::CommandSynthesisError;
@@ -349,6 +404,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_chosen_google_voice_is_never_replaced_by_a_voice_of_another_language() {
+        const CHINESE: &str = "zh_CN-google-medium";
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let prepare = |available: &[&str], raw: &str| {
+            TtsFileExportService::new(
+                store.clone(),
+                FakeSynthesizer::default(),
+                CoreVoiceSettings {
+                    available_models: available.iter().map(|model| (*model).to_owned()).collect(),
+                    ..settings()
+                },
+                Arc::new(|| 0),
+            )
+            .prepare(TtsFileExportInvocation {
+                guild_id: Some("guild"),
+                preference_scope: "guild",
+                user_id: "user",
+                raw,
+            })
+            .map(|prepared| prepared.request.model)
+        };
+        let english = ["en_US-amy-medium"];
+        let set_user_voice = |model: &str| {
+            store
+                .lock()
+                .expect("store")
+                .set_user_voice(
+                    "guild",
+                    "user",
+                    &UserVoice {
+                        model: model.into(),
+                        speed: 1.0,
+                        engine: UserEngine::Google,
+                    },
+                )
+                .expect("voice");
+        };
+
+        store
+            .lock()
+            .expect("store")
+            .update_guild_config(
+                "guild",
+                GuildConfigPatch {
+                    default_voice: Some(CHINESE.into()),
+                    ..GuildConfigPatch::default()
+                },
+            )
+            .expect("config");
+        assert_eq!(
+            prepare(&english, "你好"),
+            Err(TtsFileExportOutcome::VoiceUnavailable)
+        );
+        set_user_voice("en_US-google-medium");
+        assert_eq!(prepare(&english, "hello"), Ok(english[0].to_owned()));
+        set_user_voice(CHINESE);
+        assert_eq!(
+            prepare(&english, "你好"),
+            Err(TtsFileExportOutcome::VoiceUnavailable)
+        );
+
+        store
+            .lock()
+            .expect("store")
+            .set_detection_on("guild", "user", true)
+            .expect("detection");
+        assert_eq!(
+            prepare(&english, "你好"),
+            Err(TtsFileExportOutcome::VoiceUnavailable)
+        );
+        assert_eq!(prepare(&english, "hello"), Ok(english[0].to_owned()));
+        assert_eq!(
+            prepare(&["en_US-amy-medium", "zh_CN-huayan-medium"], "你好"),
+            Ok("zh_CN-huayan-medium".to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn prepare_rate_limits_without_synthesizing() {
         let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
@@ -375,7 +508,7 @@ mod tests {
             user_id: "user",
             raw: "hello",
         };
-        let request = service
+        let prepared = service
             .prepare(invocation())
             .expect("first request accepted");
         assert_eq!(
@@ -384,11 +517,110 @@ mod tests {
         );
         let synthesizer = FakeSynthesizer::default();
         assert!(matches!(
-            synthesize_prepared(&request, &synthesizer).await,
+            synthesize_prepared(&prepared.request, &synthesizer).await,
             TtsFileExportOutcome::Ready(_)
         ));
         assert_eq!(synthesizer.calls.load(Ordering::Relaxed), 1);
         assert_eq!(service.synthesizer.calls.load(Ordering::Relaxed), 0);
+    }
+
+    fn private_request(raw: &str) -> vozen_core::SynthRequest {
+        TtsFileExportService::new(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            FakeSynthesizer::default(),
+            CoreVoiceSettings {
+                available_models: vec!["en_US-amy-medium".into(), "es_ES-davefx-medium".into()],
+                ..settings()
+            },
+            Arc::new(|| 0),
+        )
+        .prepare(TtsFileExportInvocation {
+            guild_id: None,
+            preference_scope: "@user-app",
+            user_id: "user",
+            raw,
+        })
+        .expect("prepared export")
+        .request
+    }
+
+    fn private_model(raw: &str) -> String {
+        private_request(raw).model
+    }
+
+    #[test]
+    fn mentions_in_a_file_are_generic_words_in_the_language_of_the_voice() {
+        assert_eq!(private_request("<@1> <#2>").text, "someone a channel");
+        assert_eq!(
+            private_request(
+                "Este mensaje está escrito en español para comprobar la voz del archivo de <@1> en <#2>"
+            )
+            .text,
+            "Este mensaje está escrito en español para comprobar la voz del archivo de alguien en un canal"
+        );
+    }
+
+    #[test]
+    fn a_direct_message_is_read_with_an_installed_voice_of_its_language() {
+        assert_eq!(
+            private_model(
+                "Este mensaje está escrito en español para comprobar la voz del archivo."
+            ),
+            "es_ES-davefx-medium"
+        );
+    }
+
+    #[test]
+    fn a_direct_message_without_a_detected_or_installed_language_keeps_the_default_voice() {
+        assert_eq!(private_model("ok"), "en_US-amy-medium");
+        assert_eq!(private_model("bonjour"), "en_US-amy-medium");
+    }
+
+    #[test]
+    fn only_a_saved_voice_that_files_cannot_use_is_reported_as_replaced() {
+        for (model, engine, replaced) in [
+            ("en_US-amy-medium", UserEngine::Google, false),
+            ("en_US-amy-medium", UserEngine::Piper, false),
+            ("en_US-amy-medium", UserEngine::Kokoro, true),
+            ("pt_PT-google-medium", UserEngine::Google, true),
+        ] {
+            let store = SqliteStore::open_in_memory().expect("store");
+            store
+                .set_user_voice(
+                    "guild",
+                    "user",
+                    &UserVoice {
+                        model: model.into(),
+                        speed: 1.0,
+                        engine,
+                    },
+                )
+                .expect("saved voice");
+            let service = TtsFileExportService::new(
+                Arc::new(Mutex::new(store)),
+                FakeSynthesizer::default(),
+                settings(),
+                Arc::new(|| 0),
+            );
+            let invocation = |user_id| TtsFileExportInvocation {
+                guild_id: Some("guild"),
+                preference_scope: "guild",
+                user_id,
+                raw: "hello",
+            };
+            let prepared = service.prepare(invocation("user")).expect("saved voice");
+            assert_eq!(prepared.request.model, "en_US-amy-medium");
+            assert_eq!(
+                prepared.saved_voice_replaced, replaced,
+                "{model} {engine:?}"
+            );
+            assert!(
+                !service
+                    .prepare(invocation("someone else"))
+                    .expect("no saved voice")
+                    .saved_voice_replaced
+            );
+        }
     }
 
     #[tokio::test]

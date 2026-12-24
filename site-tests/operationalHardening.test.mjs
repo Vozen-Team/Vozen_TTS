@@ -755,7 +755,7 @@ exit 64`,
     expect(hosted).toContain('("ui_mode", "hosted_page".to_owned())');
     expect(hosted).toContain('("success_url", success_url)');
     expect(hosted).toContain('("cancel_url", cancel_url)');
-    expect(hosted).toContain('v.get("url")');
+    expect(hosted).toContain('session.get("url")');
     expect(elements).toContain('("ui_mode", "embedded_page".to_owned())');
     expect(elements).toContain('("redirect_on_completion", "never".to_owned())');
     expect(elements).toContain('"clientSecret"');

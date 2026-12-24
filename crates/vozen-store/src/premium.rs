@@ -6,13 +6,37 @@ use crate::{SqliteStore, StoreError};
 /// Milliseconds in a billing day. This matches the Node subscription contract exactly.
 pub const DAY_MS: i64 = 86_400_000;
 
+/// Stripe opens the renewal invoice when the paid period ends and charges it about an hour later,
+/// or over the next days if the card is declined. A live subscription keeps its access meanwhile.
+pub const STRIPE_RENEWAL_GRACE_MS: i64 = 72 * 60 * 60 * 1_000;
+
+/// SQL for the time access ends on a `stripe_paid_entitlement p` row. The stored `expires_at`
+/// stays the paid-through date, because invoices are ordered by it. The renewal grace never
+/// covers a subscription that is not live, nor a plan that was refunded, lost in a dispute or
+/// revoked by the owner (`expires_at` 0).
+pub(crate) fn stripe_access_until() -> String {
+    format!(
+        "(p.expires_at + CASE WHEN p.expires_at > 0 AND EXISTS (
+        SELECT 1 FROM stripe_subscription s WHERE s.subscription_id=p.subscription_id
+        AND s.status IN ('active','trialing','past_due')
+    ) THEN {STRIPE_RENEWAL_GRACE_MS} ELSE 0 END)"
+    )
+}
+
 // Stripe's paid projection is separate from manual/Ko-fi grants. Legacy aggregates have no
 // subscription provenance: retain their original paid-through time rather than attributing
-// them to (and revoking them with) an unrelated subscription. Nothing extends them here.
-pub(crate) const PASS_SOURCES: &str = "WITH pass_sources AS (
-    SELECT user_id,seats,expires_at,source FROM premium_pass
-    UNION ALL SELECT user_id,seats,expires_at,'stripe' FROM stripe_paid_entitlement WHERE plan IN ('premium','max')
-) ";
+// them to (and revoking them with) an unrelated subscription. Nothing extends them here. Only a
+// payment taken back for a period with the very same end removes one (`end_stripe_paid_period`).
+// `expires_at` is when access ends; `paid_until` is the date to show.
+pub(crate) fn pass_sources() -> String {
+    format!(
+        "WITH pass_sources AS (
+    SELECT user_id,seats,expires_at,expires_at AS paid_until,source FROM premium_pass
+    UNION ALL SELECT p.user_id,p.seats,{},p.expires_at,'stripe' FROM stripe_paid_entitlement p WHERE p.plan IN ('premium','max')
+) ",
+        stripe_access_until()
+    )
+}
 const SEAT_COVERED: &str = "(SELECT COUNT(*) FROM premium_pass_activation a
     WHERE a.user_id=activation.user_id AND (a.activated_at < activation.activated_at
     OR (a.activated_at=activation.activated_at AND a.guild_id <= activation.guild_id))) <= pass.seats";
@@ -35,7 +59,10 @@ impl PremiumKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PremiumPass {
     pub seats: i64,
+    /// When access ends, including the renewal grace of a live subscription.
     pub expires_at: i64,
+    /// The paid-through date, for display only.
+    pub paid_until: i64,
     pub source: String,
 }
 
@@ -71,7 +98,7 @@ impl ActivateResult {
             status,
             seats: Some(pass.seats),
             used: Some(used),
-            expires_at: Some(pass.expires_at),
+            expires_at: Some(pass.paid_until),
         }
     }
 
@@ -80,7 +107,7 @@ impl ActivateResult {
             status: ActivateStatus::Expired,
             seats: None,
             used: None,
-            expires_at: Some(pass.expires_at),
+            expires_at: Some(pass.paid_until),
         }
     }
 }
@@ -99,6 +126,8 @@ pub struct EntitlementSyncResult {
     pub revoked: usize,
 }
 
+/// For display: the dates are paid-through dates. An active plan whose date has passed is waiting
+/// for its renewal to be charged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PremiumStatusView {
     pub plus_active: bool,
@@ -137,6 +166,30 @@ impl SqliteStore {
             .is_some_and(|expiry| expiry > now))
     }
 
+    /// True only for this user's own active grants that `/privacy erase` keeps. A vote reward is
+    /// deleted, and a server's Premium can belong to somebody else.
+    pub fn has_kept_premium(&self, user_id: &str, now: i64) -> Result<bool, StoreError> {
+        self.connection()
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (
+                SELECT 1 FROM premium_user WHERE user_id = ?1 AND expires_at > ?2
+                UNION ALL
+                SELECT 1 FROM premium_pass WHERE user_id = ?1 AND expires_at > ?2
+                UNION ALL
+                SELECT 1 FROM stripe_paid_entitlement p WHERE p.user_id = ?1 AND {} > ?2
+                UNION ALL
+                SELECT 1 FROM discord_premium_entitlement
+                WHERE kind = 'user' AND target_id = ?1 AND expires_at > ?2
+             )",
+                    stripe_access_until()
+                ),
+                params![user_id, now],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
+
     /// The direct guild grant only; callers renewing a direct purchase must not extend a pass.
     pub fn guild_premium_expiry(&self, guild_id: &str) -> Result<Option<i64>, StoreError> {
         self.connection()
@@ -149,48 +202,74 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// Display-only effective guild expiry across all currently active sources.
+    /// When a guild's access ends across all currently active sources.
     pub fn effective_guild_premium_expiry(
         &self,
         guild_id: &str,
         now: i64,
     ) -> Result<Option<i64>, StoreError> {
+        Ok(self.guild_premium_dates(guild_id, now)?.0)
+    }
+
+    /// The paid-through date to show for the same sources, without the renewal grace.
+    pub fn guild_premium_paid_until(
+        &self,
+        guild_id: &str,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self.guild_premium_dates(guild_id, now)?.1)
+    }
+
+    fn guild_premium_dates(
+        &self,
+        guild_id: &str,
+        now: i64,
+    ) -> Result<(Option<i64>, Option<i64>), StoreError> {
         self.connection()
             .query_row(
                 &format!(
-                    "{PASS_SOURCES} SELECT MAX(expiry) FROM (
-                SELECT expires_at AS expiry FROM premium_guild
+                    "{} SELECT MAX(expiry),MAX(paid_until) FROM (
+                SELECT expires_at AS expiry,expires_at AS paid_until FROM premium_guild
                 WHERE guild_id = ?1 AND expires_at > ?2
                 UNION ALL
-                SELECT expires_at FROM discord_premium_entitlement
+                SELECT expires_at,expires_at FROM discord_premium_entitlement
                 WHERE kind = 'guild' AND target_id = ?1 AND expires_at > ?2
                 UNION ALL
-                SELECT pass.expires_at FROM premium_pass_activation activation
+                SELECT pass.expires_at,pass.paid_until FROM premium_pass_activation activation
                 JOIN pass_sources pass ON pass.user_id = activation.user_id
                 WHERE activation.guild_id = ?1 AND pass.expires_at > ?2 AND {SEAT_COVERED}
-             )"
+             )",
+                    pass_sources()
                 ),
                 params![guild_id, now],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(StoreError::from)
     }
 
-    /// Full effective Plus expiry, including the short-lived vote reward and Discord entitlement.
+    /// When Plus ends, including the short-lived vote reward and Discord entitlement.
     pub fn user_premium_expiry(&self, user_id: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self.user_premium_dates(user_id)?.0)
+    }
+
+    /// Access end and paid-through date of Plus, each across all sources.
+    fn user_premium_dates(&self, user_id: &str) -> Result<(Option<i64>, Option<i64>), StoreError> {
         self.connection()
             .query_row(
-                "SELECT MAX(expires_at) FROM (
-                SELECT expires_at FROM premium_user WHERE user_id = ?1
-                UNION ALL SELECT expires_at FROM stripe_paid_entitlement WHERE user_id=?1 AND plan='plus'
+                &format!(
+                    "SELECT MAX(expires_at),MAX(paid_until) FROM (
+                SELECT expires_at,expires_at AS paid_until FROM premium_user WHERE user_id = ?1
+                UNION ALL SELECT {},p.expires_at FROM stripe_paid_entitlement p WHERE p.user_id=?1 AND p.plan='plus'
                 UNION ALL
-                SELECT rewarded_at + ?2 AS expires_at FROM vote_reward WHERE user_id = ?1
+                SELECT rewarded_at + ?2,rewarded_at + ?2 FROM vote_reward WHERE user_id = ?1
                 UNION ALL
-                SELECT expires_at FROM discord_premium_entitlement
+                SELECT expires_at,expires_at FROM discord_premium_entitlement
                 WHERE kind = 'user' AND target_id = ?1
              )",
+                    stripe_access_until()
+                ),
                 params![user_id, VOTE_REWARD_MS],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(StoreError::from)
     }
@@ -228,14 +307,15 @@ impl SqliteStore {
     ) -> Result<Option<PremiumPass>, StoreError> {
         self.connection()
             .query_row(
-                &format!("{PASS_SOURCES} SELECT seats,expires_at,source FROM pass_sources WHERE user_id=?1
-                    ORDER BY (expires_at > ?2) DESC,seats DESC,expires_at DESC LIMIT 1"),
+                &format!("{} SELECT seats,expires_at,paid_until,source FROM pass_sources WHERE user_id=?1
+                    ORDER BY (expires_at > ?2) DESC,seats DESC,expires_at DESC LIMIT 1", pass_sources()),
                 params![user_id,now],
                 |row| {
                     Ok(PremiumPass {
                         seats: row.get(0)?,
                         expires_at: row.get(1)?,
-                        source: row.get(2)?,
+                        paid_until: row.get(2)?,
+                        source: row.get(3)?,
                     })
                 },
             )
@@ -273,13 +353,14 @@ impl SqliteStore {
         self.connection()
             .query_row(
                 &format!(
-                    "{PASS_SOURCES} SELECT activation.user_id, MAX(pass.seats)
+                    "{} SELECT activation.user_id, MAX(pass.seats)
                  FROM premium_pass_activation activation
                  JOIN pass_sources pass ON pass.user_id = activation.user_id
                  WHERE activation.guild_id = ?1 AND pass.expires_at > ?2 AND {SEAT_COVERED}
                  GROUP BY activation.user_id
                  ORDER BY activation.activated_at ASC,activation.user_id ASC
-                 LIMIT 1"
+                 LIMIT 1",
+                    pass_sources()
                 ),
                 params![guild_id, now],
                 |row| {
@@ -361,7 +442,7 @@ impl SqliteStore {
     }
 
     pub fn premium_status(&self, user_id: &str, now: i64) -> Result<PremiumStatusView, StoreError> {
-        let plus_expires_at = self.user_premium_expiry(user_id)?;
+        let (plus_access_until, plus_expires_at) = self.user_premium_dates(user_id)?;
         let pass = self
             .premium_pass_at(user_id, now)?
             .map(|pass| {
@@ -375,7 +456,7 @@ impl SqliteStore {
                 Ok::<PremiumPassStatus, StoreError>(PremiumPassStatus {
                     seats: pass.seats,
                     used: used as i64,
-                    expires_at: pass.expires_at,
+                    expires_at: pass.paid_until,
                     active: pass.expires_at > now,
                     guilds,
                     inactive_guilds,
@@ -383,7 +464,7 @@ impl SqliteStore {
             })
             .transpose()?;
         Ok(PremiumStatusView {
-            plus_active: plus_expires_at.is_some_and(|expiry| expiry > now),
+            plus_active: plus_access_until.is_some_and(|expiry| expiry > now),
             plus_expires_at,
             pass,
         })
@@ -451,6 +532,7 @@ pub(crate) fn premium_pass_from(
                 Ok(PremiumPass {
                     seats: row.get(0)?,
                     expires_at: row.get(1)?,
+                    paid_until: row.get(1)?,
                     source: row.get(2)?,
                 })
             },
@@ -593,6 +675,77 @@ mod tests {
             store.user_premium_expiry("user").expect("expiry"),
             Some(NOW + 10 * DAY_MS)
         );
+    }
+
+    #[test]
+    fn only_own_active_grants_count_as_kept_premium() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let kept = |user: &str| store.has_kept_premium(user, NOW).expect("kept");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO vote_reward (user_id, rewarded_at) VALUES ('voter', ?1)",
+                [NOW],
+            )
+            .expect("vote");
+        assert!(store.is_user_premium("voter", NOW).expect("vote applies"));
+        assert!(!kept("voter"));
+
+        store
+            .grant_user_premium("plus", 1, "kofi", NOW)
+            .expect("plus");
+        store
+            .grant_guild_pass("pass", 1, 1, "kofi", NOW)
+            .expect("pass");
+        store
+            .grant_user_premium("expired", 1, "kofi", NOW - 2 * DAY_MS)
+            .expect("expired");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO stripe_paid_entitlement
+                 (subscription_id,user_id,invoice_id,issued_at,starts_at,expires_at,plan,seats)
+                 VALUES ('sub','stripe','invoice',?1,?1,?2,'premium',1)",
+                [NOW, NOW + DAY_MS],
+            )
+            .expect("stripe");
+        // The paid period is over, but the live subscription is still being charged.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO stripe_subscription VALUES
+                 ('renewing-sub','cus','renewing','plus',1,?1,'active',?1)",
+                [NOW],
+            )
+            .expect("subscription");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO stripe_paid_entitlement
+                 (subscription_id,user_id,invoice_id,issued_at,starts_at,expires_at,plan,seats)
+                 VALUES ('renewing-sub','renewing','paid',?1,?1,?2,'plus',1)",
+                [NOW - DAY_MS, NOW - 1],
+            )
+            .expect("renewing");
+        store
+            .sync_discord_entitlements(&[
+                EntitlementGrant {
+                    kind: PremiumKind::User,
+                    id: "discord".into(),
+                    expires_at: NOW + DAY_MS,
+                },
+                EntitlementGrant {
+                    kind: PremiumKind::Guild,
+                    id: "server".into(),
+                    expires_at: NOW + DAY_MS,
+                },
+            ])
+            .expect("discord");
+        for user in ["plus", "pass", "stripe", "renewing", "discord"] {
+            assert!(kept(user), "{user}");
+        }
+        assert!(!kept("expired"));
+        assert!(!kept("server"));
     }
 
     #[test]

@@ -5,13 +5,14 @@
 //! the same kind of driver that the manager tests already exercise.
 
 use thiserror::Error;
-use vozen_core::LanguagePrompt;
+use vozen_core::{CoinNames, LanguagePrompt};
 
 use crate::{
     ChessGameDriver, GAME_CATALOG, GameContent, GameDriver, GuessLanguageGameDriver,
     HangmanGameDriver, HeadsOrTailsGameDriver, NumericQuizGameDriver, ReflexesGameDriver,
     RouletteGameDriver, TextQuizGameDriver, TextQuizMode, TicTacToeGameDriver, VoiceDisplayCatalog,
-    VozenSaysGameDriver, WordChainGameDriver, WordleGameDriver, game_content,
+    VoiceResponseLocalizer, VozenSaysGameDriver, WordChainGameDriver, WordleGameDriver,
+    game_content,
 };
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub struct GameDriverFactory {
     default_voice: String,
     locale: String,
     display_names: VoiceDisplayCatalog,
+    responses: VoiceResponseLocalizer,
 }
 
 impl GameDriverFactory {
@@ -45,6 +47,8 @@ impl GameDriverFactory {
             locale: locale.into(),
             display_names: VoiceDisplayCatalog::from_generated_contract()
                 .expect("generated voice display contract must be valid"),
+            responses: VoiceResponseLocalizer::from_generated_contract()
+                .expect("generated voice response contract must be valid"),
         }
     }
 
@@ -124,15 +128,20 @@ impl GameDriverFactory {
                     .or(word_model.clone()),
             )),
             "reflexes" => Box::new(ReflexesGameDriver::new(seed)),
+            // The word is spoken inside a sentence in the language of the match, so that language
+            // picks the voice even when the word itself comes from the English bank.
             "vozen-says" => Box::new(VozenSaysGameDriver::new(
                 take_rotated(&word_source, seed),
                 seed,
-                word_model.clone(),
+                self.model_for_locale(locale),
             )),
-            "roulette" => Box::new(RouletteGameDriver::new(
-                pick_locale_bank(&self.content.roulette_prompts, locale, seed)
-                    .ok_or_else(|| GameFactoryError::NoContent(id.to_owned()))?,
-            )),
+            "roulette" => Box::new(
+                RouletteGameDriver::new(
+                    pick_locale_bank(&self.content.roulette_prompts, locale, seed)
+                        .ok_or_else(|| GameFactoryError::NoContent(id.to_owned()))?,
+                )
+                .with_voice(self.roulette_model(locale)),
+            ),
             "hangman" => {
                 let word = pick_word(&locale_words, seed)
                     .ok_or_else(|| GameFactoryError::NoContent(id.to_owned()))?;
@@ -147,7 +156,7 @@ impl GameDriverFactory {
             "chess" => Box::new(ChessGameDriver::new()),
             "word-chain" => {
                 let language = word_chain_language(language, locale);
-                let words = self.words_for_locale(&language);
+                let words = crate::word_chain_dictionary::word_chain_dictionary(&language);
                 let model = self
                     .available_models
                     .iter()
@@ -158,7 +167,9 @@ impl GameDriverFactory {
                     });
                 Box::new(WordChainGameDriver::new(language, words, seed as u64).with_voice(model))
             }
-            "headsOrTails" => Box::new(HeadsOrTailsGameDriver::new(seed)),
+            "headsOrTails" => {
+                Box::new(HeadsOrTailsGameDriver::new(seed).with_names(self.coin_names(locale)))
+            }
             _ => unreachable!("game id was checked against GAME_CATALOG"),
         };
         Ok(driver)
@@ -206,6 +217,19 @@ impl GameDriverFactory {
             .find(|model| voice_base(model) == "en")
             .cloned()
             .or_else(|| self.model_for_locale(locale))
+    }
+
+    /// Without prompts in this language the bank falls back to English, which needs an English
+    /// voice.
+    fn roulette_model(&self, locale: &str) -> Option<String> {
+        if self
+            .content
+            .roulette_prompts
+            .contains_key(&locale_base(locale))
+        {
+            return None;
+        }
+        self.model_for_locale("en")
     }
 
     fn model_for_locale(&self, locale: &str) -> Option<String> {
@@ -265,6 +289,21 @@ impl GameDriverFactory {
             models.push(Some(model));
         }
         (prompts, models)
+    }
+
+    /// The names of both sides as the players of this locale see them. The introduction quotes the
+    /// two answers in backticks, heads first; they can be inflected forms of the names.
+    fn coin_names(&self, locale: &str) -> CoinNames {
+        let text = |key: &str| {
+            self.responses
+                .render_key(key, Some(locale), None, &std::collections::BTreeMap::new())
+                .unwrap_or_default()
+        };
+        let intro = text("game.headsOrTails.intro");
+        let mut quoted = intro.split('`').skip(1).step_by(2).map(str::to_owned);
+        let heads = [Some(text("game.headsOrTails.heads")), quoted.next()];
+        let tails = [Some(text("game.headsOrTails.tails")), quoted.next()];
+        CoinNames::new(heads.into_iter().flatten(), tails.into_iter().flatten())
     }
 
     fn accepted_language_answers(&self, base: &str, locale: &str) -> Vec<String> {
@@ -512,6 +551,57 @@ mod tests {
     }
 
     #[test]
+    fn english_fallback_prompts_are_spoken_by_an_english_voice() {
+        let factory = GameDriverFactory::new(
+            vec!["cs_CZ-google-medium".into(), "en_US-amy-medium".into()],
+            "cs_CZ-google-medium",
+            "en",
+        );
+        for (locale, expected) in [("cs", Some("en_US-amy-medium")), ("de", None), ("en", None)] {
+            let speech = factory
+                .create_for_locale("roulette", None, locale, 42)
+                .expect("roulette driver")
+                .on_start(0)
+                .iter()
+                .find_map(crate::render_game_action)
+                .and_then(|action| action.speech)
+                .expect("spoken prompt");
+            assert_eq!(speech.model.as_deref(), expected, "{locale}");
+        }
+    }
+
+    #[test]
+    fn vozen_says_orders_are_spoken_by_a_voice_of_the_match_language() {
+        let factory = GameDriverFactory::new(
+            vec![
+                "cs_CZ-google-medium".into(),
+                "en_US-amy-medium".into(),
+                "pt_PT-google-medium".into(),
+            ],
+            "en_US-amy-medium",
+            "en",
+        );
+        for (locale, expected) in [
+            ("cs", "cs_CZ-google-medium"),
+            ("pt", "pt_PT-google-medium"),
+            ("en", "en_US-amy-medium"),
+        ] {
+            let model = factory
+                .create_for_locale("vozen-says", None, locale, 42)
+                .expect("vozen-says driver")
+                .on_start(0)
+                .into_iter()
+                .find_map(|action| match action {
+                    crate::GameDriverAction::VozenSays(
+                        crate::VozenSaysDriverAction::RoundOpened { model, .. },
+                    ) => model,
+                    _ => None,
+                });
+            assert_eq!(model.as_deref(), Some(expected), "{locale}");
+        }
+    }
+
+    #[test]
     fn guess_language_uses_complete_names_and_accepts_the_players_language() {
         let factory = GameDriverFactory::new(
             vec![
@@ -577,6 +667,103 @@ mod tests {
     }
 
     #[test]
+    fn heads_or_tails_accepts_the_words_each_language_asks_for() {
+        use vozen_core::CoinSide;
+
+        let factory = GameDriverFactory::new(Vec::new(), "", "en");
+        let catalog = vozen_contracts::VoiceResponseCatalog::from_json(include_str!(
+            "../../../contracts/voice-response-i18n.json"
+        ))
+        .expect("i18n contract");
+        for locale in &catalog.supported_locales {
+            let names = factory.coin_names(locale);
+            let text = |key: &str| catalog.message(key, locale).expect("coin text");
+            let asked = text("game.headsOrTails.intro")
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .collect::<Vec<_>>();
+            assert_eq!(asked.len(), 2, "{locale}: {asked:?}");
+            for (answer, side) in [
+                (text("game.headsOrTails.heads"), CoinSide::Heads),
+                (asked[0], CoinSide::Heads),
+                ("heads", CoinSide::Heads),
+                (text("game.headsOrTails.tails"), CoinSide::Tails),
+                (asked[1], CoinSide::Tails),
+                ("tails", CoinSide::Tails),
+            ] {
+                assert_eq!(names.parse(answer), Some(side), "{locale}: {answer}");
+            }
+            let round = text("game.headsOrTails.round").to_lowercase();
+            let spoken = text("game.headsOrTails.roundVoice").to_lowercase();
+            for (word, name) in asked.into_iter().zip([
+                text("game.headsOrTails.heads"),
+                text("game.headsOrTails.tails"),
+            ]) {
+                assert!(
+                    round.contains(&word.to_lowercase()),
+                    "{locale} round does not ask for {word}: {round}"
+                );
+                assert!(
+                    [word, name]
+                        .iter()
+                        .any(|accepted| spoken.contains(&accepted.to_lowercase())),
+                    "{locale} voice asks for neither {word} nor {name}: {spoken}"
+                );
+            }
+        }
+        // The words of these languages, side by side: the Turkish question names tails first.
+        for (locale, heads, tails) in [
+            ("tr", "tura", "yazı"),
+            ("el", "κορώνα", "γράμματα"),
+            ("ar", "صورة", "كتابة"),
+            ("ka", "გერბი", "ციფრი"),
+            ("fi", "kruuna", "klaava"),
+        ] {
+            let names = factory.coin_names(locale);
+            let spoken = catalog
+                .message("game.headsOrTails.roundVoice", locale)
+                .expect("coin question")
+                .to_lowercase();
+            for (word, side) in [(heads, CoinSide::Heads), (tails, CoinSide::Tails)] {
+                assert!(spoken.contains(word), "{locale}: {word}: {spoken}");
+                assert_eq!(names.parse(word), Some(side), "{locale}: {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_french_player_scores_with_the_french_coin_names() {
+        let factory = GameDriverFactory::new(Vec::new(), "", "en");
+        let mut driver = factory
+            .create_for_locale("headsOrTails", None, "fr", 42)
+            .expect("driver");
+        let _ = driver.on_start(0);
+        for (author, answer) in [("1", "face"), ("2", "Pile")] {
+            let actions = driver.on_message_at(
+                &crate::GameMessage {
+                    guild_id: "guild".into(),
+                    channel_id: "game".into(),
+                    author_id: author.into(),
+                    author_name: "Player".into(),
+                    content: answer.into(),
+                    can_trigger_speech: true,
+                },
+                100,
+            );
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [crate::GameDriverAction::HeadsOrTails(
+                        crate::HeadsOrTailsDriverAction::GuessAccepted { .. }
+                    )]
+                ),
+                "{answer}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_and_empty_content_fail_closed() {
         let factory = GameDriverFactory::new(Vec::new(), "", "en");
         assert!(matches!(
@@ -594,5 +781,63 @@ mod tests {
         let factory = GameDriverFactory::new(Vec::new(), "", "pt-PT");
         let mut driver = factory.create("word-chain", None, 1).expect("driver");
         assert!(!driver.on_start(0).is_empty());
+    }
+
+    #[test]
+    fn word_chain_accepts_common_words_through_the_factory() {
+        let factory = GameDriverFactory::new(Vec::new(), "", "en");
+        let message = |user: &str, content: &str| crate::GameMessage {
+            guild_id: "guild".into(),
+            channel_id: "game".into(),
+            author_id: user.into(),
+            author_name: user.into(),
+            content: content.into(),
+            can_trigger_speech: false,
+        };
+        for (language, word) in [
+            ("en", "cat"),
+            ("pt", "gato"),
+            ("es", "perro"),
+            ("fr", "chien"),
+        ] {
+            assert!(
+                !factory
+                    .words_for_locale(language)
+                    .iter()
+                    .any(|known| known == word),
+                "{word} must not come from the short word bank"
+            );
+            // The first letter depends on the seed, so look for a match that opens with this word.
+            let answer = (0..2_000).find_map(|seed| {
+                let mut driver = factory
+                    .create("word-chain", Some(language), seed)
+                    .expect("word chain driver");
+                let _ = driver.on_start(0);
+                let _ = driver.on_message_at(&message("u1", "join"), 1);
+                let _ = driver.on_message_at(&message("u2", "join"), 2);
+                driver
+                    .on_tick(20_000)
+                    .iter()
+                    .any(|action| {
+                        matches!(
+                            action,
+                            crate::GameDriverAction::WordChain(
+                                crate::WordChainDriverAction::Turn { letter, .. }
+                            ) if word.starts_with(*letter)
+                        )
+                    })
+                    .then(|| driver.on_message_at(&message("u1", word), 20_001))
+            });
+            let answer = answer.unwrap_or_else(|| panic!("no {language} match opened with {word}"));
+            assert!(
+                answer.iter().any(|action| matches!(
+                    action,
+                    crate::GameDriverAction::WordChain(
+                        crate::WordChainDriverAction::Accepted { .. }
+                    )
+                )),
+                "{language} refused {word}: {answer:?}"
+            );
+        }
     }
 }

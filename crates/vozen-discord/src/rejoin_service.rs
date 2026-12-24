@@ -57,6 +57,17 @@ impl<T> PlannedRejoinService<T> {
     }
 }
 
+/// Whether Vozen stays in a call that nobody else is in: only while the server has Premium itself
+/// and an administrator turned "Stay in call" on. The switch keeps its value when Premium ends, so
+/// it never counts alone. An unreadable store means no.
+#[must_use]
+pub fn should_stay_in_empty_call(store: &SqliteStore, guild_id: &str, now_ms: i64) -> bool {
+    store
+        .guild_config(guild_id)
+        .is_ok_and(|config| config.stay_in_call)
+        && store.is_guild_premium(guild_id, now_ms).unwrap_or(false)
+}
+
 impl<T: VoiceSessionTransport> PlannedRejoinService<T> {
     /// Executes one recovery attempt. A transport failure intentionally retains an otherwise
     /// eligible row; the marker was consumed by the caller, so a normal future boot still cannot
@@ -64,7 +75,7 @@ impl<T: VoiceSessionTransport> PlannedRejoinService<T> {
     pub async fn recover(
         &self,
         scope: Option<&PlannedRejoinScope>,
-        _now_ms: i64,
+        now_ms: i64,
         channel_state: impl Fn(&str, &str) -> RejoinChannelState,
     ) -> Result<Vec<PlannedRejoinOutcome>, PlannedRejoinError> {
         let plan = {
@@ -75,7 +86,12 @@ impl<T: VoiceSessionTransport> PlannedRejoinService<T> {
             let presences = store
                 .voice_presences()
                 .map_err(|_| PlannedRejoinError::StoreUnavailable)?;
-            plan_rejoin(presences, scope, |_guild_id| false, channel_state)
+            plan_rejoin(
+                presences,
+                scope,
+                |guild_id| should_stay_in_empty_call(&store, guild_id, now_ms),
+                channel_state,
+            )
         };
 
         let mut outcomes = Vec::with_capacity(plan.rejoin.len() + plan.forget.len());
@@ -90,6 +106,7 @@ impl<T: VoiceSessionTransport> PlannedRejoinService<T> {
             outcomes.push(PlannedRejoinOutcome::Forgotten { guild_id });
         }
         for presence in plan.rejoin {
+            let _joining = self.gateway_state.voice_joins().begin(&presence.guild_id);
             match self
                 .transport
                 .join(&presence.guild_id, &presence.channel_id)
@@ -195,9 +212,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_active_server_premium_with_the_switch_on_stays_in_an_empty_call() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        for (guild_id, stay_in_call) in [("paid", true), ("free", true), ("switched-off", false)] {
+            store
+                .update_guild_config(
+                    guild_id,
+                    GuildConfigPatch {
+                        stay_in_call: Some(stay_in_call),
+                        ..GuildConfigPatch::default()
+                    },
+                )
+                .expect("setting");
+        }
+        for guild_id in ["paid", "switched-off"] {
+            store
+                .grant_guild_premium(guild_id, 1, "test", 1)
+                .expect("premium entitlement");
+        }
+        assert!(should_stay_in_empty_call(&store, "paid", 1));
+        assert!(!should_stay_in_empty_call(&store, "paid", 86_400_001));
+        assert!(!should_stay_in_empty_call(&store, "free", 1));
+        assert!(!should_stay_in_empty_call(&store, "switched-off", 1));
+        assert!(!should_stay_in_empty_call(&store, "unknown", 1));
+    }
+
     #[tokio::test]
     async fn stale_presence_is_forgotten_without_always_on() {
-        let (service, store, _) = service(FakeTransport::default());
+        let (service, store, state) = service(FakeTransport::default());
         {
             let store_guard = store.lock().expect("store");
             store_guard
@@ -230,10 +273,14 @@ mod tests {
                 PlannedRejoinOutcome::Forgotten {
                     guild_id: "normal".into()
                 },
-                PlannedRejoinOutcome::Forgotten {
+                PlannedRejoinOutcome::Joined {
                     guild_id: "premium".into()
                 },
             ]
+        );
+        assert_eq!(
+            state.bot_voice_channel_id("premium").as_deref(),
+            Some("voice-b")
         );
         assert_eq!(
             store
@@ -241,7 +288,11 @@ mod tests {
                 .expect("store")
                 .voice_presences()
                 .expect("presences"),
-            Vec::<VoicePresence>::new()
+            vec![VoicePresence {
+                guild_id: "premium".into(),
+                channel_id: "voice-b".into(),
+                updated_at: 1,
+            }]
         );
     }
 

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use vozen_core::translation_input;
 use vozen_store::{
     OperationalMetric, OperationalProvider, ProviderHealth, SqliteStore, TranslationReservation,
-    utc_day_key_from_unix_millis,
+    TranslationReservationDenial, utc_day_key_from_unix_millis,
 };
 
 pub const FREE_GUILD_TRANSLATION_LIMIT: i64 = 100_000;
@@ -40,12 +40,29 @@ pub struct ExplicitTranslationInvocation<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplicitTranslationOutcome {
-    Ready { text: String, source_chars: usize },
+    Ready {
+        text: String,
+        source_chars: usize,
+    },
     Empty,
     Disabled,
-    QuotaExceeded,
+    QuotaExceeded {
+        denial: TranslationReservationDenial,
+        limit: i64,
+    },
     Unavailable,
     StoreUnavailable,
+}
+
+pub(crate) fn reached_limit(
+    denial: TranslationReservationDenial,
+    guild_limit: i64,
+    user_limit: i64,
+) -> i64 {
+    match denial {
+        TranslationReservationDenial::GuildQuota => guild_limit,
+        TranslationReservationDenial::UserQuota => user_limit,
+    }
 }
 
 pub struct ExplicitTranslationService<P> {
@@ -129,8 +146,11 @@ where
                 Ok(TranslationReservation::Reserved { chars, day }) => {
                     TranslationReservation::Reserved { chars, day }
                 }
-                Ok(TranslationReservation::Denied(_)) => {
-                    return ExplicitTranslationOutcome::QuotaExceeded;
+                Ok(TranslationReservation::Denied(denial)) => {
+                    return ExplicitTranslationOutcome::QuotaExceeded {
+                        denial,
+                        limit: reached_limit(denial, guild_limit, user_limit),
+                    };
                 }
                 Err(_) => return ExplicitTranslationOutcome::StoreUnavailable,
             }
@@ -333,6 +353,53 @@ mod tests {
             store.list_provider_health().expect("health")[0].health,
             ProviderHealth::Degraded
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_the_allowance_that_ran_out() {
+        let (store, service) = service(FakeProvider {
+            enabled: true,
+            calls: AtomicUsize::new(0),
+            result: Ok("unused".into()),
+        });
+        let spend = |user: &str, chars: i64| {
+            assert!(matches!(
+                store.lock().expect("store").reserve_translation_chars(
+                    "guild",
+                    user,
+                    chars,
+                    FREE_GUILD_TRANSLATION_LIMIT,
+                    FREE_GUILD_TRANSLATION_LIMIT,
+                    "2024-03-01"
+                ),
+                Ok(TranslationReservation::Reserved { .. })
+            ));
+        };
+        spend("user", FREE_USER_TRANSLATION_LIMIT);
+        assert_eq!(
+            service.execute(invocation("hello")).await,
+            ExplicitTranslationOutcome::QuotaExceeded {
+                denial: TranslationReservationDenial::UserQuota,
+                limit: FREE_USER_TRANSLATION_LIMIT,
+            }
+        );
+        spend(
+            "someone-else",
+            FREE_GUILD_TRANSLATION_LIMIT - FREE_USER_TRANSLATION_LIMIT,
+        );
+        assert_eq!(
+            service
+                .execute(ExplicitTranslationInvocation {
+                    user_id: "never-translated",
+                    ..invocation("hello")
+                })
+                .await,
+            ExplicitTranslationOutcome::QuotaExceeded {
+                denial: TranslationReservationDenial::GuildQuota,
+                limit: FREE_GUILD_TRANSLATION_LIMIT,
+            }
+        );
+        assert_eq!(service.provider.calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

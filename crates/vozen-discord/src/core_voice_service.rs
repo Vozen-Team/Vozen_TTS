@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 use vozen_core::{
     GuildRateLimiters, QueueEnqueueOptions, QueueLane, QueueSource, RolePolicy, SynthRequest,
-    SynthesisEngine, UserSpeechAdmission, admit_user_speech,
+    SynthesisEngine, UserSpeechAdmission, admit_user_speech, detect_language,
 };
 use vozen_store::{SqliteStore, UserEngine};
 
@@ -31,6 +31,12 @@ pub struct CommandSynthesisError;
 #[derive(Debug, Error)]
 #[error("voice playback failed")]
 pub struct CommandPlaybackError;
+
+/// Names why an accepted read was not played. Only the guild and the reason are logged, never
+/// the text or its author. A read stopped by `/skip` or `/shut-up` is no failure and has no line.
+pub(crate) fn log_not_played(guild_id: &str, reason: &str) {
+    eprintln!("[voice:playback] not played guild={guild_id} reason={reason}");
+}
 
 /// Command handlers only see whether a call exists and whether it is currently speaking; they
 /// never inspect another member's queue entries or text.
@@ -104,6 +110,7 @@ pub struct CoreVoiceInvocation<'a> {
     pub channel_id: &'a str,
     pub user_id: &'a str,
     pub member_role_ids: Option<&'a [String]>,
+    pub can_manage_guild: bool,
     pub resolve_user: &'a (dyn Fn(&str) -> String + Send + Sync),
     pub resolve_channel: &'a (dyn Fn(&str) -> String + Send + Sync),
 }
@@ -219,6 +226,8 @@ pub enum CoreVoiceOutcome {
     Preview(CorePreviewOutcome),
     Skipped(CorePlaybackControlOutcome),
     Silenced(CorePlaybackControlOutcome),
+    /// `/leave`, `/skip` or `/shut-up` from somebody outside the call that Vozen is in.
+    ControlRefused,
     /// A contract-valid but not-yet-promoted command must remain with the Node runtime.
     NotPromoted,
 }
@@ -353,6 +362,13 @@ where
         invocation: CoreVoiceInvocation<'_>,
         command: &CoreVoiceCommand,
     ) -> CoreVoiceOutcome {
+        if matches!(
+            command,
+            CoreVoiceCommand::Leave | CoreVoiceCommand::Skip | CoreVoiceCommand::ShutUp
+        ) && !self.may_control_call(&invocation).await
+        {
+            return CoreVoiceOutcome::ControlRefused;
+        }
         match command {
             CoreVoiceCommand::Join => CoreVoiceOutcome::Joined(
                 self.sessions
@@ -418,6 +434,33 @@ where
                 .await,
             ),
         }
+    }
+
+    /// `/leave`, `/skip` and `/shut-up` act on a call that other people may be using, so they are
+    /// for the people in that call and for server managers. Anyone may use them once nobody is
+    /// left in it. A call that the gateway has not reported yet counts as somebody else's.
+    async fn may_control_call(&self, invocation: &CoreVoiceInvocation<'_>) -> bool {
+        if invocation.can_manage_guild {
+            return true;
+        }
+        // Without a call there is nothing to protect, and the command says how to start one.
+        if matches!(
+            self.playback.state(invocation.guild_id).await,
+            Ok(CommandPlaybackState::NoSession)
+        ) {
+            return true;
+        }
+        let Some(channel_id) = self.gateway_state.bot_voice_channel_id(invocation.guild_id) else {
+            return false;
+        };
+        self.gateway_state
+            .voice_channel_id(invocation.guild_id, invocation.user_id)
+            .as_deref()
+            == Some(channel_id.as_str())
+            || self
+                .gateway_state
+                .human_voice_member_count(invocation.guild_id, &channel_id)
+                == 0
     }
 
     /// Enqueues a runtime-generated line after applying the same cleaning, role, same-call and
@@ -496,6 +539,8 @@ where
         );
         request.segments = None;
         request.single_voice = Some(true);
+        // The runtime chose this voice; the caller's own effect is for their own messages.
+        request.effect = None;
         match self
             .enqueue_synth_request(
                 invocation.guild_id,
@@ -677,6 +722,7 @@ where
             single_voice: Some(true),
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         };
         if synthesis.cancelled() || !destination.is_current() {
             let _ = self
@@ -922,6 +968,7 @@ where
             single_voice: Some(true),
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         };
         result.queued = matches!(
             self.enqueue_synth_request(
@@ -1095,6 +1142,7 @@ where
             single_voice: Some(true),
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         };
         let mut parts = vec![request];
         if sound {
@@ -1111,6 +1159,7 @@ where
                 single_voice: Some(true),
                 emphasis_source: None,
                 lead_silence_ms: 0,
+                effect: None,
             });
         }
         // The line and its sound effect are queued back-to-back under one lease.
@@ -1262,6 +1311,7 @@ where
             single_voice: Some(true),
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         };
         let outcome = self
             .enqueue_synth_request(
@@ -1476,6 +1526,7 @@ where
             single_voice: Some(true),
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         };
         let mut parts = vec![joke_request];
         if laughter {
@@ -1499,6 +1550,7 @@ where
                 single_voice: Some(true),
                 emphasis_source: None,
                 lead_silence_ms: 1_000,
+                effect: None,
             });
         }
         // The joke and its laugh are queued back-to-back under one lease, so other speech cannot
@@ -1712,6 +1764,11 @@ where
                 Ok(speech) => speech,
                 Err(_) => return CoreTtsOutcome::StoreUnavailable,
             };
+            let detected_language = store
+                .is_detection_on(invocation.guild_id, invocation.user_id)
+                .ok()
+                .filter(|enabled| *enabled)
+                .and_then(|_| detect_language(text));
             speech.prepare(
                 &store,
                 CommandSpeechInput {
@@ -1729,7 +1786,7 @@ where
                     runtime_default_voice: &self.settings.default_voice,
                     runtime_default_speed: self.settings.default_speed,
                     runtime_default_engine: self.settings.default_engine,
-                    detected_language: None,
+                    detected_language,
                     resolve_user: invocation.resolve_user,
                     resolve_channel: invocation.resolve_channel,
                 },
@@ -2079,6 +2136,7 @@ mod tests {
             channel_id: "channel",
             user_id: "user",
             member_role_ids: None,
+            can_manage_guild: false,
             resolve_user: &|_| "user".into(),
             resolve_channel: &|_| "channel".into(),
         }
@@ -2101,6 +2159,89 @@ mod tests {
             CoreVoiceOutcome::Tts(CoreTtsOutcome::NotInSameVoice)
         );
         assert_eq!(service.synthesizer.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn tts_uses_the_detected_language_voice_only_when_the_user_opted_in() {
+        let (mut service, store, state) = service(true);
+        service
+            .settings
+            .available_models
+            .push("pt_PT-tugao-medium".into());
+        state.update_voice_state("guild", "user", Some("voice".into()));
+        state.set_bot_voice_channel("guild", Some("voice".into()));
+        for enabled in [false, true] {
+            store
+                .lock()
+                .expect("store")
+                .set_detection_on("guild", "user", enabled)
+                .expect("detection setting");
+            assert_eq!(
+                service
+                    .execute(
+                        invocation(),
+                        &CoreVoiceCommand::Tts {
+                            text: "olá".into()
+                        },
+                    )
+                    .await,
+                CoreVoiceOutcome::Tts(CoreTtsOutcome::Queued)
+            );
+        }
+        let requests = service.synthesizer.requests.lock().expect("requests");
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.model.as_str())
+                .collect::<Vec<_>>(),
+            ["en_US-amy-medium", "pt_PT-tugao-medium"]
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_mentions_use_the_guild_channel_name_and_keep_private_ones_generic() {
+        let (service, _, state) = service(true);
+        let channel = |id: &str, name: &str, deny: &str| {
+            serde_json::from_value::<serenity::model::channel::GuildChannel>(serde_json::json!({
+                "id": id,
+                "type": 0,
+                "guild_id": "1",
+                "name": name,
+                "permission_overwrites": [
+                    { "id": "1", "type": 0, "allow": "0", "deny": deny },
+                ],
+            }))
+            .expect("Discord channel payload")
+        };
+        state.replace_guild_channels(
+            serenity::model::id::GuildId::new(1),
+            true,
+            &[
+                channel("10", "general", "0"),
+                channel("11", "staff", "1024"),
+            ],
+        );
+        state.update_voice_state("1", "user", Some("voice".into()));
+        state.set_bot_voice_channel("1", Some("voice".into()));
+        let resolve_channel = |id: &str| state.public_channel_name("1", id).unwrap_or_default();
+        assert_eq!(
+            service
+                .execute(
+                    CoreVoiceInvocation {
+                        guild_id: "1",
+                        resolve_user: &|_| String::new(),
+                        resolve_channel: &resolve_channel,
+                        ..invocation()
+                    },
+                    &CoreVoiceCommand::Tts {
+                        text: "<@5> <#10> <#11>".into(),
+                    },
+                )
+                .await,
+            CoreVoiceOutcome::Tts(CoreTtsOutcome::Queued)
+        );
+        let requests = service.synthesizer.requests.lock().expect("requests");
+        assert_eq!(requests[0].text, "someone general a channel");
     }
 
     #[tokio::test]
@@ -2484,34 +2625,63 @@ mod tests {
                 },
             )
             .expect("config");
+        store
+            .lock()
+            .expect("store")
+            .set_voice_effect("guild", "bot", vozen_store::VoiceEffect::Robot)
+            .expect("effect");
         state.set_bot_voice_channel("guild", Some("voice".into()));
-        let roles = Vec::new();
-        let invocation = CoreVoiceInvocation {
-            guild_id: "guild",
-            channel_id: "game-thread",
-            user_id: "bot",
-            member_role_ids: Some(&roles),
-            resolve_user: &|_| "Vozen".into(),
-            resolve_channel: &|_| "game-thread".into(),
-        };
-
-        assert_eq!(
-            service
-                .execute_custom_speech(
-                    invocation,
-                    "listen carefully",
-                    "en_US-amy-medium",
-                    1.0,
-                    SynthesisEngine::Piper,
-                    false,
-                )
-                .await,
-            CoreTtsOutcome::Queued
-        );
+        let roles: Vec<String> = Vec::new();
+        for (text, member_role_ids, expected) in [
+            (
+                "listen carefully",
+                Some(roles.as_slice()),
+                CoreTtsOutcome::Queued,
+            ),
+            (
+                "Happy birthday Rexy",
+                Some(roles.as_slice()),
+                CoreTtsOutcome::Queued,
+            ),
+            (
+                "Live transcription is on",
+                Some(roles.as_slice()),
+                CoreTtsOutcome::Queued,
+            ),
+            // Unknown roles stay refused, so the bot must always send its empty list.
+            ("listen carefully", None, CoreTtsOutcome::NotInSameVoice),
+        ] {
+            let invocation = CoreVoiceInvocation {
+                guild_id: "guild",
+                channel_id: "game-thread",
+                user_id: "bot",
+                member_role_ids,
+                can_manage_guild: false,
+                resolve_user: &|_| "Vozen".into(),
+                resolve_channel: &|_| "game-thread".into(),
+            };
+            assert_eq!(
+                service
+                    .execute_custom_speech(
+                        invocation,
+                        text,
+                        "en_US-amy-medium",
+                        1.0,
+                        SynthesisEngine::Piper,
+                        false,
+                    )
+                    .await,
+                expected,
+                "{text}"
+            );
+        }
         assert_eq!(
             *service.playback.lanes.lock().expect("lanes"),
-            vec![QueueLane::Standard]
+            vec![QueueLane::Standard; 3]
         );
+        let requests = service.synthesizer.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.effect.is_none()));
     }
 
     #[tokio::test]
@@ -2578,8 +2748,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn leave_skip_and_shut_up_require_the_same_call_or_manage_server() {
+        // (caller's channel, Vozen's channel, somebody else is in the call, can manage, allowed)
+        for (caller, bot, others, can_manage_guild, allowed) in [
+            (None, Some("voice"), true, false, false),
+            (Some("other"), Some("voice"), true, false, false),
+            (Some("voice"), Some("voice"), true, false, true),
+            (None, Some("voice"), true, true, true),
+            (None, Some("voice"), false, false, true),
+            (Some("other"), None, false, false, false),
+            (None, None, false, true, true),
+        ] {
+            for command in [
+                CoreVoiceCommand::Leave,
+                CoreVoiceCommand::Skip,
+                CoreVoiceCommand::ShutUp,
+            ] {
+                let (service, _, state) = service(true);
+                state.update_voice_state("guild", "user", caller.map(str::to_owned));
+                if others {
+                    state.update_voice_state("guild", "listener", Some("voice".into()));
+                }
+                state.set_bot_voice_channel("guild", bot.map(str::to_owned));
+                let outcome = service
+                    .execute(
+                        CoreVoiceInvocation {
+                            can_manage_guild,
+                            ..invocation()
+                        },
+                        &command,
+                    )
+                    .await;
+                let expected = match (&command, allowed) {
+                    (_, false) => CoreVoiceOutcome::ControlRefused,
+                    (CoreVoiceCommand::Leave, true) => {
+                        CoreVoiceOutcome::Left(LeaveVoiceOutcome::Left)
+                    }
+                    (CoreVoiceCommand::Skip, true) => {
+                        CoreVoiceOutcome::Skipped(CorePlaybackControlOutcome::Completed)
+                    }
+                    (_, true) => CoreVoiceOutcome::Silenced(CorePlaybackControlOutcome::Completed),
+                };
+                assert_eq!(
+                    outcome, expected,
+                    "{command:?} from {caller:?}, Vozen in {bot:?}, manager {can_manage_guild}"
+                );
+                if !allowed {
+                    assert_eq!(state.bot_voice_channel_id("guild").as_deref(), bot);
+                    assert_eq!(service.playback.skips.load(Ordering::Relaxed), 0);
+                    assert_eq!(service.playback.silences.load(Ordering::Relaxed), 0);
+                }
+            }
+        }
+
+        let (mut service, _, _) = service(true);
+        service.playback.state = CommandPlaybackState::NoSession;
+        assert_eq!(
+            service.execute(invocation(), &CoreVoiceCommand::Skip).await,
+            CoreVoiceOutcome::Skipped(CorePlaybackControlOutcome::NotInVoice)
+        );
+    }
+
+    #[tokio::test]
     async fn skip_and_silence_only_run_when_audio_is_active() {
-        let (service, _, _) = service(true);
+        let (service, _, state) = service(true);
+        state.update_voice_state("guild", "user", Some("voice".into()));
+        state.set_bot_voice_channel("guild", Some("voice".into()));
         assert_eq!(
             service.execute(invocation(), &CoreVoiceCommand::Skip).await,
             CoreVoiceOutcome::Skipped(CorePlaybackControlOutcome::Completed)
@@ -2595,8 +2829,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_playback_does_not_claim_to_have_skipped_any_audio() {
+    async fn skip_and_shut_up_without_a_call_ask_the_user_to_join() {
         let (mut service, _, _) = service(true);
+        service.playback.state = CommandPlaybackState::NoSession;
+        for (command, key) in [
+            (CoreVoiceCommand::Skip, "skip.notInVoice"),
+            (CoreVoiceCommand::ShutUp, "shutup.notInVoice"),
+        ] {
+            let outcome = service.execute(invocation(), &command).await;
+            assert_eq!(crate::core_voice_response(outcome).catalog_key(), Some(key));
+        }
+        assert_eq!(service.playback.skips.load(Ordering::Relaxed), 0);
+        assert_eq!(service.playback.silences.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_playback_does_not_claim_to_have_skipped_any_audio() {
+        let (mut service, _, state) = service(true);
+        state.update_voice_state("guild", "user", Some("voice".into()));
+        state.set_bot_voice_channel("guild", Some("voice".into()));
         service.playback.state = CommandPlaybackState::Idle;
         assert_eq!(
             service.execute(invocation(), &CoreVoiceCommand::Skip).await,

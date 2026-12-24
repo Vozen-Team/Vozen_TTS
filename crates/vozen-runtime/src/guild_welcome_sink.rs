@@ -45,13 +45,8 @@ impl GuildWelcomeGatewaySink {
         CreateEmbed::new()
             .color(0x5865F2)
             .title(text("welcome.title"))
-            // AI Act art. 50: the first message in a server says the voices are synthetic.
-            .description(format!(
-                "{}\n\n-# {}",
-                text("welcome.description"),
-                text("welcome.aiVoices")
-            ))
-            .footer(CreateEmbedFooter::new(text("error.needManageGuild")))
+            .description(text("welcome.description"))
+            .footer(CreateEmbedFooter::new(text("welcome.footer")))
     }
 
     fn can_post(guild: &Guild, channel: &GuildChannel, member: &Member) -> bool {
@@ -171,21 +166,34 @@ mod tests {
         .unwrap();
         assert_eq!(payload["embeds"][0]["title"], "Welcome to Vozen");
         assert!(payload["embeds"][0]["fields"].is_null());
-        let description = payload["embeds"][0]["description"].as_str().unwrap();
-        let (steps, ai_notice) = description
-            .split_once("\n\n-# ")
-            .expect("steps followed by the AI notice");
+        let steps = payload["embeds"][0]["description"].as_str().unwrap();
         assert!(steps.contains("`/setup`") && steps.contains("`/join`"));
         assert!(steps.split_whitespace().count() <= 35);
-        assert_eq!(
-            ai_notice,
-            "Vozen voices are AI-generated (synthetic speech)."
-        );
+        assert!(!steps.contains("AI"), "{steps}");
         assert_eq!(
             payload["components"][1]["components"][0]["custom_id"],
             crate::setup_wizard::OPEN_ID
         );
         println!("WELCOME_PREVIEW={payload}");
+    }
+
+    /// Discord shows an embed footer as plain text.
+    #[test]
+    fn welcome_footer_has_no_markdown() {
+        let sink = GuildWelcomeGatewaySink::new(Arc::new(Mutex::new(
+            SqliteStore::open_in_memory().unwrap(),
+        )))
+        .unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/voice-response-i18n.json"))
+                .unwrap();
+        for locale in catalog["supported_locales"].as_array().unwrap() {
+            let locale = locale.as_str().unwrap();
+            let embed = serde_json::to_value(sink.welcome_embed(locale)).unwrap();
+            let footer = embed["footer"]["text"].as_str().unwrap();
+            assert!(!footer.is_empty(), "{locale}");
+            assert!(!footer.contains(['*', '_', '`']), "{locale}: {footer}");
+        }
     }
 
     #[test]

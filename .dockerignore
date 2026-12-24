@@ -30,7 +30,7 @@ coverage
 npm-debug.log*
 docs
 
-# Brand/game assets (imagens de docs/README e wordlists): nao precisam na imagem runtime.
+# Brand/game assets (imagens de docs/README): nao precisam na imagem runtime.
 # O soundboard e uma dependencia de runtime dos dois containers, por isso reabrimos apenas
 # assets/sfx/ abaixo.
 assets/*

@@ -64,6 +64,9 @@ impl ConfigQueueRoleGatewaySink {
             ConfigQueueRoleOutcome::Conflict => {
                 self.message("config.rolesConflict", command, &BTreeMap::new())
             }
+            ConfigQueueRoleOutcome::Everyone => {
+                self.message("config.queueRoleEveryone", command, &BTreeMap::new())
+            }
             ConfigQueueRoleOutcome::Saved {
                 setting,
                 role_id: Some(role_id),
@@ -164,5 +167,9 @@ mod tests {
             .response(&command, Ok(ConfigQueueRoleOutcome::Conflict))
             .expect("response");
         assert!(content.contains("different role"));
+        let content = sink
+            .response(&command, Ok(ConfigQueueRoleOutcome::Everyone))
+            .expect("response");
+        assert!(content.contains("@everyone includes every member"));
     }
 }

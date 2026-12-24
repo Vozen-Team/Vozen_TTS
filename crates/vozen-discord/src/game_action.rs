@@ -6,9 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use vozen_core::{CellState, ChainValidationReason, ChessColor, CoinSide, Mark, MathOperation};
+use vozen_core::{
+    CellState, ChainValidationReason, ChessColor, CoinSide, Mark, MatchOutcome, MathOperation,
+    match_outcome,
+};
 
-use crate::{GameDriverAction, VoiceResponseLocalizer};
+use crate::{GameDriverAction, GameScore, VoiceResponseLocalizer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GameSpeech {
@@ -228,7 +231,11 @@ pub fn render_game_action(action: &GameDriverAction) -> Option<RenderedGameActio
             "game.roulette.header",
             BTreeMap::new(),
             action.prompt.clone(),
-            Some(GameSpeech::raw(action.prompt.clone(), None, None)),
+            Some(GameSpeech::raw(
+                action.prompt.clone(),
+                action.model.clone(),
+                None,
+            )),
         )),
         GameDriverAction::Chess(action) => render_chess(action),
         GameDriverAction::NumericQuiz(action) => render_numeric(action),
@@ -253,10 +260,11 @@ pub fn render_game_finish(standings: &[GameStanding]) -> Vec<RenderedGameAction>
     }
     let mut ranked = standings.to_vec();
     ranked.sort_by_key(|standing| std::cmp::Reverse(standing.points));
-    let winner = ranked
-        .first()
-        .filter(|standing| standing.points > 0)
-        .cloned();
+    let outcome = match_outcome(
+        ranked
+            .iter()
+            .map(|standing| (standing.name.clone(), standing.points)),
+    );
     let mut segments = vec![RenderedGameSegment::Localized {
         key: "game.finish.title",
         parameters: BTreeMap::new(),
@@ -271,13 +279,41 @@ pub fn render_game_finish(standings: &[GameStanding]) -> Vec<RenderedGameAction>
             parameters,
         }
     }));
+    let speech = match outcome {
+        MatchOutcome::Winner(name) => Some(winner_speech(&name)),
+        MatchOutcome::Tie(names) => {
+            segments.push(RenderedGameSegment::Localized {
+                key: "game.finish.tie",
+                parameters: tie_parameters(&names),
+            });
+            None
+        }
+        MatchOutcome::NoResult => None,
+    };
     vec![RenderedGameAction {
         key: "game.finish.title",
         parameters: BTreeMap::new(),
         attachment: None,
         segments: Some(segments),
-        speech: winner.map(|standing| winner_speech(&standing.name)),
+        speech,
     }]
+}
+
+/// Builds the line that stays in the channel after the game thread is gone.
+#[must_use]
+pub fn render_game_channel_result(scores: &[GameScore]) -> RenderedGameAction {
+    let mention = |score: &GameScore| (format!("<@{}>", score.user_id), score.points);
+    match match_outcome(scores.iter().map(mention)) {
+        MatchOutcome::Winner(winner) => {
+            message("game.thread.winner", BTreeMap::from([("winner", winner)]))
+        }
+        MatchOutcome::Tie(users) => message("game.finish.tie", tie_parameters(&users)),
+        MatchOutcome::NoResult => message("game.thread.ended", BTreeMap::new()),
+    }
+}
+
+fn tie_parameters(users: &[String]) -> BTreeMap<&'static str, String> {
+    BTreeMap::from([("users", users.join(", "))])
 }
 
 fn message(key: &'static str, parameters: BTreeMap<&'static str, String>) -> RenderedGameAction {
@@ -1610,7 +1646,7 @@ mod tests {
             },
             GameStanding {
                 name: "Bea".into(),
-                points: 3,
+                points: 2,
             },
             GameStanding {
                 name: "Leo".into(),
@@ -1634,5 +1670,58 @@ mod tests {
             rendered[0].speech.as_ref().and_then(|speech| speech.key),
             Some("game.finish.winnerVoice")
         );
+    }
+
+    fn scores(points: &[(&str, i64)]) -> Vec<GameScore> {
+        points
+            .iter()
+            .map(|(user_id, points)| GameScore {
+                user_id: (*user_id).to_owned(),
+                points: *points,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tie_names_everyone_tied_in_the_scoreboard_and_in_the_channel() {
+        let standing = |name: &str, points| GameStanding {
+            name: name.into(),
+            points,
+        };
+        let rendered =
+            render_game_finish(&[standing("Leo", 1), standing("Ana", 3), standing("Bea", 3)]);
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].speech, None);
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let scoreboard = rendered[0]
+            .content(&localizer, Some("en"), None)
+            .expect("scoreboard");
+        assert!(
+            scoreboard.ends_with("🤝 It’s a tie between Ana, Bea!"),
+            "{scoreboard}"
+        );
+
+        let channel = render_game_channel_result(&scores(&[("1", 1), ("2", 3), ("3", 3)]));
+        assert_eq!(channel.key, "game.finish.tie");
+        for locale in ["en", "pt", "ja", "ar"] {
+            let text = channel
+                .content(&localizer, Some(locale), None)
+                .expect("channel result");
+            assert!(text.contains("<@2>, <@3>"), "{locale}: {text}");
+            assert!(!text.contains("<@1>"), "{locale}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_channel_result_names_a_winner_only_when_there_is_one() {
+        let winner = render_game_channel_result(&scores(&[("1", 1), ("2", 3)]));
+        assert_eq!(winner.key, "game.thread.winner");
+        assert_eq!(winner.parameters["winner"], "<@2>");
+        // A chess draw gives one point to each side.
+        let draw = render_game_channel_result(&scores(&[("white", 1), ("black", 1)]));
+        assert_eq!(draw.key, "game.finish.tie");
+        for nobody in [scores(&[]), scores(&[("1", 0)])] {
+            assert_eq!(render_game_channel_result(&nobody).key, "game.thread.ended");
+        }
     }
 }

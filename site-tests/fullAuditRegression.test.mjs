@@ -78,8 +78,7 @@ describe('full product audit regressions', () => {
   it('keeps README and architecture claims aligned with the implementation', () => {
     const readme = source('README.md');
     const architecture = source('docs/ARCHITECTURE.md');
-    expect(readme).toContain('Live voice transcription is a server Premium feature');
-    expect(readme).not.toMatch(/Plus[^\n]*and[^\n]*Premium[^\n]*\n?[^\n]*transcription/i);
+    expect(readme).toContain('Live voice transcription needs Plus or Premium');
     expect(architecture).toContain('Rust workspace');
     expect(architecture).toContain('Top.gg, Stripe, OAuth, Premium');
     expect(architecture).toContain('docker-compose.rust.prod.yml');

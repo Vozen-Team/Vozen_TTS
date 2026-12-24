@@ -21,7 +21,7 @@ use vozen_store::{ActivateStatus, PremiumPassStatus, PremiumStatusView, SqliteSt
 
 use crate::{
     dashboard_api::{DashboardAccess, DashboardAuthorizer, valid_discord_id},
-    premium_api::{DiscordIdentity, DiscordIdentityVerifier},
+    premium_api::{DiscordIdentity, DiscordIdentityVerifier, IdentityError},
 };
 
 const STATUS_RATE_MAX: usize = 30;
@@ -170,7 +170,12 @@ async fn account_identity<'a>(
         .identity_verifier
         .resolve_identity(bearer)
         .await
-        .map_err(|()| (StatusCode::UNAUTHORIZED, "invalid_token"))?;
+        .map_err(|error| match error {
+            IdentityError::Invalid => (StatusCode::UNAUTHORIZED, "invalid_token"),
+            IdentityError::Unavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "authorization_unavailable")
+            }
+        })?;
     Ok((identity, bearer))
 }
 
@@ -484,11 +489,12 @@ mod tests {
 
     #[async_trait]
     impl DiscordIdentityVerifier for Identities {
-        async fn resolve_identity(&self, bearer: &str) -> Result<DiscordIdentity, ()> {
+        async fn resolve_identity(&self, bearer: &str) -> Result<DiscordIdentity, IdentityError> {
             let id = match bearer {
                 "valid" => "user",
                 "other" => "other",
-                _ => return Err(()),
+                "outage" => return Err(IdentityError::Unavailable),
+                _ => return Err(IdentityError::Invalid),
             };
             Ok(DiscordIdentity {
                 id: id.into(),
@@ -615,6 +621,41 @@ mod tests {
             br#"{"error":"no_token"}"#
         );
     }
+
+    #[tokio::test]
+    async fn discord_outage_answers_503_not_invalid_token() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let app = router(store);
+        for (bearer, status, code) in [
+            (
+                "outage",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authorization_unavailable",
+            ),
+            ("expired", StatusCode::UNAUTHORIZED, "invalid_token"),
+        ] {
+            for path in ["/api/me/premium", "/api/me/premium/servers"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "{bearer} {path}");
+                let body = to_bytes(response.into_body(), 1_024).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    json!({"error": code})
+                );
+            }
+        }
+    }
+
     async fn seat_request(
         app: &Router,
         method: Method,

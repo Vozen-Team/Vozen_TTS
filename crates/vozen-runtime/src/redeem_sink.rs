@@ -68,6 +68,9 @@ impl RedeemGatewaySink {
             RedeemCodeStatus::Expired => {
                 return self.message("redeem.expired", command, &BTreeMap::new());
             }
+            RedeemCodeStatus::AlreadyPaid => {
+                return self.message("redeem.alreadyPaid", command, &BTreeMap::new());
+            }
             RedeemCodeStatus::Redeemed => match result.plan {
                 Some(PremiumCodePlan::Plus) => "redeem.okPlus",
                 Some(PremiumCodePlan::Premium) => "redeem.okPremium",

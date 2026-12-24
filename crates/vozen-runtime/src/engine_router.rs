@@ -5,11 +5,12 @@
 //! Node's no-silence policy. Provider implementations stay behind their explicit adapters and
 //! never receive an unvalidated user-controlled command or model path.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use vozen_core::{RuntimeMetrics, SynthRequest, SynthesisEngine};
 use vozen_discord::{CommandSpeechSynthesizer, CommandSynthesisError};
+use vozen_tts::VoiceEffects;
 
 use crate::piper_adapter::PiperCommandSynthesizer;
 
@@ -20,6 +21,7 @@ pub struct PerUserCommandSynthesizer {
     kokoro: Option<Arc<dyn CommandSpeechSynthesizer>>,
     gcloud: Option<Arc<dyn CommandSpeechSynthesizer>>,
     neural: Option<Arc<dyn CommandSpeechSynthesizer>>,
+    effects: Option<VoiceEffects>,
     metrics: Arc<RuntimeMetrics>,
 }
 
@@ -44,8 +46,15 @@ impl PerUserCommandSynthesizer {
             kokoro,
             gcloud,
             neural,
+            effects: None,
             metrics: Arc::new(RuntimeMetrics::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_effects(mut self, effects: VoiceEffects) -> Self {
+        self.effects = Some(effects);
+        self
     }
 
     #[must_use]
@@ -101,6 +110,22 @@ impl PerUserCommandSynthesizer {
             }
         }
     }
+
+    /// An effect is only decoration: when it cannot be applied, the clean speech is played.
+    async fn with_requested_effect(&self, clean: PathBuf, request: &SynthRequest) -> PathBuf {
+        let (Some(effects), Some(effect), None) =
+            (&self.effects, request.effect, &request.asset_path)
+        else {
+            return clean;
+        };
+        match effects.apply(&clean, effect).await {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("[tts:router] {effect:?} effect failed; using clean speech: {error}");
+                clean
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -122,7 +147,7 @@ impl CommandSpeechSynthesizer for PerUserCommandSynthesizer {
         (std::path::PathBuf, vozen_store::OperationalProvider),
         (CommandSynthesisError, vozen_store::OperationalProvider),
     > {
-        match request.engine {
+        let (clean, provider) = match request.engine {
             SynthesisEngine::Default => self.default_synthesis(request).await,
             SynthesisEngine::Piper if Arc::ptr_eq(&self.default, &self.piper) => {
                 self.piper
@@ -145,7 +170,8 @@ impl CommandSpeechSynthesizer for PerUserCommandSynthesizer {
                 self.preferred_or_default(self.neural.as_ref(), request, SynthesisEngine::Neural)
                     .await
             }
-        }
+        }?;
+        Ok((self.with_requested_effect(clean, request).await, provider))
     }
 }
 
@@ -163,12 +189,14 @@ mod tests {
     };
 
     use super::*;
+    use vozen_core::SpeechEffect;
 
     #[derive(Default)]
     struct FakeSynthesizer {
         received: Mutex<Vec<SynthesisEngine>>,
         fails: AtomicBool,
         provider: Option<vozen_store::OperationalProvider>,
+        audio: Option<PathBuf>,
     }
 
     #[async_trait]
@@ -185,7 +213,7 @@ mod tests {
             if self.fails.load(Ordering::Relaxed) {
                 Err(CommandSynthesisError)
             } else {
-                Ok("audio.wav".into())
+                Ok(self.audio.clone().unwrap_or_else(|| "audio.wav".into()))
             }
         }
     }
@@ -202,6 +230,7 @@ mod tests {
             single_voice: None,
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         }
     }
 
@@ -251,6 +280,56 @@ mod tests {
         );
         assert_eq!(fallback.unwrap().1, Provider::Gtts);
         assert_eq!(direct.unwrap().1, Provider::Piper);
+    }
+
+    /// A router whose default provider returns `speech.wav`, with that file's Robot version
+    /// already in the cache and no ffmpeg to make another one.
+    fn router_with_cached_robot(cache: &std::path::Path) -> PerUserCommandSynthesizer {
+        std::fs::create_dir_all(cache).expect("cache");
+        let clean = cache.join("speech.wav");
+        std::fs::write(&clean, vozen_tts::silence_wav(10)).expect("clean speech");
+        std::fs::write(cache.join("speech_Robot.wav"), b"robot").expect("robot speech");
+        let default = Arc::new(FakeSynthesizer {
+            audio: Some(clean),
+            ..Default::default()
+        });
+        PerUserCommandSynthesizer::new(default.clone(), default, None, None, None)
+            .with_effects(VoiceEffects::new(cache.join("no-ffmpeg")))
+    }
+
+    #[tokio::test]
+    async fn effect_uses_its_own_cache_key() {
+        let cache = std::env::temp_dir().join(format!("vozen-router-{}", uuid::Uuid::new_v4()));
+        let router = router_with_cached_robot(&cache);
+        let mut spoken = request(SynthesisEngine::Default);
+        assert_eq!(
+            router.synthesize(&spoken).await.expect("clean speech"),
+            cache.join("speech.wav")
+        );
+        spoken.effect = Some(SpeechEffect::Robot);
+        assert_eq!(
+            router.synthesize(&spoken).await.expect("robot speech"),
+            cache.join("speech_Robot.wav")
+        );
+        spoken.asset_path = Some("curated-clip.wav".into());
+        assert_eq!(
+            router.synthesize(&spoken).await.expect("curated clip"),
+            cache.join("speech.wav")
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[tokio::test]
+    async fn effect_failure_falls_back_to_the_clean_wav() {
+        let cache = std::env::temp_dir().join(format!("vozen-router-{}", uuid::Uuid::new_v4()));
+        let router = router_with_cached_robot(&cache);
+        let mut spoken = request(SynthesisEngine::Default);
+        spoken.effect = Some(SpeechEffect::Echo);
+        assert_eq!(
+            router.synthesize(&spoken).await.expect("clean speech"),
+            cache.join("speech.wav")
+        );
+        let _ = std::fs::remove_dir_all(cache);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
   "crate": "songbird",
   "version": "0.6.0",
   "source": "https://crates.io/api/v1/crates/songbird/0.6.0/download",
-  "change": "Cargo.toml ringbuf 0.4 -> 0.5.3; source security corrections for event cancellation, unauthenticated RTP/RTCP admission bounded payload slicing and cancellation of queued speech when the voice destination changes; regressions included.",
+  "change": "Cargo.toml ringbuf 0.4 -> 0.5.3; source security corrections for event cancellation, unauthenticated RTP/RTCP admission bounded payload slicing, cancellation of queued speech when the voice destination changes, creation of the encryption session during a call and voice websockets closed without a status code; regressions included.",
   "originalFiles": {
     ".cargo_vcs_info.json": "f95f4696fe25a5144d38cec5c5cc27dc91d35ec799ad93bc5a7faed05adb5eec",
     "build.rs": "66e6fc51409659a193de07a83605acd7dd8b563247b87d08c936e80138552111",
@@ -188,6 +188,38 @@
       [
         "",
         "\n#[cfg(test)]\nmod security_tests {\n    use super::*;\n    use bytes::Bytes;\n    use std::num::NonZeroU8;\n\n    #[test]\n    fn malformed_decrypted_ranges_are_rejected_and_raw_pass_mode_is_preserved() {\n        for mode in [CryptoMode::Aes256Gcm, CryptoMode::XChaCha20Poly1305] {\n            for size in 0..mode.payload_suffix_len() {\n                for decrypted in [false, true] {\n                    let mut data = vec![0; 12 + size];\n                    data[0] = 0x80; data[1] = 120;\n                    let mut config = Config::default();\n                    config.playout_buffer_length = NonZeroU8::new(1).unwrap();\n                    config.decode_mode = if decrypted { DecodeMode::Decrypt } else { DecodeMode::Pass };\n                    let mut state = SsrcState::new(&RtpPacket::new(&data).unwrap(), mode, &config);\n                    state.store_packet(StoredPacket { packet: Bytes::from(data), decrypted }, &config);\n                    let result = state.get_voice_tick(&config);\n                    if decrypted {\n                        assert!(result.is_err());\n                    } else {\n                        let tick = result.unwrap().unwrap();\n                        assert!(tick.decoded_voice.is_none());\n                        let packet = tick.packet.unwrap();\n                        assert_eq!((packet.payload_offset, packet.payload_end_pad), (0, 0));\n                    }\n                }\n            }\n        }\n    }\n}\n"
+      ]
+    ],
+    "src/driver/tasks/ws.rs": [
+      [
+        "            let user_id = self.info.user_id.0.into();\n            let channel_id = self.info.channel_id.0.into();\n\n            let key_package =\n                if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {\n                    dave_session.reinit(dave_protocol_version, user_id, channel_id, None)?;\n                    dave_session.create_key_package()?\n                } else {\n                    let mut dave_session =\n                        davey::DaveSession::new(dave_protocol_version, user_id, channel_id, None)?;\n                    let key_package = dave_session.create_key_package()?;\n\n                    *self.dave_session.write().unwrap() = Some(dave_session);\n\n                    key_package\n                };\n",
+        "            let key_package = renew_dave_session(\n                &self.dave_session,\n                dave_protocol_version,\n                self.info.user_id.0.into(),\n                self.info.channel_id.0.into(),\n            )?;\n"
+      ],
+      [
+        "        self.dave_pending_transitions.remove(&transition_id);\n    }\n}\n\n#[instrument(skip(interconnect, aux))]\n",
+        "        self.dave_pending_transitions.remove(&transition_id);\n    }\n}\n\n/// Renews the DAVE session, or creates it when a call without one starts encrypting,\n/// and returns the key package to announce.\n///\n/// The lock is taken once: a guard in an `if let` lives until the end of its `else`,\n/// so taking it again there would block this task and then the mixer.\nfn renew_dave_session(\n    session: &RwLock<Option<davey::DaveSession>>,\n    protocol_version: NonZeroU16,\n    user_id: u64,\n    channel_id: u64,\n) -> Result<Vec<u8>, DaveReinitError> {\n    let mut guard = session.write().unwrap();\n\n    if let Some(dave_session) = guard.as_mut() {\n        dave_session.reinit(protocol_version, user_id, channel_id, None)?;\n        return Ok(dave_session.create_key_package()?);\n    }\n\n    let mut dave_session = davey::DaveSession::new(protocol_version, user_id, channel_id, None)?;\n    let key_package = dave_session.create_key_package()?;\n    *guard = Some(dave_session);\n\n    Ok(key_package)\n}\n\n#[instrument(skip(interconnect, aux))]\n"
+      ],
+      [
+        "",
+        "\n#[cfg(test)]\nmod security_tests {\n    use super::*;\n    use std::{sync::mpsc, thread};\n\n    #[test]\n    fn a_call_that_starts_encrypting_creates_its_session_without_blocking() {\n        let session = Arc::new(RwLock::new(None));\n        let version = NonZeroU16::new(davey::DAVE_PROTOCOL_VERSION).unwrap();\n        let (done, finished) = mpsc::channel();\n        let shared = session.clone();\n        thread::spawn(move || {\n            // The first round creates the session and the second one renews it.\n            for _ in 0..2 {\n                let key_package = renew_dave_session(&shared, version, 1, 2).unwrap();\n                done.send(key_package).unwrap();\n            }\n        });\n        for _ in 0..2 {\n            let key_package = finished\n                .recv_timeout(Duration::from_secs(2))\n                .expect(\"the session waited for its own lock\");\n            assert!(!key_package.is_empty());\n        }\n        assert!(session.read().unwrap().is_some());\n    }\n}\n"
+      ]
+    ],
+    "src/ws.rs": [
+      [
+        "            Ok(Some(Err(e))) => return Err(e.into()),\n            Ok(None) | Err(_) => None,\n        };\n",
+        "            Ok(Some(Err(e))) => return Err(e.into()),\n            // The stream has ended: only a timeout means that a message can still come.\n            Ok(None) => return Err(Error::WsClosed(None)),\n            Err(_) => None,\n        };\n"
+      ],
+      [
+        "        convert_ws_message(self.0.try_next().await?)\n",
+        "        match self.0.try_next().await? {\n            Some(message) => convert_ws_message(Some(message)),\n            None => Err(Error::WsClosed(None)),\n        }\n"
+      ],
+      [
+        "        Some(Message::Close(Some(frame))) => {\n            return Err(Error::WsClosed(Some(frame)));\n        },\n",
+        "        Some(Message::Close(Some(frame))) => {\n            return Err(Error::WsClosed(Some(frame)));\n        },\n        Some(Message::Close(None)) => return Err(Error::WsClosed(None)),\n"
+      ],
+      [
+        "",
+        "\n#[cfg(all(test, feature = \"tungstenite\"))]\nmod security_tests {\n    use super::*;\n    use tokio::net::TcpListener;\n\n    #[test]\n    fn a_close_without_a_code_is_an_error_and_a_ping_is_not() {\n        assert!(matches!(\n            convert_ws_message(Some(Message::Close(None))),\n            Err(Error::WsClosed(None))\n        ));\n        assert!(matches!(\n            convert_ws_message(Some(Message::Ping(Bytes::new()))),\n            Ok(None)\n        ));\n    }\n\n    #[tokio::test]\n    async fn a_closed_socket_is_never_reported_as_no_message_yet() {\n        let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n        let address = listener.local_addr().unwrap();\n        let server = tokio::spawn(async move {\n            let (socket, _) = listener.accept().await.unwrap();\n            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();\n            socket.close(None).await.unwrap();\n            while let Some(Ok(_)) = socket.next().await {}\n        });\n        let url = Url::parse(&format!(\"ws://{address}\")).unwrap();\n        let mut client = WsStream::connect(url).await.unwrap();\n\n        timeout(Duration::from_secs(5), async {\n            // First the close itself, then the end of the stream.\n            for _ in 0..2 {\n                assert!(matches!(\n                    client.recv_event_no_timeout().await,\n                    Err(Error::WsClosed(None))\n                ));\n            }\n            assert!(matches!(\n                client.recv_event().await,\n                Err(Error::WsClosed(None))\n            ));\n        })\n        .await\n        .expect(\"a closed socket must answer at once\");\n        server.await.unwrap();\n    }\n}\n"
       ]
     ]
   }

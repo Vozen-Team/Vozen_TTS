@@ -16,6 +16,7 @@ mod autocomplete_sink;
 mod automatic_translation_sink;
 mod birthday_sink;
 mod bot_stats_sink;
+mod command_usage_recorder;
 mod config_blockword_sink;
 mod config_channel_sink;
 mod config_default_voice_sink;
@@ -79,6 +80,7 @@ mod translation_provider;
 mod translation_text_sink;
 mod ui;
 mod uptime_sink;
+mod voice_order;
 mod voice_preference_sink;
 mod vote_sink;
 
@@ -114,10 +116,11 @@ use vozen_api::{
 use vozen_contracts::DiscordCommandCatalog;
 use vozen_core::SynthesisEngine;
 use vozen_discord::{
-    CommandRegistrationConfig, CompositeGatewayEventSink, CoreVoiceSettings,
-    DiscordDashboardOptionsProvider, DiscordHttpCommandRegistrationClient, DiscordRuntimeConfig,
-    DiscordRuntimeError, GatewayEventSink, GatewayState, locale_display_options, register_commands,
-    run_discord_gateway_with_state_and_sink, voice_display_options, write_planned_rejoin_marker,
+    CommandRegistrationClient, CommandRegistrationConfig, CompositeGatewayEventSink,
+    CoreVoiceSettings, DiscordDashboardOptionsProvider, DiscordHttpCommandRegistrationClient,
+    DiscordRuntimeConfig, DiscordRuntimeError, GatewayEventSink, GatewayState,
+    locale_display_options, register_commands, run_discord_gateway_with_state_and_sink,
+    voice_display_options, write_planned_rejoin_marker,
 };
 use vozen_store::{
     DEPARTURE_GRACE_MS, ProviderHealth as StoreProviderHealth, RuntimeBatchBuffer, SqliteStore,
@@ -149,9 +152,9 @@ const GTTS_SYNTHETIC_LOCALES: &[&str] = &[
     "fr_FR", "gl_ES", "gu_IN", "ha_NG", "he_IL", "hi_IN", "hr_HR", "hu_HU", "id_ID", "is_IS",
     "it_IT", "ja_JP", "jv_ID", "ka_GE", "kk_KZ", "km_KH", "kn_IN", "ko_KR", "la_VA", "lb_LU",
     "lt_LT", "lv_LV", "ml_IN", "mr_IN", "ms_MY", "my_MM", "ne_NP", "nl_BE", "nl_NL", "no_NO",
-    "pa_IN", "pl_PL", "pt_BR", "pt_PT", "ro_RO", "ru_RU", "si_LK", "sk_SK", "sl_SI", "sq_AL",
-    "sr_RS", "su_ID", "sv_SE", "sw_CD", "ta_IN", "te_IN", "th_TH", "tl_PH", "tr_TR", "uk_UA",
-    "ur_PK", "vi_VN", "yue_HK", "zh_CN",
+    "pa_IN", "pl_PL", "pt_BR", "ro_RO", "ru_RU", "si_LK", "sk_SK", "sl_SI", "sq_AL", "sr_RS",
+    "su_ID", "sv_SE", "sw_CD", "ta_IN", "te_IN", "th_TH", "tl_PH", "tr_TR", "uk_UA", "ur_PK",
+    "vi_VN", "yue_HK", "zh_CN",
 ];
 
 struct RuntimeConfig {
@@ -413,6 +416,7 @@ struct TtsFileRuntimeOptions {
     piper_path: PathBuf,
     models_dir: PathBuf,
     cache_dir: PathBuf,
+    ffmpeg: PathBuf,
     piper_concurrency: usize,
     settings: CoreVoiceSettings,
 }
@@ -423,6 +427,7 @@ struct TtsFileRuntimeOptions {
 struct VoicePreferenceRuntimeOptions {
     available_models: Vec<String>,
     default_speed: f64,
+    kokoro_languages: Option<Vec<String>>,
 }
 
 /// `/config default-voice` shares the discovered Piper catalogue but has an independent canary
@@ -865,6 +870,9 @@ fn tts_file_from_environment() -> Result<Option<TtsFileRuntimeOptions>, RuntimeE
         cache_dir: nonempty_env("RUST_TTS_FILE_CACHE_DIR")
             .unwrap_or_else(|| "./audio-cache/rust-file".to_owned())
             .into(),
+        ffmpeg: nonempty_env("FFMPEG_PATH")
+            .unwrap_or_else(|| "ffmpeg".to_owned())
+            .into(),
         piper_concurrency,
         settings: CoreVoiceSettings {
             available_models: Vec::new(),
@@ -943,8 +951,9 @@ fn voice_preferences_from_environment()
     let models_dir = nonempty_env("MODELS_DIR").unwrap_or_else(|| "./models".to_owned());
     let default_speed = positive_number_from_environment("DEFAULT_SPEED", 1.0, false)?;
     Ok(Some(VoicePreferenceRuntimeOptions {
-        available_models: discover_piper_models(std::path::Path::new(&models_dir))?,
+        available_models: selectable_voice_models(std::path::Path::new(&models_dir))?,
         default_speed,
+        kokoro_languages: kokoro_languages_from_environment(),
     }))
 }
 
@@ -959,7 +968,7 @@ fn config_default_voice_from_environment()
     }
     let models_dir = nonempty_env("MODELS_DIR").unwrap_or_else(|| "./models".to_owned());
     Ok(Some(ConfigDefaultVoiceRuntimeOptions {
-        available_models: discover_piper_models(std::path::Path::new(&models_dir))?,
+        available_models: selectable_voice_models(std::path::Path::new(&models_dir))?,
     }))
 }
 
@@ -979,7 +988,7 @@ fn autocomplete_from_environment(
         core_voice.is_some() || voice_preferences.is_some() || config_default_voice.is_some();
     let available_models = if needs_models {
         let models_dir = nonempty_env("MODELS_DIR").unwrap_or_else(|| "./models".to_owned());
-        discover_piper_models(std::path::Path::new(&models_dir))?
+        selectable_voice_models(std::path::Path::new(&models_dir))?
     } else {
         Vec::new()
     };
@@ -989,7 +998,11 @@ fn autocomplete_from_environment(
         game_play: core_voice.is_some_and(|options| options.game_play_enabled),
         transcription_live,
         voice_preferences: voice_preferences.is_some(),
+        kokoro_languages: kokoro_languages_from_environment(),
         config_default_voice: config_default_voice.is_some(),
+        config_blockword: config_blockword_enabled(
+            env::var("RUST_CONFIG_BLOCKWORD_ENABLED").ok().as_deref(),
+        ),
         config_language,
         translation_preferences,
         pronunciation,
@@ -1058,7 +1071,10 @@ fn full_owner_commands_ready(
     !full_mode || !enabled || options.is_some()
 }
 
-async fn register_rust_commands_if_enabled(config: &RuntimeConfig) -> Result<(), RuntimeError> {
+const COMMAND_REGISTRATION_RETRY: Duration = Duration::from_secs(10);
+const COMMAND_REGISTRATION_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+
+fn register_rust_commands_if_enabled(config: &RuntimeConfig) -> Result<(), RuntimeError> {
     if !register_commands_enabled(env::var("RUST_REGISTER_COMMANDS_ENABLED").ok().as_deref()) {
         return Ok(());
     }
@@ -1078,18 +1094,45 @@ async fn register_rust_commands_if_enabled(config: &RuntimeConfig) -> Result<(),
         });
     let client = DiscordHttpCommandRegistrationClient::new(config.discord_token.clone())
         .map_err(|_| RuntimeError::CommandRegistration)?;
-    register_commands(
-        &client,
-        &CommandRegistrationConfig {
+    spawn_command_registration(
+        client,
+        CommandRegistrationConfig {
             application_id,
             public_guild_id,
             state_path: Some(state_path),
             owner_guild_id,
         },
-    )
-    .await
-    .map_err(|_| RuntimeError::CommandRegistration)?;
+        COMMAND_REGISTRATION_RETRY,
+    )?;
     Ok(())
+}
+
+/// Discord may be down, or the bot may have lost its owner guild, so a refused request is retried
+/// in the background: the bot can answer with the commands Discord already has. Only a wrong
+/// configuration stops the start.
+fn spawn_command_registration<C: CommandRegistrationClient + 'static>(
+    client: C,
+    config: CommandRegistrationConfig,
+    mut delay: Duration,
+) -> Result<tokio::task::JoinHandle<()>, RuntimeError> {
+    config
+        .validate()
+        .map_err(|_| RuntimeError::CommandRegistration)?;
+    Ok(tokio::spawn(async move {
+        let mut failed = false;
+        while let Err(error) = register_commands(&client, &config).await {
+            failed = true;
+            eprintln!(
+                "[commands] slash commands may be out of date: {error}; trying again in {}s",
+                delay.as_secs()
+            );
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2).min(COMMAND_REGISTRATION_RETRY_MAX);
+        }
+        if failed {
+            eprintln!("[commands] slash commands registered after a retry");
+        }
+    }))
 }
 
 fn register_commands_enabled(raw: Option<&str>) -> bool {
@@ -1442,8 +1485,18 @@ fn tts_file_event_sink(
     )))
 }
 
-fn transcription_event_sink(
+/// One for live sessions and voice messages alike: each transcriber loads its own Whisper model.
+fn shared_transcriber(
     options: Option<TranscriptionRuntimeOptions>,
+) -> Result<Option<Arc<transcription_adapter::AttachmentTranscriber>>, RuntimeError> {
+    options
+        .map(|options| transcription_adapter::AttachmentTranscriber::new(options).map(Arc::new))
+        .transpose()
+        .map_err(|_| RuntimeError::TranscriptionGateway)
+}
+
+fn transcription_event_sink(
+    transcriber: Option<Arc<transcription_adapter::AttachmentTranscriber>>,
     store: Arc<Mutex<SqliteStore>>,
 ) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
     // Live `/transcribe` reuses the adapter configuration, but must not accidentally promote the
@@ -1451,11 +1504,9 @@ fn transcription_event_sink(
     if !transcription_enabled(env::var("RUST_TRANSCRIBE_MESSAGE_ENABLED").ok().as_deref()) {
         return Ok(None);
     }
-    let Some(options) = options else {
+    let Some(transcriber) = transcriber else {
         return Ok(None);
     };
-    let transcriber = transcription_adapter::AttachmentTranscriber::new(options)
-        .map_err(|_| RuntimeError::TranscriptionGateway)?;
     Ok(Some(Arc::new(
         transcription_sink::TranscriptionGatewaySink::new(store, transcriber),
     )))
@@ -1481,30 +1532,49 @@ fn transcription_control_event_sink(
 #[cfg(feature = "voice-driver")]
 fn transcription_live_event_sink(
     enabled: bool,
-    options: Option<TranscriptionRuntimeOptions>,
+    transcriber: Option<Arc<transcription_adapter::AttachmentTranscriber>>,
     store: Arc<Mutex<SqliteStore>>,
     gateway_state: GatewayState,
     consent_registry: SttConsentRegistry,
     voice_sink: Option<Arc<core_voice_sink::CoreVoiceGatewaySink>>,
-) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
+) -> Result<Option<Arc<live_transcription_sink::LiveTranscriptionGatewaySink>>, RuntimeError> {
     if !enabled {
         return Ok(None);
     }
-    let options = options.ok_or(RuntimeError::TranscriptionGateway)?;
-    let max_concurrency = options.max_concurrency.max(1);
-    let transcriber = transcription_adapter::AttachmentTranscriber::new(options)
-        .map_err(|_| RuntimeError::TranscriptionGateway)?;
+    let transcriber = transcriber.ok_or(RuntimeError::TranscriptionGateway)?;
+    let max_sessions = positive_number_from_environment(
+        "STT_MAX_SESSIONS",
+        live_transcription_sink::DEFAULT_MAX_SESSIONS as f64,
+        true,
+    )? as usize;
     Ok(Some(Arc::new(
         live_transcription_sink::LiveTranscriptionGatewaySink::new(
             store,
             gateway_state,
             transcriber,
-            max_concurrency,
+            max_sessions,
             consent_registry,
         )
         .map_err(|_| RuntimeError::TranscriptionGateway)?
         .with_voice_sink(voice_sink),
     )))
+}
+
+/// Discord would otherwise go on announcing sessions that end with this process.
+#[cfg(feature = "voice-driver")]
+async fn stop_live_transcriptions(
+    sink: Option<&live_transcription_sink::LiveTranscriptionGatewaySink>,
+    gateway_state: &GatewayState,
+) {
+    let (Some(sink), Some(http)) = (sink, gateway_state.discord_http()) else {
+        return;
+    };
+    if tokio::time::timeout(TRANSCRIPTION_SHUTDOWN_TIMEOUT, sink.stop_all(&http))
+        .await
+        .is_err()
+    {
+        eprintln!("[transcribe] some announcements could not be switched off before the shutdown");
+    }
 }
 
 fn owner_command_event_sink(
@@ -1565,6 +1635,7 @@ fn voice_preference_event_sink(
             vozen_discord::VoicePreferenceSettings {
                 available_models: options.available_models,
                 default_speed: options.default_speed,
+                kokoro_languages: options.kokoro_languages,
             },
         )
         .map_err(|_| RuntimeError::VoicePreferenceGateway)?,
@@ -1816,12 +1887,14 @@ fn top_speakers_event_sink(
 fn privacy_event_sink(
     enabled: bool,
     store: Arc<Mutex<SqliteStore>>,
+    consent_registry: SttConsentRegistry,
 ) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
     if !enabled {
         return Ok(None);
     }
     Ok(Some(Arc::new(
-        privacy_sink::PrivacyGatewaySink::new(store).map_err(|_| RuntimeError::PrivacyGateway)?,
+        privacy_sink::PrivacyGatewaySink::new(store, consent_registry)
+            .map_err(|_| RuntimeError::PrivacyGateway)?,
     )))
 }
 
@@ -1910,6 +1983,7 @@ fn premium_event_sink(
     payments_enabled: bool,
     client_id: Option<String>,
     redemption_secret: Option<String>,
+    gateway_state: GatewayState,
 ) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
     if !enabled {
         return Ok(None);
@@ -1926,7 +2000,10 @@ fn premium_event_sink(
             guild_sku_id,
             user_sku_id,
         )
-        .map_err(|_| RuntimeError::PremiumGateway)?,
+        .map_err(|_| RuntimeError::PremiumGateway)?
+        .with_guild_names(Arc::new(move |guild_id: &str| {
+            gateway_state.guild_name(guild_id)
+        })),
     )))
 }
 
@@ -1946,16 +2023,18 @@ fn automatic_translation_event_sink(
     options: Option<AutomaticTranslationRuntimeOptions>,
     store: Arc<Mutex<SqliteStore>>,
     gateway_state: GatewayState,
-) -> Option<Arc<dyn GatewayEventSink>> {
-    options.map(|options| {
-        Arc::new(
-            automatic_translation_sink::AutomaticTranslationGatewaySink::new(
-                store,
-                gateway_state,
-                options.provider,
-            ),
-        ) as Arc<dyn GatewayEventSink>
-    })
+) -> Result<Option<Arc<dyn GatewayEventSink>>, RuntimeError> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(
+        automatic_translation_sink::AutomaticTranslationGatewaySink::new(
+            store,
+            gateway_state,
+            options.provider,
+        )
+        .map_err(|_| RuntimeError::TranslationGateway)?,
+    )))
 }
 
 #[cfg(not(feature = "voice-driver"))]
@@ -1974,6 +2053,14 @@ fn core_voice_event_sink(
     Ok(None)
 }
 
+/// Installed Piper models that are never offered. The Portuguese one does not speak well enough. The
+/// Chinese one needs a phonemizer that the image does not have.
+const UNUSABLE_PIPER_MODELS: &[&str] = &["pt_PT-tugao-medium", "zh_CN-chaowen-medium"];
+
+/// Saved choices of the unusable Chinese model were moved to this voice, so it has to exist
+/// wherever Google is the default route, even beside another Chinese model.
+const CHINESE_GOOGLE_MODEL: &str = "zh_CN-google-medium";
+
 fn discover_piper_models(models_dir: &std::path::Path) -> Result<Vec<String>, RuntimeError> {
     let entries = fs::read_dir(models_dir).map_err(|_| RuntimeError::ModelsUnavailable)?;
     let mut models = entries
@@ -1991,8 +2078,14 @@ fn discover_piper_models(models_dir: &std::path::Path) -> Result<Vec<String>, Ru
             })
             .flatten()
         })
-        // Node intentionally excludes this legacy Piper model from selection/detection.
-        .filter(|model| model != "pt_PT-tugao-medium")
+        .filter(|model| !UNUSABLE_PIPER_MODELS.contains(&model.as_str()))
+        .filter(|model| {
+            let configured = models_dir.join(format!("{model}.onnx.json")).is_file();
+            if !configured {
+                eprintln!("[tts:piper] {model} has no .onnx.json file and is not offered");
+            }
+            configured
+        })
         .collect::<Vec<_>>();
     models.sort_unstable();
     models.dedup();
@@ -2000,6 +2093,27 @@ fn discover_piper_models(models_dir: &std::path::Path) -> Result<Vec<String>, Ru
         return Err(RuntimeError::ModelsUnavailable);
     }
     Ok(models)
+}
+
+/// The voices that menus offer: every language that speech can read, installed or through Google.
+fn selectable_voice_models(models_dir: &Path) -> Result<Vec<String>, RuntimeError> {
+    let default_engine = core_voice_default_engine(env::var("TTS_ENGINE").ok().as_deref()).ok();
+    Ok(menu_voice_models(
+        discover_piper_models(models_dir)?,
+        default_engine,
+    ))
+}
+
+fn menu_voice_models(
+    piper_models: Vec<String>,
+    default_engine: Option<SynthesisEngine>,
+) -> Vec<String> {
+    let Some(default_engine) = default_engine else {
+        return piper_models;
+    };
+    let mut models = available_models_for_default_provider(piper_models, default_engine);
+    models.retain(|model| !model.contains("-google-") || vozen_tts::gtts_supports(model));
+    models
 }
 
 #[allow(dead_code)]
@@ -2018,6 +2132,7 @@ fn available_models_for_default_provider(
             piper_models.push(format!("{locale}-google-medium"));
         }
     }
+    piper_models.push(CHINESE_GOOGLE_MODEL.to_owned());
     piper_models.sort_unstable();
     piper_models.dedup();
     piper_models
@@ -2031,15 +2146,17 @@ fn validate_piper_runtime(
     if !piper_executable_available(piper_path) {
         return Err(RuntimeError::PiperExecutableUnavailable);
     }
+    // Checked first: a model without its configuration is missing from the list below.
+    if models_dir.join(format!("{default_voice}.onnx")).is_file()
+        && !models_dir
+            .join(format!("{default_voice}.onnx.json"))
+            .is_file()
+    {
+        return Err(RuntimeError::DefaultVoiceConfigUnavailable);
+    }
     let models = discover_piper_models(models_dir)?;
     if !models.iter().any(|model| model == default_voice) {
         return Err(RuntimeError::DefaultVoiceUnavailable);
-    }
-    if !models_dir
-        .join(format!("{default_voice}.onnx.json"))
-        .is_file()
-    {
-        return Err(RuntimeError::DefaultVoiceConfigUnavailable);
     }
     Ok(models)
 }
@@ -2220,6 +2337,11 @@ fn premium_http_from_environment() -> Result<Option<PremiumHttpConfig>, RuntimeE
             premium_yearly: stripe_prices[3].1.clone().unwrap_or_default(),
             max_monthly: stripe_prices[4].1.clone().unwrap_or_default(),
             max_yearly: stripe_prices[5].1.clone().unwrap_or_default(),
+            retired: vozen_api::stripe_api::RetiredPriceIds {
+                plus: price_id_list(nonempty_env("STRIPE_PRICE_PLUS_RETIRED")),
+                premium: price_id_list(nonempty_env("STRIPE_PRICE_PREMIUM_RETIRED")),
+                max: price_id_list(nonempty_env("STRIPE_PRICE_MAX_RETIRED")),
+            },
         });
     Ok(Some(PremiumHttpConfig {
         browser_api_enabled,
@@ -2233,6 +2355,15 @@ fn premium_http_from_environment() -> Result<Option<PremiumHttpConfig>, RuntimeE
             .flatten(),
         stripe_prices,
     }))
+}
+
+fn price_id_list(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn premium_http_enabled(raw: Option<&str>) -> bool {
@@ -2253,7 +2384,7 @@ fn premium_page_url() -> String {
 
 fn premium_page_url_for(origin: Option<&str>) -> String {
     format!(
-        "{}/#premium",
+        "{}/premium#plans",
         origin.unwrap_or("https://vozen.org").trim_end_matches('/')
     )
 }
@@ -2583,7 +2714,7 @@ async fn run() -> Result<(), RuntimeError> {
             .map_err(|_| RuntimeError::StoreLock)?
             .initialize_vote_redemption_ledger(redemption_secret)?;
     }
-    register_rust_commands_if_enabled(&config).await?;
+    register_rust_commands_if_enabled(&config)?;
     // Retention is best effort: a one-off SQLite lock must not take down Discord, and the next
     // daily pass retries. The pseudonymous 30-day vote ledger is purged by its own retention job.
     spawn_vote_retention(store.clone());
@@ -2675,6 +2806,8 @@ async fn run() -> Result<(), RuntimeError> {
     #[cfg(feature = "voice-driver")]
     let live_transcription_voice = voice_sink.clone();
     if let Some(sink) = voice_sink {
+        #[cfg(feature = "voice-driver")]
+        spawn_empty_call_check(sink.clone());
         event_sinks.push(sink);
     }
     if let Some(sink) = autocomplete_event_sink(config.autocomplete, store.clone())? {
@@ -2683,18 +2816,21 @@ async fn run() -> Result<(), RuntimeError> {
     if let Some(sink) = tts_file_event_sink(config.tts_file, store.clone())? {
         event_sinks.push(sink);
     }
+    let transcriber = shared_transcriber(config.transcription)?;
     #[cfg(feature = "voice-driver")]
-    if let Some(sink) = transcription_live_event_sink(
+    let live_transcription = transcription_live_event_sink(
         config.transcription_live,
-        config.transcription.clone(),
+        transcriber.clone(),
         store.clone(),
         gateway_state.clone(),
         consent_registry.clone(),
         live_transcription_voice,
-    )? {
+    )?;
+    #[cfg(feature = "voice-driver")]
+    if let Some(sink) = live_transcription.clone() {
         event_sinks.push(sink);
     }
-    if let Some(sink) = transcription_event_sink(config.transcription, store.clone())? {
+    if let Some(sink) = transcription_event_sink(transcriber, store.clone())? {
         event_sinks.push(sink);
     }
     if let Some(sink) = transcription_control_event_sink(
@@ -2805,13 +2941,14 @@ async fn run() -> Result<(), RuntimeError> {
         payments_enabled_from_environment(),
         config.vote_client_id.clone(),
         config.vote_redemption_secret.clone(),
+        gateway_state.clone(),
     )? {
         event_sinks.push(sink);
     }
     if let Some(sink) = redeem_event_sink(config.redeem, store.clone())? {
         event_sinks.push(sink);
     }
-    if let Some(sink) = privacy_event_sink(config.privacy, store.clone())? {
+    if let Some(sink) = privacy_event_sink(config.privacy, store.clone(), consent_registry)? {
         event_sinks.push(sink);
     }
     if let Some(sink) = game_list_event_sink(config.game_list, store.clone())? {
@@ -2824,16 +2961,15 @@ async fn run() -> Result<(), RuntimeError> {
         config.automatic_translation,
         store.clone(),
         gateway_state.clone(),
-    ) {
+    )? {
         event_sinks.push(sink);
     }
-    let event_sink = match event_sinks.len() {
-        0 => None,
-        1 => event_sinks.into_iter().next(),
-        _ => {
-            Some(Arc::new(CompositeGatewayEventSink::new(event_sinks)) as Arc<dyn GatewayEventSink>)
-        }
-    };
+    // A single feature goes through the composite too, because that is where commands are counted.
+    let recorder = command_usage_recorder::CommandUsageRecorder::new(store.clone());
+    let event_sink = (!event_sinks.is_empty()).then(|| {
+        let composite = CompositeGatewayEventSink::new(event_sinks);
+        Arc::new(composite.with_command_observer(Arc::new(recorder))) as Arc<dyn GatewayEventSink>
+    });
     // Accounts blocked after an under-13 report never reach any feature.
     let event_sink = event_sink.map(|inner| {
         Arc::new(processing_block_filter::ProcessingBlockGatewayFilter::new(
@@ -2862,6 +2998,8 @@ async fn run() -> Result<(), RuntimeError> {
                 result = gateway => return result.map_err(RuntimeError::from),
                 _ = wait_for_clean_shutdown_signal() => {
                     write_current_rejoin_marker(&gateway_state, planned_rejoin_marker.as_deref());
+                    #[cfg(feature = "voice-driver")]
+                    stop_live_transcriptions(live_transcription.as_deref(), &gateway_state).await;
                     return Ok(());
                 }
             }
@@ -2895,6 +3033,8 @@ async fn run() -> Result<(), RuntimeError> {
             result = axum::serve(listener, app) => result.map_err(RuntimeError::from),
             _ = wait_for_clean_shutdown_signal() => {
                 write_current_rejoin_marker(&gateway_state, planned_rejoin_marker.as_deref());
+                #[cfg(feature = "voice-driver")]
+                stop_live_transcriptions(live_transcription.as_deref(), &gateway_state).await;
                 Ok(())
             }
         }
@@ -3109,7 +3249,7 @@ fn build_http_router(
     let now = Arc::new(system_now_ms);
     let dashboard = dashboard
         .map(|dashboard| {
-            let models = discover_piper_models(&dashboard.models_dir)?;
+            let models = selectable_voice_models(&dashboard.models_dir)?;
             let authorization_state = gateway_state.clone();
             let dashboard_client_ids = if config.dashboard_client_ids.is_empty() {
                 config.client_id.clone().into_iter().collect()
@@ -3211,6 +3351,7 @@ fn build_http_router(
                         )
                     }
                 })),
+                commands: vozen_discord::registered_commands().to_vec(),
             });
             Ok::<AdminRouterConfig, RuntimeError>(AdminRouterConfig {
                 origin: admin.panel_origin,
@@ -3276,6 +3417,9 @@ fn build_http_router(
                 purchases_enabled: premium_http_enabled(
                     env::var("RUST_NEW_PAYMENTS_ENABLED").ok().as_deref(),
                 ),
+                start_consent_required: premium_http_enabled(
+                    env::var("STRIPE_START_CONSENT_REQUIRED").ok().as_deref(),
+                ),
                 secret_key,
                 publishable_key,
                 webhook_secret,
@@ -3324,6 +3468,8 @@ fn build_http_router(
 /// Upper bound for one HTTP request, including reading its body inside extractors. The router has
 /// no streaming or long-poll routes, and outbound OAuth/Discord calls use shorter client timeouts.
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "voice-driver")]
+const TRANSCRIPTION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Answers `408 Request Timeout` and drops the handler future when a request exceeds `timeout`, so
 /// slow clients and stuck handlers cannot hold connections and tasks open indefinitely.
@@ -3536,7 +3682,27 @@ fn spawn_vote_retention(store: Arc<Mutex<SqliteStore>>) {
                 if let Err(error) = store.purge_finished_giveaway_participants(now) {
                     eprintln!("[retention] giveaway participant purge failed: {error}");
                 }
+                // Daily transcription and translation counters: only what the limits still read.
+                let today = vozen_store::utc_day_key_from_unix_millis(now);
+                if let Err(error) = store.purge_old_usage_counters(&today) {
+                    eprintln!("[retention] usage counter purge failed: {error}");
+                }
+                // Server rows of the command counter after 30 days, its totals after 400.
+                if let Err(error) = store.purge_old_command_usage(now) {
+                    eprintln!("[retention] command usage purge failed: {error}");
+                }
             }
+        }
+    });
+}
+
+#[cfg(feature = "voice-driver")]
+fn spawn_empty_call_check(sink: Arc<core_voice_sink::CoreVoiceGatewaySink>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
+        loop {
+            interval.tick().await;
+            sink.leave_empty_calls().await;
         }
     });
 }
@@ -3566,8 +3732,10 @@ fn spawn_guild_retention(store: Arc<Mutex<SqliteStore>>) {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
         loop {
             interval.tick().await;
-            if let Ok(store) = store.lock() {
-                let _ = store.purge_departed_guilds(system_now_ms(), DEPARTURE_GRACE_MS);
+            if let Ok(store) = store.lock()
+                && let Err(error) = store.purge_departed_guilds(system_now_ms(), DEPARTURE_GRACE_MS)
+            {
+                eprintln!("[guild-retention] departed server purge incomplete: {error}");
             }
         }
     });
@@ -3586,7 +3754,14 @@ fn spawn_admin_metric_history(
             let supabase = supabase_metrics
                 .as_ref()
                 .and_then(|cache| cache.read().ok().and_then(|value| value.clone()));
-            admin_metrics::record_daily_history(&database_path, supabase);
+            let database_path = database_path.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                admin_metrics::record_daily_history(&database_path, supabase);
+            })
+            .await
+            {
+                eprintln!("[admin] storage history failed: {error}");
+            }
         }
     });
 }
@@ -4141,6 +4316,54 @@ mod tests {
     }
 
     #[test]
+    fn known_broken_models_are_not_offered() {
+        let models = env::temp_dir().join(format!("vozen-broken-models-{}", std::process::id()));
+        fs::create_dir_all(&models).expect("models directory");
+        for model in [
+            "en_US-amy-medium",
+            "pt_PT-tugao-medium",
+            "zh_CN-chaowen-medium",
+        ] {
+            fs::write(models.join(format!("{model}.onnx")), b"model").expect("model");
+            fs::write(models.join(format!("{model}.onnx.json")), b"{}").expect("model config");
+        }
+        fs::write(models.join("fr_FR-siwis-medium.onnx"), b"model").expect("model alone");
+
+        assert_eq!(
+            discover_piper_models(&models).expect("usable models"),
+            ["en_US-amy-medium"]
+        );
+        fs::remove_dir_all(models).expect("cleanup");
+    }
+
+    #[test]
+    fn chinese_stays_available_through_google_without_its_piper_model() {
+        let installed = || vec!["en_US-amy-medium".to_owned()];
+        assert_eq!(
+            menu_voice_models(installed(), Some(SynthesisEngine::Default))
+                .iter()
+                .filter(|model| model.starts_with("zh_CN-"))
+                .collect::<Vec<_>>(),
+            ["zh_CN-google-medium"]
+        );
+        assert_eq!(
+            menu_voice_models(installed(), Some(SynthesisEngine::Piper)),
+            installed()
+        );
+        let beside_another_model = available_models_for_default_provider(
+            vec!["zh_CN-huayan-medium".to_owned()],
+            SynthesisEngine::Default,
+        );
+        assert_eq!(
+            beside_another_model
+                .iter()
+                .filter(|model| model.starts_with("zh_CN-"))
+                .collect::<Vec<_>>(),
+            ["zh_CN-google-medium", "zh_CN-huayan-medium"]
+        );
+    }
+
+    #[test]
     fn google_default_restores_the_legacy_synthetic_voice_catalogue_for_games() {
         use vozen_discord::{GameDriverAction, GameDriverFactory, GuessLanguageDriverAction};
 
@@ -4157,7 +4380,8 @@ mod tests {
         for code in "af am bg bn bs et eu gl gu ha he hi hr id jv km kn ko la lt ml mr ms my pa si sq su ta te th tl ur yue".split_whitespace() {
             assert!(locales.contains(code), "{code}");
         }
-        assert!(models.iter().any(|model| model == "pt_PT-google-medium"));
+        assert!(models.iter().any(|model| model == "pt_BR-google-medium"));
+        assert!(!models.iter().any(|model| model.starts_with("pt_PT-")));
         assert!(models.iter().any(|model| model == "de_DE-google-medium"));
         assert_eq!(
             models
@@ -4184,6 +4408,27 @@ mod tests {
                 })
             ] if intro.parameters.get("rounds").map(String::as_str) == Some("5")
         ));
+    }
+
+    #[test]
+    fn menus_offer_every_language_that_can_be_read() {
+        let installed = ["en_US-amy-medium", "fa_IR-amir-medium"].map(str::to_owned);
+        let menu = menu_voice_models(installed.to_vec(), Some(SynthesisEngine::Default));
+        for model in installed {
+            assert!(menu.contains(&model), "{model}");
+        }
+        for model in ["ja_JP-google-medium", "ko_KR-google-medium"] {
+            assert!(menu.iter().any(|offered| offered == model), "{model}");
+        }
+        // Google has no voice for this one, so it is offered only where Piper has a model for it.
+        assert!(!menu.iter().any(|model| model.starts_with("ka_GE-")));
+        assert_eq!(
+            menu.iter()
+                .filter(|model| model.starts_with("en_US-") || model.starts_with("fa_IR-"))
+                .count(),
+            2
+        );
+        assert_eq!(menu_voice_models(menu.clone(), None), menu);
     }
 
     #[test]
@@ -4513,6 +4758,68 @@ mod tests {
         assert!(!register_commands_enabled(None));
     }
 
+    #[tokio::test]
+    async fn command_registration_failure_does_not_abort_startup() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use vozen_discord::CommandRegistrationError;
+
+        /// Discord refuses the first request with a 503 and the second one with a 403.
+        #[derive(Clone, Default)]
+        struct RecoveringDiscord(Arc<AtomicU16>);
+
+        #[async_trait::async_trait]
+        impl CommandRegistrationClient for RecoveringDiscord {
+            async fn replace_global(
+                &self,
+                _application_id: &str,
+                _commands: Vec<serde_json::Value>,
+            ) -> Result<(), CommandRegistrationError> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(CommandRegistrationError::Rejected(503)),
+                    1 => Err(CommandRegistrationError::Rejected(403)),
+                    _ => Ok(()),
+                }
+            }
+
+            async fn replace_guild(
+                &self,
+                _application_id: &str,
+                _guild_id: &str,
+                _commands: Vec<serde_json::Value>,
+            ) -> Result<(), CommandRegistrationError> {
+                Ok(())
+            }
+        }
+
+        let config = CommandRegistrationConfig {
+            application_id: "100000000000000004".to_owned(),
+            public_guild_id: None,
+            state_path: None,
+            owner_guild_id: None,
+        };
+        let discord = RecoveringDiscord::default();
+        let registration =
+            spawn_command_registration(discord.clone(), config.clone(), Duration::from_millis(1))
+                .expect("a refused registration must not stop the start");
+        tokio::time::timeout(Duration::from_secs(5), registration)
+            .await
+            .expect("the retries end with the first success")
+            .expect("registration task");
+        assert_eq!(discord.0.load(Ordering::SeqCst), 3);
+
+        assert!(matches!(
+            spawn_command_registration(
+                discord,
+                CommandRegistrationConfig {
+                    application_id: "not-an-id".to_owned(),
+                    ..config
+                },
+                Duration::from_millis(1),
+            ),
+            Err(RuntimeError::CommandRegistration)
+        ));
+    }
+
     #[test]
     fn owner_commands_are_exactly_opt_in() {
         assert!(owner_commands_enabled(Some("true")));
@@ -4647,11 +4954,23 @@ mod tests {
     }
 
     #[test]
+    fn retired_prices_accept_a_list_and_ignore_blanks() {
+        assert!(price_id_list(None).is_empty());
+        assert_eq!(
+            price_id_list(Some("price_a, price_b,,".into())),
+            ["price_a", "price_b"]
+        );
+    }
+
+    #[test]
     fn premium_upsell_links_to_the_site_pricing_section() {
-        assert_eq!(premium_page_url_for(None), "https://vozen.org/#premium");
+        assert_eq!(
+            premium_page_url_for(None),
+            "https://vozen.org/premium#plans"
+        );
         assert_eq!(
             premium_page_url_for(Some("https://staging.example.org/")),
-            "https://staging.example.org/#premium"
+            "https://staging.example.org/premium#plans"
         );
     }
 

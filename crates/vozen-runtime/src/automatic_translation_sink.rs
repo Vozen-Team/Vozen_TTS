@@ -22,16 +22,18 @@ use serenity::{
 use vozen_core::TRANSLATION_MARKER;
 use vozen_discord::{
     AutomaticTranslationInvocation, AutomaticTranslationOutcome, AutomaticTranslationService,
-    GatewayEventDispatchError, GatewayEventSink, GatewayState,
+    GatewayEventDispatchError, GatewayEventSink, GatewayState, VoiceResponseLocalizer,
 };
-use vozen_store::SqliteStore;
+use vozen_store::{SqliteStore, TranslationReservationDenial};
 
-use crate::{system_now_ms, translation_provider::RuntimeTranslationProvider};
+use crate::{
+    system_now_ms, translation_provider::RuntimeTranslationProvider,
+    translation_text_sink::quota_message, ui::guild_locale,
+};
 
 const QUOTA_NOTICE_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
 const MAX_QUOTA_NOTICE_KEYS: usize = 500;
 const SHORTENED_NOTICE: &str = "\n\n_Translation was shortened to the configured safety limit._";
-const QUOTA_NOTICE: &str = "Translation limit reached; try again later.";
 
 #[derive(Default)]
 struct QuotaNoticeCooldown {
@@ -69,6 +71,7 @@ pub struct AutomaticTranslationGatewaySink {
     store: Arc<Mutex<SqliteStore>>,
     service: AutomaticTranslationService<RuntimeTranslationProvider>,
     gateway_state: GatewayState,
+    localizer: VoiceResponseLocalizer,
     quota_notices: Mutex<QuotaNoticeCooldown>,
 }
 
@@ -77,8 +80,8 @@ impl AutomaticTranslationGatewaySink {
         store: Arc<Mutex<SqliteStore>>,
         gateway_state: GatewayState,
         provider: RuntimeTranslationProvider,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, GatewayEventDispatchError> {
+        Ok(Self {
             service: AutomaticTranslationService::new(
                 Arc::clone(&store),
                 provider,
@@ -86,8 +89,10 @@ impl AutomaticTranslationGatewaySink {
             ),
             store,
             gateway_state,
+            localizer: VoiceResponseLocalizer::from_generated_contract()
+                .map_err(|_| GatewayEventDispatchError)?,
             quota_notices: Mutex::new(QuotaNoticeCooldown::default()),
-        }
+        })
     }
 
     fn mapped_destination(&self, guild_id: &str, source_channel_id: &str) -> Option<String> {
@@ -144,25 +149,47 @@ impl AutomaticTranslationGatewaySink {
                 .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
     }
 
+    /// Everyone in the channel reads this, so a personal limit names its author (without a ping).
+    fn quota_notice(
+        &self,
+        guild_id: Option<GuildId>,
+        author_id: &str,
+        denial: TranslationReservationDenial,
+        limit: i64,
+    ) -> Result<String, GatewayEventDispatchError> {
+        let locale = guild_locale(&self.store, guild_id)?;
+        let notice = quota_message(&self.localizer, denial, limit, None, Some(&locale))?;
+        Ok(match denial {
+            TranslationReservationDenial::GuildQuota => notice,
+            TranslationReservationDenial::UserQuota => format!("<@{author_id}> {notice}"),
+        })
+    }
+
     async fn send_quota_notice(
         &self,
         context: &Context,
-        source_channel_id: ChannelId,
+        message: &Message,
         guild_id: &str,
-        author_id: &str,
+        denial: TranslationReservationDenial,
+        limit: i64,
     ) {
+        let author_id = message.author.id.get().to_string();
         let should_notify = self
             .quota_notices
             .lock()
-            .is_ok_and(|mut notices| notices.should_notify(guild_id, author_id, system_now_ms()));
+            .is_ok_and(|mut notices| notices.should_notify(guild_id, &author_id, system_now_ms()));
         if !should_notify {
             return;
         }
-        let _ = source_channel_id
+        let Ok(notice) = self.quota_notice(message.guild_id, &author_id, denial, limit) else {
+            return;
+        };
+        let _ = message
+            .channel_id
             .send_message(
                 &context.http,
                 CreateMessage::new()
-                    .content(QUOTA_NOTICE)
+                    .content(notice)
                     .allowed_mentions(no_mentions()),
             )
             .await;
@@ -195,6 +222,22 @@ impl GatewayEventSink for AutomaticTranslationGatewaySink {
         else {
             return Ok(());
         };
+        let author_id = message.author.id.get().to_string();
+        let invocation = AutomaticTranslationInvocation {
+            guild_id: &guild_id,
+            channel_id: &source_channel_id,
+            author_id: &author_id,
+            raw: &message.content,
+            is_self: false,
+            is_bot: message.author.bot,
+            is_webhook: message.webhook_id.is_some(),
+            authorized_destination_channel_id: None,
+        };
+        // Mappings stay saved while translation is off: do not spend three Discord requests on a
+        // message that will not be translated.
+        if !self.service.would_translate(&invocation) {
+            return Ok(());
+        }
         if !self
             .permits_mapping(
                 &context,
@@ -209,14 +252,8 @@ impl GatewayEventSink for AutomaticTranslationGatewaySink {
         let outcome = self
             .service
             .prepare(AutomaticTranslationInvocation {
-                guild_id: &guild_id,
-                channel_id: &source_channel_id,
-                author_id: &message.author.id.get().to_string(),
-                raw: &message.content,
-                is_self: false,
-                is_bot: message.author.bot,
-                is_webhook: message.webhook_id.is_some(),
                 authorized_destination_channel_id: Some(&destination_channel_id),
+                ..invocation
             })
             .await;
         match outcome {
@@ -248,14 +285,9 @@ impl GatewayEventSink for AutomaticTranslationGatewaySink {
                     delivery.mark_delivered();
                 }
             }
-            AutomaticTranslationOutcome::QuotaExceeded => {
-                self.send_quota_notice(
-                    &context,
-                    message.channel_id,
-                    &guild_id,
-                    &message.author.id.get().to_string(),
-                )
-                .await;
+            AutomaticTranslationOutcome::QuotaExceeded { denial, limit } => {
+                self.send_quota_notice(&context, &message, &guild_id, denial, limit)
+                    .await;
             }
             _ => {}
         }
@@ -288,6 +320,38 @@ fn no_mentions() -> CreateAllowedMentions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_notice_follows_the_server_language_and_names_the_limit() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        store
+            .lock()
+            .expect("store")
+            .update_guild_config(
+                "7",
+                vozen_store::GuildConfigPatch {
+                    locale: Some("pt".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("config");
+        let sink = AutomaticTranslationGatewaySink::new(
+            store,
+            GatewayState::default(),
+            RuntimeTranslationProvider::Disabled,
+        )
+        .expect("sink");
+        let notice = |guild, denial, limit| {
+            sink.quota_notice(Some(GuildId::new(guild)), "42", denial, limit)
+                .expect("notice")
+        };
+        let server = notice(7, TranslationReservationDenial::GuildQuota, 100_000);
+        assert!(server.starts_with("Este servidor atingiu o limite de 100,000"));
+        let member = notice(7, TranslationReservationDenial::UserQuota, 10_000);
+        assert!(member.starts_with("<@42> Atingiste o teu limite de 10,000"));
+        let english = notice(8, TranslationReservationDenial::GuildQuota, 100_000);
+        assert!(english.starts_with("This server has reached its limit of 100,000"));
+    }
 
     #[test]
     fn quota_notice_is_per_guild_and_user_with_a_bounded_cooldown_map() {

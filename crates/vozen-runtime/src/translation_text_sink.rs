@@ -13,13 +13,13 @@ use std::{
 use serenity::{
     builder::{
         CreateAllowedMentions, CreateInteractionResponse, CreateInteractionResponseMessage,
-        CreateMessage, EditInteractionResponse,
+        EditInteractionResponse,
     },
     client::Context,
     model::{
         Permissions,
         application::{CommandInteraction, CommandType, Interaction},
-        channel::{ChannelType, Reaction, ReactionType},
+        channel::ChannelType,
         id::ChannelId,
     },
 };
@@ -29,7 +29,9 @@ use vozen_discord::{
     TranslationAdminCommand, VoiceResponseLocalizer, parse_translate_message_command,
     parse_translate_preview_command, parse_translate_text_command, parse_translation_admin_command,
 };
-use vozen_store::{GuildConfigPatch, SqliteStore, StoreError, TranslationMapping};
+use vozen_store::{
+    GuildConfigPatch, SqliteStore, StoreError, TranslationMapping, TranslationReservationDenial,
+};
 
 use crate::{system_now_ms, translation_provider::RuntimeTranslationProvider};
 
@@ -96,6 +98,19 @@ impl TranslationTextGatewaySink {
             .ok_or(GatewayEventDispatchError)
     }
 
+    fn reply(
+        &self,
+        command: &CommandInteraction,
+        key: &str,
+    ) -> Result<String, GatewayEventDispatchError> {
+        self.message(
+            key,
+            &command.locale,
+            command.guild_locale.as_deref(),
+            &BTreeMap::new(),
+        )
+    }
+
     fn target_locale(
         &self,
         explicit_locale: Option<String>,
@@ -153,7 +168,7 @@ impl TranslationTextGatewaySink {
         admin: &TranslationAdminCommand,
     ) -> Result<String, GatewayEventDispatchError> {
         let Some(guild_id) = command.guild_id.map(|id| id.get().to_string()) else {
-            return Ok("This translation setting is available only in a server.".to_owned());
+            return self.reply(command, "translation.guildOnly");
         };
         let store = self.store.lock().map_err(|_| GatewayEventDispatchError)?;
         let content = match admin {
@@ -166,33 +181,38 @@ impl TranslationTextGatewaySink {
                     .map_err(|_| GatewayEventDispatchError)?;
                 let limits =
                     translation_limits(&store, &guild_id, &command.user.id.get().to_string())?;
-                format!(
-                    "Translation: **{}**\nProvider: {}\nMappings: {}\nRolling 30-day cap: {} characters (you: {})",
-                    if config.translation_enabled {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    if self.provider_enabled {
-                        "Azure"
-                    } else {
-                        "not configured (disabled)"
-                    },
-                    mappings.len(),
-                    format_number(limits.0),
-                    format_number(limits.1),
-                )
+                let state = if config.translation_enabled {
+                    "translation.on"
+                } else {
+                    "translation.off"
+                };
+                let provider = if self.provider_enabled {
+                    "Azure".to_owned()
+                } else {
+                    self.reply(command, "translation.noProvider")?
+                };
+                self.message(
+                    "translation.status",
+                    &command.locale,
+                    command.guild_locale.as_deref(),
+                    &BTreeMap::from([
+                        ("state", self.reply(command, state)?),
+                        ("provider", provider),
+                        ("count", mappings.len().to_string()),
+                        ("limit", format_number(limits.0)),
+                        ("userLimit", format_number(limits.1)),
+                    ]),
+                )?
             }
             TranslationAdminCommand::Enable => {
                 if !self.provider_enabled {
-                    "Translation is disabled because the operator has not configured a provider. No messages will be sent externally.".to_owned()
+                    self.reply(command, "translation.providerMissing")?
                 } else if store
                     .translation_mappings(&guild_id)
                     .map_err(|_| GatewayEventDispatchError)?
                     .is_empty()
                 {
-                    "Add a valid source-to-destination mapping before enabling translation."
-                        .to_owned()
+                    self.reply(command, "translation.needMapping")?
                 } else {
                     store
                         .update_guild_config(
@@ -203,7 +223,7 @@ impl TranslationTextGatewaySink {
                             },
                         )
                         .map_err(|_| GatewayEventDispatchError)?;
-                    "Translation enabled for the configured channels. It never speaks translated text.".to_owned()
+                    self.reply(command, "translation.enabled")?
                 }
             }
             TranslationAdminCommand::Disable => {
@@ -216,7 +236,7 @@ impl TranslationTextGatewaySink {
                         },
                     )
                     .map_err(|_| GatewayEventDispatchError)?;
-                "Translation disabled. Existing mappings remain saved until removed.".to_owned()
+                self.reply(command, "translation.turnedOff")?
             }
             TranslationAdminCommand::Clear => {
                 store
@@ -231,14 +251,14 @@ impl TranslationTextGatewaySink {
                         },
                     )
                     .map_err(|_| GatewayEventDispatchError)?;
-                "Translation mappings and member opt-outs were deleted; translation remains disabled.".to_owned()
+                self.reply(command, "translation.cleared")?
             }
             TranslationAdminCommand::MapList => {
                 let mappings = store
                     .translation_mappings(&guild_id)
                     .map_err(|_| GatewayEventDispatchError)?;
                 if mappings.is_empty() {
-                    "No translation mappings are configured.".to_owned()
+                    self.reply(command, "translation.noMappings")?
                 } else {
                     mappings
                         .into_iter()
@@ -259,9 +279,9 @@ impl TranslationTextGatewaySink {
                     .remove_translation_mapping(&guild_id, &source_channel_id.to_string())
                     .map_err(|_| GatewayEventDispatchError)?
                 {
-                    "Translation mapping removed.".to_owned()
+                    self.reply(command, "translation.mappingRemoved")?
                 } else {
-                    "No translation mapping exists for that source channel.".to_owned()
+                    self.reply(command, "translation.mappingMissing")?
                 }
             }
             TranslationAdminCommand::MapAdd { .. } => {
@@ -396,11 +416,12 @@ impl TranslationTextGatewaySink {
                         guild_locale,
                         &empty_parameters,
                     )?,
-                    ExplicitTranslationOutcome::QuotaExceeded => self.message(
-                        "translation.quota",
-                        &command.locale,
+                    ExplicitTranslationOutcome::QuotaExceeded { denial, limit } => quota_message(
+                        &self.localizer,
+                        denial,
+                        limit,
+                        Some(&command.locale),
                         guild_locale,
-                        &empty_parameters,
                     )?,
                     ExplicitTranslationOutcome::Unavailable
                     | ExplicitTranslationOutcome::StoreUnavailable => self.message(
@@ -431,22 +452,12 @@ impl TranslationTextGatewaySink {
         admin: TranslationAdminCommand,
     ) -> Result<(), GatewayEventDispatchError> {
         if command.guild_id.is_none() {
-            return self
-                .respond_ephemeral(
-                    context,
-                    command,
-                    "This translation setting is available only in a server.",
-                )
-                .await;
+            let content = self.reply(command, "translation.guildOnly")?;
+            return self.respond_ephemeral(context, command, content).await;
         }
         if !Self::can_manage_guild(command) {
-            return self
-                .respond_ephemeral(
-                    context,
-                    command,
-                    "You need Manage Server to configure translation.",
-                )
-                .await;
+            let content = self.reply(command, "error.needManageGuild")?;
+            return self.respond_ephemeral(context, command, content).await;
         }
         if let TranslationAdminCommand::MapAdd {
             source_channel_id,
@@ -455,9 +466,8 @@ impl TranslationTextGatewaySink {
         } = &admin
         {
             if !self.localizer.supports_explicit_locale(target_locale) {
-                return self
-                    .respond_ephemeral(context, command, "That locale is not supported.")
-                    .await;
+                let content = self.reply(command, "translation.invalidLocale")?;
+                return self.respond_ephemeral(context, command, content).await;
             }
             // The channel checks below make several sequential Discord requests; acknowledge
             // first so a slow API cannot miss the 3-second interaction deadline.
@@ -474,10 +484,8 @@ impl TranslationTextGatewaySink {
                 )
                 .await;
             let content = match mappable {
-                Err(_) => {
-                    "Vozen could not check those channels right now. Please try again.".to_owned()
-                }
-                Ok(false) => "Both channels must be distinct text channels that Vozen can view; it must also be able to send in the destination.".to_owned(),
+                Err(_) => self.reply(command, "translation.checkFailed")?,
+                Ok(false) => self.reply(command, "translation.channelsInvalid")?,
                 Ok(true) => {
                     let guild_id = command
                         .guild_id
@@ -495,15 +503,20 @@ impl TranslationTextGatewaySink {
                             target_locale: target_locale.clone(),
                         });
                     match result {
-                        Ok(()) => format!(
-                            "Mapping saved: <#{}> -> <#{}> ({}).",
-                            source_channel_id, destination_channel_id, target_locale
-                        ),
+                        Ok(()) => self.message(
+                            "translation.mappingSaved",
+                            &command.locale,
+                            command.guild_locale.as_deref(),
+                            &BTreeMap::from([
+                                ("source", source_channel_id.to_string()),
+                                ("destination", destination_channel_id.to_string()),
+                                ("locale", target_locale.clone()),
+                            ]),
+                        )?,
                         Err(StoreError::TranslationCycle) => {
-                            "That mapping would create a translation loop and was rejected."
-                                .to_owned()
+                            self.reply(command, "translation.loop")?
                         }
-                        Err(_) => "The mapping could not be saved. Please try again.".to_owned(),
+                        Err(_) => self.reply(command, "translation.saveFailed")?,
                     }
                 }
             };
@@ -530,84 +543,6 @@ impl GatewayEventSink for TranslationTextGatewaySink {
         _context: Context,
         _message: serenity::model::channel::Message,
     ) -> Result<(), GatewayEventDispatchError> {
-        Ok(())
-    }
-
-    async fn on_reaction_add(
-        &self,
-        context: Context,
-        reaction: Reaction,
-    ) -> Result<(), GatewayEventDispatchError> {
-        if !self.text_enabled || !self.provider_enabled || reaction.guild_id.is_none() {
-            return Ok(());
-        }
-        let Some(user_id) = reaction.user_id else {
-            return Ok(());
-        };
-        let ReactionType::Unicode(emoji) = &reaction.emoji else {
-            return Ok(());
-        };
-        let Some(target_locale) = vozen_discord::reaction_target_locale(emoji) else {
-            return Ok(());
-        };
-
-        // Gateway reactions normally include a partial member. If it is absent, fetch the user
-        // and fail closed on an HTTP error so an unknown actor can never trigger translation.
-        let reactor_is_bot = match reaction.member.as_ref() {
-            Some(member) => member.user.bot,
-            None => match user_id.to_user(&context.http).await {
-                Ok(user) => user.bot,
-                Err(_) => return Ok(()),
-            },
-        };
-        if reactor_is_bot {
-            return Ok(());
-        }
-
-        let message = match reaction
-            .channel_id
-            .message(&context.http, reaction.message_id)
-            .await
-        {
-            Ok(message) => message,
-            Err(_) => return Ok(()),
-        };
-        let Some(message_guild_id) = message.guild_id else {
-            return Ok(());
-        };
-        if message.content.trim().is_empty() || message.author.bot || message.webhook_id.is_some() {
-            return Ok(());
-        }
-
-        let guild_id = message_guild_id.get().to_string();
-        let user_id = user_id.get().to_string();
-        let outcome = self
-            .service
-            .execute(ExplicitTranslationInvocation {
-                guild_id: Some(&guild_id),
-                user_id: &user_id,
-                text: &message.content,
-                target_locale,
-            })
-            .await;
-        let ExplicitTranslationOutcome::Ready { text, .. } = outcome else {
-            return Ok(());
-        };
-        let content = format!(
-            "**Translation · {target_locale}**\n{}",
-            truncate_utf16(&text, MAX_TRANSLATION_RESPONSE_UTF16)
-        );
-        message
-            .channel_id
-            .send_message(
-                &context.http,
-                CreateMessage::new()
-                    .content(content)
-                    .reference_message(&message)
-                    .allowed_mentions(no_mentions()),
-            )
-            .await
-            .map_err(|_| GatewayEventDispatchError)?;
         Ok(())
     }
 
@@ -657,12 +592,13 @@ impl GatewayEventSink for TranslationTextGatewaySink {
                     permissions.contains(serenity::model::Permissions::MANAGE_GUILD)
                 });
             if guild_id.is_none() || !can_manage_guild {
+                let content = self.reply(&command, "error.needManageGuild")?;
                 command
                     .create_response(
                         &context,
                         serenity::builder::CreateInteractionResponse::Message(
                             serenity::builder::CreateInteractionResponseMessage::new()
-                                .content("You need Manage Server to configure translation.")
+                                .content(content)
                                 .ephemeral(true),
                         ),
                     )
@@ -712,69 +648,45 @@ impl GatewayEventSink for TranslationTextGatewaySink {
                 .await
             {
                 ExplicitTranslationOutcome::Ready { text, .. } => {
-                    if is_preview {
-                        format!(
-                            "Preview ({target_locale}):\n{}",
-                            truncate_utf16(&text, MAX_TRANSLATION_RESPONSE_UTF16)
-                        )
-                    } else {
-                        let mut parameters = BTreeMap::new();
-                        parameters.insert("locale", target_locale);
-                        parameters.insert(
-                            "text",
-                            truncate_utf16(&text, MAX_TRANSLATION_RESPONSE_UTF16),
-                        );
-                        self.message(
-                            "translation.ready",
-                            &command.locale,
-                            guild_locale,
-                            &parameters,
-                        )?
-                    }
+                    let mut parameters = BTreeMap::new();
+                    parameters.insert("locale", target_locale);
+                    parameters.insert(
+                        "text",
+                        truncate_utf16(&text, MAX_TRANSLATION_RESPONSE_UTF16),
+                    );
+                    self.message(
+                        "translation.ready",
+                        &command.locale,
+                        guild_locale,
+                        &parameters,
+                    )?
                 }
-                ExplicitTranslationOutcome::Empty => {
-                    if is_preview {
-                        "Provide readable text and a supported target locale.".to_owned()
-                    } else {
-                        self.message(
-                            "translation.empty",
-                            &command.locale,
-                            guild_locale,
-                            &parameters,
-                        )?
-                    }
-                }
+                ExplicitTranslationOutcome::Empty => self.message(
+                    "translation.empty",
+                    &command.locale,
+                    guild_locale,
+                    &parameters,
+                )?,
                 ExplicitTranslationOutcome::Disabled => self.message(
                     "translation.disabled",
                     &command.locale,
                     guild_locale,
                     &parameters,
                 )?,
-                ExplicitTranslationOutcome::QuotaExceeded => {
-                    if is_preview {
-                        "The rolling 30-day translation limit has been reached.".to_owned()
-                    } else {
-                        self.message(
-                            "translation.quota",
-                            &command.locale,
-                            guild_locale,
-                            &parameters,
-                        )?
-                    }
-                }
+                ExplicitTranslationOutcome::QuotaExceeded { denial, limit } => quota_message(
+                    &self.localizer,
+                    denial,
+                    limit,
+                    Some(&command.locale),
+                    guild_locale,
+                )?,
                 ExplicitTranslationOutcome::Unavailable
-                | ExplicitTranslationOutcome::StoreUnavailable => {
-                    if is_preview {
-                        "Translation is temporarily unavailable.".to_owned()
-                    } else {
-                        self.message(
-                            "translation.unavailable",
-                            &command.locale,
-                            guild_locale,
-                            &parameters,
-                        )?
-                    }
-                }
+                | ExplicitTranslationOutcome::StoreUnavailable => self.message(
+                    "translation.unavailable",
+                    &command.locale,
+                    guild_locale,
+                    &parameters,
+                )?,
             },
         };
         // Provider text is never trusted to control mentions. The Node automatic-translation
@@ -820,6 +732,28 @@ fn no_mentions() -> CreateAllowedMentions {
         .all_users(false)
         .all_roles(false)
         .everyone(false)
+}
+
+/// Names the allowance that ran out: the member's own or the one the whole server shares.
+pub fn quota_message(
+    localizer: &VoiceResponseLocalizer,
+    denial: TranslationReservationDenial,
+    limit: i64,
+    interaction_locale: Option<&str>,
+    guild_locale: Option<&str>,
+) -> Result<String, GatewayEventDispatchError> {
+    let key = match denial {
+        TranslationReservationDenial::GuildQuota => "translation.quotaServer",
+        TranslationReservationDenial::UserQuota => "translation.quota",
+    };
+    localizer
+        .render_key(
+            key,
+            interaction_locale,
+            guild_locale,
+            &BTreeMap::from([("limit", format_number(limit))]),
+        )
+        .ok_or(GatewayEventDispatchError)
 }
 
 fn translation_limits(
@@ -906,6 +840,47 @@ mod tests {
         assert!(content.contains("Translation: **off**"));
         assert!(content.contains("Provider: not configured (disabled)"));
         assert!(content.contains("Rolling 30-day cap: 100,000 characters (you: 10,000)"));
+    }
+
+    #[test]
+    fn quota_replies_say_whose_limit_was_reached_and_how_big_it_is() {
+        let sink = sink();
+        let reply = |denial, limit| {
+            quota_message(&sink.localizer, denial, limit, Some("en-US"), Some("pt")).expect("reply")
+        };
+        let server = reply(TranslationReservationDenial::GuildQuota, 100_000);
+        assert!(server.starts_with("This server has reached its limit of 100,000"));
+        assert!(server.contains("last 30 days"));
+        let member = reply(TranslationReservationDenial::UserQuota, 10_000);
+        assert!(member.starts_with("You have reached your limit of 10,000"));
+        assert!(member.contains("last 30 days") && member.contains("each server"));
+    }
+
+    #[test]
+    fn translation_admin_replies_follow_the_interaction_locale() {
+        let sink = sink();
+        let mut command = command();
+        command.locale = "pt-BR".into();
+        let reply = |admin| {
+            sink.store_translation_admin(&command, &admin)
+                .expect("translation admin")
+        };
+        assert_eq!(
+            reply(TranslationAdminCommand::Status),
+            "Tradução: **desligada**\nFornecedor: não configurado (desligado)\nLigações de canais: 0\nLimite dos últimos 30 dias: 100,000 caracteres (tu: 10,000)"
+        );
+        assert_eq!(
+            reply(TranslationAdminCommand::MapList),
+            "Não há ligações de canais configuradas para tradução."
+        );
+        assert_eq!(
+            reply(TranslationAdminCommand::Disable),
+            "Tradução desligada. As ligações de canais ficam guardadas até as removeres."
+        );
+        assert_eq!(
+            sink.reply(&command, "error.needManageGuild").expect("text"),
+            "Precisas da permissão **Gerir Servidor** para fazer isto."
+        );
     }
 
     #[test]

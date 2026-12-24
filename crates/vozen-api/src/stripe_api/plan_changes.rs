@@ -55,6 +55,16 @@ struct CancelConfirmation {
 fn failure(state: &StripeState, status: StatusCode, error: &str) -> Response {
     json_no_store_response(status, json!({"error":error}), state)
 }
+fn unidentified(state: &StripeState, error: IdentityError) -> Response {
+    match error {
+        IdentityError::Invalid => failure(state, StatusCode::UNAUTHORIZED, "unauthorized"),
+        IdentityError::Unavailable => failure(
+            state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authorization_unavailable",
+        ),
+    }
+}
 fn guard(state: &StripeState, method: &Method) -> Option<Response> {
     if *method == Method::OPTIONS {
         Some(cors(StatusCode::NO_CONTENT, "", state))
@@ -71,7 +81,7 @@ fn guard(state: &StripeState, method: &Method) -> Option<Response> {
 fn live(state: &StripeState) -> bool {
     state.secret_key.starts_with("sk_live_") || state.secret_key.starts_with("rk_live_")
 }
-fn provider_id(id: &str, prefix: &str) -> bool {
+pub(super) fn provider_id(id: &str, prefix: &str) -> bool {
     id.starts_with(prefix)
         && id.len() <= 200
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -79,11 +89,27 @@ fn provider_id(id: &str, prefix: &str) -> bool {
 fn present(value: &Value, key: &str) -> bool {
     value.get(key).is_some_and(|v| !v.is_null())
 }
+/// Stripe never reopens a subscription in one of these states.
+fn ended(value: &Value) -> bool {
+    matches!(
+        value.get("status").and_then(Value::as_str),
+        Some("canceled" | "incomplete_expired")
+    )
+}
+fn cancelling(value: &Value) -> bool {
+    value.get("cancel_at_period_end").and_then(Value::as_bool) == Some(true)
+        || present(value, "cancel_at")
+}
+fn discounted(value: &Value) -> bool {
+    value
+        .get("discounts")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+}
 fn unsupported(value: &Value) -> bool {
     value.get("status").and_then(Value::as_str) != Some("active")
-        || value.get("cancel_at_period_end").and_then(Value::as_bool) == Some(true)
+        || cancelling(value)
         || [
-            "cancel_at",
             "pause_collection",
             "billing_thresholds",
             "pending_invoice_item_interval",
@@ -93,10 +119,7 @@ fn unsupported(value: &Value) -> bool {
         || present(value, "pending_update")
         || present(value, "schedule")
         || value.get("collection_method").and_then(Value::as_str) != Some("charge_automatically")
-        || value
-            .get("discounts")
-            .and_then(Value::as_array)
-            .is_some_and(|v| !v.is_empty())
+        || discounted(value)
         || value
             .get("default_tax_rates")
             .and_then(Value::as_array)
@@ -108,6 +131,20 @@ fn unsupported(value: &Value) -> bool {
         || ["transfer_data", "application_fee_percent", "on_behalf_of"]
             .iter()
             .any(|key| present(value, key))
+}
+
+/// Tells the account page why `unsupported` refuses a subscription, so that it can name the next
+/// step. `None` when the plan can be changed.
+fn refusal_reason(value: &Value) -> Option<&'static str> {
+    if !unsupported(value) {
+        None
+    } else if cancelling(value) {
+        Some("cancelling")
+    } else if discounted(value) {
+        Some("discount")
+    } else {
+        Some("other")
+    }
 }
 
 async fn current(state: &StripeState, user: &str, id: &str) -> Result<Current, StatusCode> {
@@ -126,7 +163,10 @@ async fn current(state: &StripeState, user: &str, id: &str) -> Result<Current, S
         .subscription_lookup
         .retrieve(id)
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|error| match error {
+            StripeLookupError::NotFound => StatusCode::NOT_FOUND,
+            StripeLookupError::Unavailable => StatusCode::BAD_GATEWAY,
+        })?;
     if value.get("id").and_then(Value::as_str) != Some(id)
         || value.get("customer").and_then(Value::as_str) != Some(stored.customer_id.as_str())
         || value.get("livemode").and_then(Value::as_bool) != Some(live(state))
@@ -309,8 +349,9 @@ pub(super) async fn plans(
     if let Some(response) = guard(&state, &method) {
         return response;
     }
-    let Some(user) = identity(&state, &headers).await else {
-        return failure(&state, StatusCode::UNAUTHORIZED, "unauthorized");
+    let user = match identity(&state, &headers).await {
+        Ok(user) => user,
+        Err(error) => return unidentified(&state, error),
     };
     let ids = match state
         .store
@@ -319,11 +360,24 @@ pub(super) async fn plans(
         .and_then(|db| db.stripe_subscriptions_for_user(&user.id).map_err(|_| ()))
     {
         Ok(ids) if ids.len() <= 10 => ids,
-        _ => return failure(&state, StatusCode::CONFLICT, "billing_unavailable"),
+        Ok(_) => return failure(&state, StatusCode::CONFLICT, "billing_unavailable"),
+        Err(()) => {
+            return failure(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "billing_unavailable",
+            );
+        }
     };
     let mut subscriptions = Vec::new();
+    let mut lookup_failed = false;
     for id in ids {
-        if let Ok(sub) = current(&state, &user.id, &id).await {
+        let found = current(&state, &user.id, &id).await;
+        // Stripe or the store did not answer, so this subscription is unknown and not gone.
+        lookup_failed |= found.as_ref().is_err_and(|status| status.is_server_error());
+        if let Ok(sub) = found
+            && !ended(&sub.value)
+        {
             let cancel_token = sub.pending_schedule.as_ref().map(|(schedule, target)| {
                 sign_cancel(
                     &state,
@@ -339,11 +393,19 @@ pub(super) async fn plans(
                     },
                 )
             });
+            let reason = refusal_reason(&sub.value);
             subscriptions.push(
                 json!({"id":id,"plan":sub.plan,"interval":sub.interval,"periodEnd":sub.ends,
-                "changeable":!unsupported(&sub.value),"cancelToken":cancel_token}),
+                "changeable":reason.is_none(),"reason":reason,"cancelToken":cancel_token}),
             );
         }
+    }
+    if lookup_failed && subscriptions.is_empty() {
+        return failure(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_unavailable",
+        );
     }
     json_no_store_response(
         StatusCode::OK,
@@ -374,8 +436,9 @@ pub(super) async fn cancel_pending(
     if let Some(response) = guard(&state, &method) {
         return response;
     }
-    let Some(user) = identity(&state, &headers).await else {
-        return failure(&state, StatusCode::UNAUTHORIZED, "unauthorized");
+    let user = match identity(&state, &headers).await {
+        Ok(user) => user,
+        Err(error) => return unidentified(&state, error),
     };
     let token = serde_json::from_slice::<Value>(&body)
         .ok()
@@ -487,8 +550,9 @@ pub(super) async fn preview(
     if let Some(response) = purchases_paused(&state) {
         return response;
     }
-    let Some(user) = identity(&state, &headers).await else {
-        return failure(&state, StatusCode::UNAUTHORIZED, "unauthorized");
+    let user = match identity(&state, &headers).await {
+        Ok(user) => user,
+        Err(error) => return unidentified(&state, error),
     };
     let Ok(choice) = serde_json::from_slice::<Choice>(&body) else {
         return failure(&state, StatusCode::BAD_REQUEST, "invalid_request");
@@ -624,8 +688,9 @@ pub(super) async fn confirm(
     if let Some(response) = purchases_paused(&state) {
         return response;
     }
-    let Some(user) = identity(&state, &headers).await else {
-        return failure(&state, StatusCode::UNAUTHORIZED, "unauthorized");
+    let user = match identity(&state, &headers).await {
+        Ok(user) => user,
+        Err(error) => return unidentified(&state, error),
     };
     let token = serde_json::from_slice::<Value>(&body)
         .ok()
@@ -642,7 +707,7 @@ pub(super) async fn confirm(
     };
     // One production runtime owns billing. Re-read after locking; Stripe's deterministic
     // idempotency key additionally protects the external request across process retries.
-    let _gate = state.change_gate.lock().await;
+    let gate = state.change_gate.clone().lock_owned().await;
     if (state.now)() / 1000 - change.issued > 300 {
         return failure(
             &state,
@@ -683,7 +748,21 @@ pub(super) async fn confirm(
         }
     }
     if change.deferred {
-        return schedule(&state, &sub, &change, &key).await;
+        // A closed page or the request time limit drops this handler. A schedule takes two calls,
+        // so it is finished in a task of its own, which keeps the gate until then.
+        let subscription = change.subscription.clone();
+        let task_state = state.clone();
+        let work = tokio::spawn(async move {
+            let _gate = gate;
+            schedule(&task_state, &sub, &change, &key).await
+        });
+        return work.await.unwrap_or_else(|error| {
+            eprintln!(
+                "[stripe] plan change task stopped subscription={subscription} panic={}",
+                error.is_panic()
+            );
+            failure(&state, StatusCode::BAD_GATEWAY, "schedule_needs_review")
+        });
     }
     let preview_form = vec![
         ("subscription".into(), change.subscription.clone()),
@@ -760,23 +839,44 @@ pub(super) async fn confirm(
     )
 }
 
+/// Repeats a failed call once with the same idempotency key. When only the reply was lost, Stripe
+/// answers the repeated key with the result of the first call.
+async fn post_with_retry(
+    state: &StripeState,
+    route: &str,
+    form: &[(String, String)],
+    key: &str,
+) -> Result<Value, ()> {
+    if let Ok(value) = state.subscription_lookup.post(route, form, key).await {
+        return Ok(value);
+    }
+    // Stripe refuses the key while the first call is still running.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    state.subscription_lookup.post(route, form, key).await
+}
+
 async fn schedule(
     state: &StripeState,
     sub: &Current,
     change: &Confirmation,
     key: &str,
 ) -> Response {
-    let created = match state
-        .subscription_lookup
-        .post(
-            "subscription_schedules",
-            &[("from_subscription".into(), change.subscription.clone())],
-            &format!("{key}-create"),
-        )
-        .await
+    let created = match post_with_retry(
+        state,
+        "subscription_schedules",
+        &[("from_subscription".into(), change.subscription.clone())],
+        &format!("{key}-create"),
+    )
+    .await
     {
         Ok(value) => value,
-        Err(()) => return failure(state, StatusCode::BAD_GATEWAY, "schedule_unavailable"),
+        Err(()) => {
+            eprintln!(
+                "[stripe] plan change schedule not confirmed subscription={}",
+                change.subscription
+            );
+            return failure(state, StatusCode::BAD_GATEWAY, "schedule_unavailable");
+        }
     };
     let Some(id) = created
         .get("id")
@@ -850,15 +950,20 @@ async fn schedule(
         ),
         _ => {
             // Release only the schedule created by this request; never cancel the subscription.
-            let released = state
-                .subscription_lookup
-                .post(
-                    &format!("subscription_schedules/{id}/release"),
-                    &[],
-                    &format!("{key}-release"),
-                )
-                .await
-                .is_ok();
+            let released = post_with_retry(
+                state,
+                &format!("subscription_schedules/{id}/release"),
+                &[],
+                &format!("{key}-release"),
+            )
+            .await
+            .is_ok();
+            if !released {
+                eprintln!(
+                    "[stripe] plan change schedule not released subscription={} schedule={id}",
+                    change.subscription
+                );
+            }
             failure(
                 state,
                 StatusCode::BAD_GATEWAY,

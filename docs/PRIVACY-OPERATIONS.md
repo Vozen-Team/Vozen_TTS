@@ -28,7 +28,7 @@ country (13 to 16 in the EU). When someone reports a younger user:
    financial records. Refunds and cancellations for a minor are handled by hand in Stripe.
 
 While the account is blocked, Vozen TTS:
-- ignores its messages, reactions, slash commands, buttons and modals;
+- ignores its messages, slash commands, buttons and modals;
 - refuses message commands (Speak, Translate, Transcribe) on its messages;
 - does not greet it by name in voice;
 - does not transcribe its speech, even inside a running `/transcribe` session;
@@ -69,9 +69,13 @@ procedure there.
 - While it runs, the announcement message says transcription is ON and, where the bot has the
   Set Voice Channel Status permission, the voice channel status shows "🔴 Live transcription ON
   (Vozen)". Both are cleared when transcription stops. If the bot process stops unexpectedly, the
-  status can remain until the channel empties; the bot is deafened again after a restart, so
-  nothing is recorded.
+  status can remain until the channel empties, but the session is not resumed and nothing is
+  recorded.
+- The bot deafens itself as soon as it has joined a call. It undeafens only when a transcription
+  starts and deafens again when it stops.
 - Transcripts are attributed using Discord's per-member audio streams, which arrive already
-  tagged with the member's user ID. Vozen never analyses a voice to find out who is speaking.
+  tagged with the member's user ID. While live transcription is enabled on the bot, it keeps the
+  stream number and user ID of the people in the current call in memory, without any audio, and
+  forgets them when the call ends. Vozen never analyses a voice to find out who is speaking.
   **Never add speaker identification, diarization, voiceprints or any other voice biometrics**:
   that would be biometric processing (GDPR art. 9, Illinois BIPA) and is excluded by policy.

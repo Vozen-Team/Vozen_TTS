@@ -221,26 +221,10 @@ where
         } else {
             guild.as_ref().map(|config| config.locale.as_str())
         };
-        let mut content = self
+        let content = self
             .localizer
             .render(response, reply_locale, reply_guild_locale, &parameters)
             .ok_or(CoreVoiceExecutionError::MissingResponse)?;
-        if matches!(
-            response,
-            CoreVoiceResponse::Joined | CoreVoiceResponse::JoinedAutoread
-        ) {
-            // AI Act art. 50: say in the call's join reply that the voices are synthetic.
-            let notice = self
-                .localizer
-                .render_key(
-                    "welcome.aiVoices",
-                    reply_locale,
-                    reply_guild_locale,
-                    &BTreeMap::new(),
-                )
-                .ok_or(CoreVoiceExecutionError::MissingResponse)?;
-            content = format!("{content}\n-# {notice}");
-        }
         Ok(CoreVoiceInteractionExecution::Reply {
             content,
             defer_ephemeral,
@@ -255,10 +239,12 @@ where
         &self,
         facts: &CoreVoiceInteractionFacts,
         text: &str,
+        resolve_user: &(dyn Fn(&str) -> String + Send + Sync),
+        resolve_channel: &(dyn Fn(&str) -> String + Send + Sync),
     ) -> CoreVoiceOutcome {
         self.service
             .execute(
-                facts.invocation(&|_| "someone".to_owned(), &|_| "a channel".to_owned()),
+                facts.invocation(resolve_user, resolve_channel),
                 &crate::CoreVoiceCommand::Tts {
                     text: text.to_owned(),
                 },
@@ -570,6 +556,7 @@ mod tests {
             channel_id: "77".into(),
             user_id: "42".into(),
             member_role_ids: Some(vec![]),
+            can_manage_guild: false,
         };
         for available in [false, true] {
             let execution = executor
@@ -595,10 +582,7 @@ mod tests {
                 panic!("expected a successful join reply");
             };
             assert!(defer_public && content.contains("<#88>"), "{content}");
-            assert!(
-                content.ends_with("\n-# Vozen voices are AI-generated (synthetic speech)."),
-                "{content}"
-            );
+            assert!(!content.contains("AI"), "{content}");
             assert_eq!(content.contains("<#123>"), available, "{content}");
             assert_eq!(content.contains("/tts"), !available, "{content}");
         }
@@ -633,6 +617,7 @@ mod tests {
             channel_id: "77".into(),
             user_id: "42".into(),
             member_role_ids: Some(vec![]),
+            can_manage_guild: false,
         };
         let data = command(r#"{"id":"1","name":"join","type":1,"options":[]}"#);
         let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
@@ -729,6 +714,7 @@ mod tests {
             channel_id: "77".into(),
             user_id: "42".into(),
             member_role_ids: Some(vec![]),
+            can_manage_guild: false,
         };
         let localizer = VoiceResponseLocalizer::from_generated_contract().unwrap();
         for (saved, user, private) in [

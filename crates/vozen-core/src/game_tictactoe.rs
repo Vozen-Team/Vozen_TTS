@@ -1,7 +1,5 @@
 //! Pure Tic-tac-toe board and seat rules.
 
-use crate::first_integer;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mark {
     #[default]
@@ -76,26 +74,22 @@ impl TicTacToeGame {
         }
     }
 
-    /// Applies the first integer in a message, matching the Node game. Seat assignment happens
-    /// before turn validation: the first two distinct users who attempt a cell become X and O.
+    /// Applies a message that is exactly one digit from 1 to 9; anything else is ordinary chat.
+    /// The first two distinct users whose cell is accepted become X and O.
     #[must_use]
     pub fn play(&mut self, user_id: &str, raw: &str) -> TicTacToeMove {
         if self.over {
             return TicTacToeMove::Ignored;
         }
-        let Some(cell) = first_integer(raw).and_then(|number| u8::try_from(number).ok()) else {
+        let &[digit @ b'1'..=b'9'] = raw.trim().as_bytes() else {
             return TicTacToeMove::Ignored;
         };
-        if !(1..=9).contains(&cell) {
-            return TicTacToeMove::Ignored;
-        }
+        let cell = digit - b'0';
         let mark = if let Some(mark) = self.mark_of(user_id) {
             mark
         } else if self.x_user_id.is_none() {
-            self.x_user_id = Some(user_id.to_owned());
             Mark::X
         } else if self.o_user_id.is_none() {
-            self.o_user_id = Some(user_id.to_owned());
             Mark::O
         } else {
             return TicTacToeMove::Ignored;
@@ -108,6 +102,10 @@ impl TicTacToeGame {
         let index = (cell - 1) as usize;
         if self.cells[index].is_some() {
             return TicTacToeMove::Taken { cell };
+        }
+        match mark {
+            Mark::X => self.x_user_id = Some(user_id.to_owned()),
+            Mark::O => self.o_user_id = Some(user_id.to_owned()),
         }
         self.cells[index] = Some(mark);
         self.moves = self.moves.saturating_add(1);
@@ -171,6 +169,26 @@ mod tests {
             TicTacToeMove::Accepted { mark: Mark::O, .. }
         ));
         assert_eq!(game.play("spectator", "3"), TicTacToeMove::Ignored);
+    }
+
+    #[test]
+    fn a_comment_or_a_refused_cell_takes_no_seat() {
+        let mut game = TicTacToeGame::new();
+        for chat in ["brb 5 min", "cell 5", "10", "0", "-1", "5!", ""] {
+            assert_eq!(game.play("chat", chat), TicTacToeMove::Ignored, "{chat}");
+        }
+        assert_eq!(game.board(), &[None; 9]);
+        assert_eq!(game.mark_of("chat"), None);
+        assert!(matches!(
+            game.play("x", " 1 "),
+            TicTacToeMove::Accepted { mark: Mark::X, .. }
+        ));
+        assert_eq!(game.play("chat", "1"), TicTacToeMove::Taken { cell: 1 });
+        assert_eq!(game.mark_of("chat"), None);
+        assert!(matches!(
+            game.play("o", "2"),
+            TicTacToeMove::Accepted { mark: Mark::O, .. }
+        ));
     }
 
     #[test]

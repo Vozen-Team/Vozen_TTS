@@ -29,7 +29,7 @@ pub struct SttConsentRegistry {
 }
 
 impl SttConsentRegistry {
-    #[cfg(feature = "voice-driver")]
+    #[cfg(any(feature = "voice-driver", test))]
     pub fn is_consented(&self, guild_id: &str, user_id: u64) -> bool {
         self.by_guild.read().ok().is_some_and(|all| {
             all.get(guild_id)
@@ -37,21 +37,34 @@ impl SttConsentRegistry {
         })
     }
 
-    #[cfg(feature = "voice-driver")]
+    #[cfg(any(feature = "voice-driver", test))]
     pub fn grant(&self, guild_id: &str, user_id: u64) {
         if let Ok(mut all) = self.by_guild.write() {
             all.entry(guild_id.to_owned()).or_default().insert(user_id);
         }
     }
 
-    pub fn revoke(&self, guild_id: &str, user_id: u64) {
-        if let Ok(mut all) = self.by_guild.write()
-            && let Some(users) = all.get_mut(guild_id)
-        {
-            users.remove(&user_id);
-            if users.is_empty() {
-                all.remove(guild_id);
-            }
+    /// Returns whether the user's consent was active in the guild.
+    pub fn revoke(&self, guild_id: &str, user_id: u64) -> bool {
+        let Ok(mut all) = self.by_guild.write() else {
+            return false;
+        };
+        let Some(users) = all.get_mut(guild_id) else {
+            return false;
+        };
+        let was_consented = users.remove(&user_id);
+        if users.is_empty() {
+            all.remove(guild_id);
+        }
+        was_consented
+    }
+
+    pub fn revoke_user_everywhere(&self, user_id: u64) {
+        if let Ok(mut all) = self.by_guild.write() {
+            all.retain(|_, users| {
+                users.remove(&user_id);
+                !users.is_empty()
+            });
         }
     }
 
@@ -82,6 +95,30 @@ impl TranscriptionControlGatewaySink {
         })
     }
 
+    /// Withdraws the consent and returns the key of the reply. A running session stops listening
+    /// to the user even when the database has no row for them or cannot be written.
+    fn revoke(
+        &self,
+        guild_id: &str,
+        user_id: u64,
+    ) -> Result<&'static str, GatewayEventDispatchError> {
+        let removed_row = self
+            .store
+            .lock()
+            .map_err(|_| GatewayEventDispatchError)
+            .and_then(|store| {
+                store
+                    .revoke_stt_consent(&user_id.to_string(), guild_id)
+                    .map_err(|_| GatewayEventDispatchError)
+            });
+        let was_live = self.consent_registry.revoke(guild_id, user_id);
+        Ok(if removed_row? || was_live {
+            "stt.revoked"
+        } else {
+            "stt.revokeNone"
+        })
+    }
+
     fn response(
         &self,
         command: &serenity::model::application::CommandInteraction,
@@ -97,23 +134,7 @@ impl TranscriptionControlGatewaySink {
                 )
                 .ok_or(GatewayEventDispatchError);
         };
-        let user_id = command.user.id.get().to_string();
-        let guild_id = guild_id.get().to_string();
-        let revoked = self
-            .store
-            .lock()
-            .map_err(|_| GatewayEventDispatchError)?
-            .revoke_stt_consent(&user_id, &guild_id)
-            .map_err(|_| GatewayEventDispatchError)?;
-        if revoked {
-            self.consent_registry
-                .revoke(&guild_id, command.user.id.get());
-        }
-        let key = if revoked {
-            "stt.revoked"
-        } else {
-            "stt.revokeNone"
-        };
+        let key = self.revoke(&guild_id.get().to_string(), command.user.id.get())?;
         self.localizer
             .render_key(
                 key,
@@ -160,5 +181,48 @@ impl GatewayEventSink for TranscriptionControlGatewaySink {
 
     async fn on_guild_delete(&self, _guild_id: &str) -> Result<(), GatewayEventDispatchError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoke_without_a_row_still_clears_memory_and_reports_revoked() {
+        let registry = SttConsentRegistry::default();
+        let sink = TranscriptionControlGatewaySink::new_with_registry(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            registry.clone(),
+        )
+        .expect("sink");
+        registry.grant("1", 7);
+        registry.grant("1", 8);
+
+        assert_eq!(sink.revoke("1", 7).expect("revoke"), "stt.revoked");
+        assert!(!registry.is_consented("1", 7));
+        assert!(registry.is_consented("1", 8));
+        assert_eq!(sink.revoke("1", 7).expect("revoke"), "stt.revokeNone");
+    }
+
+    #[test]
+    fn revoke_with_only_a_row_reports_revoked() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store.grant_stt_consent("7", "1", 1).expect("consent");
+        let sink = TranscriptionControlGatewaySink::new_with_registry(
+            Arc::new(Mutex::new(store)),
+            SttConsentRegistry::default(),
+        )
+        .expect("sink");
+
+        assert_eq!(sink.revoke("1", 7).expect("revoke"), "stt.revoked");
+        assert!(
+            !sink
+                .store
+                .lock()
+                .expect("store")
+                .has_stt_consent("7", "1")
+                .expect("row")
+        );
     }
 }

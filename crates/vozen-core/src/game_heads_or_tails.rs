@@ -3,6 +3,8 @@
 //! Timers, Discord messages and speech are deliberately injected by the runtime. This module
 //! owns only answer parsing, one-guess-per-round, deterministic coin flips and local scoring.
 
+use crate::normalize_game_answer;
+
 const ROUNDS: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +33,41 @@ pub enum GuessResult {
     Invalid,
 }
 
+/// Names of the two sides in the language of a match, accepted next to the built-in words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoinNames {
+    heads: Vec<String>,
+    tails: Vec<String>,
+}
+
+impl CoinNames {
+    #[must_use]
+    pub fn new(
+        heads: impl IntoIterator<Item = String>,
+        tails: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            heads: normalize_coin_names(heads),
+            tails: normalize_coin_names(tails),
+        }
+    }
+
+    #[must_use]
+    pub fn parse(&self, raw: &str) -> Option<CoinSide> {
+        let answer = normalize_coin_answer(raw);
+        if self.heads.contains(&answer) {
+            Some(CoinSide::Heads)
+        } else if self.tails.contains(&answer) {
+            Some(CoinSide::Tails)
+        } else {
+            parse_coin_side(raw)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct HeadsOrTailsGame {
+    names: CoinNames,
     round: u8,
     open: bool,
     finished: bool,
@@ -48,6 +83,12 @@ impl HeadsOrTailsGame {
             rng_state: if seed == 0 { 0x9e37_79b9 } else { seed as u32 },
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_names(mut self, names: CoinNames) -> Self {
+        self.names = names;
+        self
     }
 
     pub fn rounds() -> u8 {
@@ -80,7 +121,7 @@ impl HeadsOrTailsGame {
     }
 
     pub fn guess(&mut self, user_id: &str, name: &str, raw: &str) -> GuessResult {
-        let Some(side) = parse_coin_side(raw) else {
+        let Some(side) = self.names.parse(raw) else {
             return GuessResult::Invalid;
         };
         if !self.open {
@@ -139,11 +180,27 @@ impl HeadsOrTailsGame {
 }
 
 pub fn parse_coin_side(raw: &str) -> Option<CoinSide> {
-    match raw.trim().to_lowercase().as_str() {
-        "heads" | "head" | "h" | "cara" | "cabeça" | "cabeca" => Some(CoinSide::Heads),
+    match normalize_coin_answer(raw).as_str() {
+        "heads" | "head" | "h" | "cara" | "cabeca" => Some(CoinSide::Heads),
         "tails" | "tail" | "t" | "coroa" | "cruz" => Some(CoinSide::Tails),
         _ => None,
     }
+}
+
+/// `ł` carries no accent that can be stripped, but many players type a plain `l` for it. The
+/// Turkish `ı` has the same problem, and its capital `I` is lower-cased to `i`.
+fn normalize_coin_answer(raw: &str) -> String {
+    normalize_game_answer(raw)
+        .replace('ł', "l")
+        .replace('ı', "i")
+}
+
+fn normalize_coin_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(|name| normalize_coin_answer(&name))
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -159,6 +216,27 @@ mod tests {
         assert_eq!(game.guess("u2", "Kai", "hello"), GuessResult::Invalid);
         assert!(game.reveal().is_some());
         assert_eq!(game.guess("u3", "Lee", "heads"), GuessResult::Closed);
+    }
+
+    #[test]
+    fn accepts_the_names_of_the_match_language_with_or_without_accents() {
+        let names = CoinNames::new(["Orzeł".to_owned()], ["reszka".to_owned(), String::new()]);
+        for answer in ["orzeł", " ORZEL ", "heads"] {
+            assert_eq!(names.parse(answer), Some(CoinSide::Heads), "{answer}");
+        }
+        for answer in ["Reszka", "tails"] {
+            assert_eq!(names.parse(answer), Some(CoinSide::Tails), "{answer}");
+        }
+        assert_eq!(names.parse(""), None);
+        assert_eq!(names.parse("pile"), None);
+        let turkish = CoinNames::new(["tura".to_owned()], ["yazı".to_owned()]);
+        for answer in ["yazı", "Yazı", "YAZI", "yazi"] {
+            assert_eq!(turkish.parse(answer), Some(CoinSide::Tails), "{answer}");
+        }
+
+        let mut game = HeadsOrTailsGame::new(42).with_names(names);
+        assert_eq!(game.begin_round(), Some(1));
+        assert_eq!(game.guess("u1", "Ana", "orzeł"), GuessResult::Accepted);
     }
 
     #[test]

@@ -7,7 +7,10 @@
 
 use rusqlite::params;
 
-use crate::{SqliteStore, StoreError};
+use crate::{
+    SqliteStore, StoreError,
+    premium::{pass_sources, stripe_access_until},
+};
 
 const ACTIVE_SCAN_CAP: i64 = 2_000;
 
@@ -34,14 +37,15 @@ pub struct AdminPassesView {
 }
 
 impl SqliteStore {
-    /// Lists active direct Plus and multi-seat passes, newest expiry first.
+    /// Lists active direct Plus and multi-seat passes, newest expiry first. The dates are
+    /// paid-through dates, so a subscriber whose renewal is being charged is listed with a past one.
     pub fn list_active_premium(&self, now: i64) -> Result<AdminPassesView, StoreError> {
         let mut plus_statement = self.connection().prepare(
-            "WITH sources AS (
-                SELECT user_id,expires_at,source FROM premium_user
-                UNION ALL SELECT user_id,expires_at,'stripe' FROM stripe_paid_entitlement WHERE plan='plus'
-             ) SELECT user_id,MAX(expires_at),source FROM sources
-             WHERE expires_at > ?1 GROUP BY user_id ORDER BY MAX(expires_at) DESC LIMIT ?2",
+            &format!("WITH sources AS (
+                SELECT user_id,expires_at,expires_at AS paid_until,source FROM premium_user
+                UNION ALL SELECT p.user_id,{},p.expires_at,'stripe' FROM stripe_paid_entitlement p WHERE p.plan='plus'
+             ) SELECT user_id,paid_until,source,MAX(expires_at) FROM sources
+             WHERE expires_at > ?1 GROUP BY user_id ORDER BY MAX(expires_at) DESC LIMIT ?2", stripe_access_until()),
         )?;
         let plus = plus_statement
             .query_map(params![now, ACTIVE_SCAN_CAP], |row| {
@@ -54,13 +58,13 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut pass_statement = self.connection().prepare(
-            &format!("{} SELECT p.user_id, p.seats, p.expires_at, p.source,
+            &format!("{} SELECT p.user_id, p.seats, p.paid_until, p.source,
                     (SELECT COUNT(*) FROM premium_pass_activation a WHERE a.user_id = p.user_id)
              FROM pass_sources p
              WHERE p.expires_at > ?1 AND NOT EXISTS (
                 SELECT 1 FROM pass_sources higher WHERE higher.user_id=p.user_id AND higher.expires_at > ?1
                 AND (higher.seats > p.seats OR (higher.seats=p.seats AND higher.expires_at > p.expires_at))
-             ) GROUP BY p.user_id ORDER BY p.expires_at DESC LIMIT ?2", crate::premium::PASS_SOURCES),
+             ) GROUP BY p.user_id ORDER BY p.expires_at DESC LIMIT ?2", pass_sources()),
         )?;
         let passes = pass_statement
             .query_map(params![now, ACTIVE_SCAN_CAP], |row| {
@@ -141,6 +145,46 @@ mod tests {
                     source: "manual".into()
                 }],
             }
+        );
+    }
+
+    #[test]
+    fn subscriber_whose_renewal_is_being_charged_stays_listed_with_the_paid_date() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        for (user, plan, seats) in [("plus-1", "plus", 1), ("owner-1", "max", 5)] {
+            for (subscription, status, end) in [
+                (format!("live-{user}"), "active", NOW + 30 * DAY),
+                (format!("old-{user}"), "canceled", NOW + 29 * DAY),
+            ] {
+                store
+                    .connection()
+                    .execute(
+                        "INSERT INTO stripe_subscription VALUES (?1,'cus',?2,?3,?4,?5,?6,?7)",
+                        params![subscription, user, plan, seats, end, status, NOW],
+                    )
+                    .expect("subscription");
+                store
+                    .connection()
+                    .execute(
+                        "INSERT INTO stripe_paid_entitlement VALUES (?1,?2,'invoice',?3,?3,?4,?5,?6)",
+                        params![subscription, user, NOW, end, plan, seats],
+                    )
+                    .expect("paid");
+            }
+        }
+        let end = NOW + 30 * DAY;
+        let view = store.list_active_premium(end + 1).expect("view");
+        assert_eq!(view.plus.len(), 1);
+        assert_eq!(view.plus[0].expires_at, end);
+        assert_eq!(view.plus[0].source, "stripe");
+        assert_eq!(view.passes.len(), 1);
+        assert_eq!(view.passes[0].expires_at, end);
+        assert_eq!(view.passes[0].seats, 5);
+        assert_eq!(
+            store
+                .list_active_premium(end + crate::STRIPE_RENEWAL_GRACE_MS)
+                .expect("view"),
+            AdminPassesView::default()
         );
     }
 

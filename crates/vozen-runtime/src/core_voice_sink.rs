@@ -25,14 +25,15 @@ use serenity::{
         CreateSelectMenuKind, CreateSelectMenuOption, CreateThread, EditInteractionResponse,
     },
     client::Context,
-    http::{LightMethod, Request, Route},
+    http::{HttpError, LightMethod, Request, Route},
     model::{
         Permissions,
         application::{
             ButtonStyle, CommandType, ComponentInteractionDataKind, InputTextStyle, Interaction,
         },
-        channel::{Channel, ChannelType},
+        channel::{AutoArchiveDuration, Channel, ChannelType},
         id::{ChannelId, GuildId, UserId},
+        user::User,
     },
 };
 use vozen_core::{PublicQueueItem, QueueLane, QueueSource, SynthesisEngine, detect_language};
@@ -47,14 +48,17 @@ use vozen_discord::{
     QueueControlInvocation, QueueControlOutcome, QueueControlService, RandomizerCommand,
     RandomizerSession, RejoinChannelState, RenderedGameAction, SongbirdCommandPlayback,
     SongbirdVoiceSessionTransport, VoiceResponseLocalizer, build_greeting, collect_message_media,
-    consume_planned_rejoin_marker, is_join_into_channel, parse_amount_component_id,
-    parse_cast_component_id, parse_fill_component_id, parse_game_play_command,
-    parse_game_stop_command, parse_modal_options, parse_queue_command, parse_randomizer_command,
-    parse_setup_command, parse_speak_message_command, pick_option, render_game_action,
-    render_game_finish,
+    consume_planned_rejoin_marker, is_join_into_channel, note_command_outcome,
+    parse_amount_component_id, parse_cast_component_id, parse_fill_component_id,
+    parse_game_play_command, parse_game_stop_command, parse_modal_options, parse_queue_command,
+    parse_randomizer_command, parse_setup_command, parse_speak_message_command, pick_option,
+    render_game_action, render_game_channel_result, render_game_finish, should_stay_in_empty_call,
 };
 use vozen_store::CommunityPromoKind;
-use vozen_store::{GuildConfigPatch, RuntimeBatchBuffer, SqliteStore, utc_day_key};
+use vozen_store::{
+    CommandFailure, CommandOutcome, CommandRefusal, GuildConfigPatch, RuntimeBatchBuffer,
+    SqliteStore, is_birthday_on, utc_day_key,
+};
 
 use crate::ui::{color_for_content, danger_embed, message_embed};
 use crate::{
@@ -74,11 +78,49 @@ type Executor = CoreVoiceInteractionExecutor<
 >;
 type MessageService = MessageVoiceService<PerUserCommandSynthesizer, SongbirdCommandPlayback>;
 
+/// Why an automatic join would get no answer from Discord, or `None` when it can go ahead.
+fn autojoin_obstacle(
+    permissions: Permissions,
+    user_limit: Option<u32>,
+    occupancy: usize,
+) -> Option<&'static str> {
+    if !permissions.contains(Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK)
+    {
+        return Some("missing_permissions");
+    }
+    let is_full = user_limit.is_some_and(|limit| limit > 0 && occupancy >= limit as usize);
+    (is_full && !permissions.intersects(Permissions::MOVE_MEMBERS | Permissions::ADMINISTRATOR))
+        .then_some("channel_full")
+}
+
+fn autojoin_is_paused(failures: &mut BTreeMap<String, i64>, guild_id: &str, now_ms: i64) -> bool {
+    failures.retain(|_, failed_at| now_ms.saturating_sub(*failed_at) < AUTOJOIN_RETRY_DELAY_MS);
+    failures.contains_key(guild_id)
+}
+
 fn no_mentions() -> CreateAllowedMentions {
     CreateAllowedMentions::new()
         .all_users(false)
         .all_roles(false)
         .everyone(false)
+}
+
+/// Facts for speech that Vozen itself generates: games, greetings and service notices. `None`
+/// roles mean that the member could not be read, which deliberately fails closed when a queue-role
+/// policy is configured; a present empty list keeps the standard lane without applying a human
+/// member's blocked/priority roles to the bot itself.
+fn bot_generated_speech_facts(
+    guild_id: &str,
+    channel_id: &str,
+    bot_id: String,
+) -> CoreVoiceInteractionFacts {
+    CoreVoiceInteractionFacts {
+        guild_id: guild_id.to_owned(),
+        channel_id: channel_id.to_owned(),
+        user_id: bot_id,
+        member_role_ids: Some(Vec::new()),
+        can_manage_guild: false,
+    }
 }
 
 struct VoiceDependencies {
@@ -90,11 +132,18 @@ struct VoiceDependencies {
 const GAME_PICK_TTL_MS: i64 = 60_000;
 const MAX_PENDING_GAME_PICKS: usize = 1024;
 const GAME_THREAD_DELETE_DELAY: Duration = Duration::from_secs(5);
-const GAME_LANGUAGE_CHOICES: [(&str, &str); 4] = [
+/// A game that is over as soon as it starts leaves its only text in the thread: keep it readable.
+const ONE_SHOT_THREAD_DELETE_DELAY: Duration = Duration::from_secs(120);
+const GAME_THREAD_DELETE_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Menu value for "nobody chose a language": the game follows the server's.
+const SERVER_LANGUAGE_CHOICE: &str = "server";
+const GAME_LANGUAGE_CHOICES: [(&str, &str); 6] = [
     ("en", "English"),
     ("pt", "Portuguese"),
     ("es", "Spanish"),
     ("fr", "French"),
+    ("de", "German"),
+    ("it", "Italian"),
 ];
 const GAME_ENGINE_CHOICES: [(&str, &str); 3] = [
     ("google", "Google (gTTS)"),
@@ -104,8 +153,7 @@ const GAME_ENGINE_CHOICES: [(&str, &str); 3] = [
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const GREET_COOLDOWN_MS: i64 = 5 * 60 * 1_000;
 const GREET_COOLDOWN_MAX_ENTRIES: usize = 10_000;
-const CAST_NOT_IN_VOICE: &str =
-    "Ainda nao estou num canal de voz — entra num e corre /join, depois tenta outra vez.";
+const AUTOJOIN_RETRY_DELAY_MS: i64 = 30 * 1_000;
 
 #[derive(Clone)]
 struct PendingGamePick {
@@ -159,8 +207,11 @@ pub struct CoreVoiceGatewaySink {
     randomizer_sessions: Mutex<BTreeMap<String, RandomizerSession>>,
     cast_sessions: Mutex<BTreeMap<String, CastSession>>,
     greet_cooldown: Mutex<BTreeMap<String, i64>>,
+    /// When an automatic join last failed in a guild, for `AUTOJOIN_RETRY_DELAY_MS`.
+    autojoin_failures: Mutex<BTreeMap<String, i64>>,
     planned_rejoin_marker: Option<PathBuf>,
     rejoin_attempted: AtomicBool,
+    rejoin_finished: AtomicBool,
     game_runtime: Option<Arc<GameRuntime>>,
     runtime_batch: RuntimeBatchBuffer,
 }
@@ -206,21 +257,13 @@ impl GameRuntime {
         let bot_id = self.gateway_state.bot_user_id()?;
         self.gateway_state
             .bot_voice_channel_id(guild_id)
-            .map(|_| CoreVoiceInteractionFacts {
-                guild_id: guild_id.to_owned(),
-                channel_id: channel_id.to_owned(),
-                user_id: bot_id,
-                // Game narration is trusted bot-generated speech. `None` means the Discord
-                // member cache is missing and deliberately fails closed when queue-role policy
-                // is configured; a present empty list keeps the standard lane without applying
-                // a human member's blocked/priority roles to the bot itself.
-                member_role_ids: Some(Vec::new()),
-            })
+            .map(|_| bot_generated_speech_facts(guild_id, channel_id, bot_id))
     }
 
     async fn send_content(
         &self,
         context: &Context,
+        guild_id: &str,
         channel_id: &str,
         content: String,
     ) -> Result<(), GatewayEventDispatchError> {
@@ -236,7 +279,11 @@ impl GameRuntime {
                     .body(Some(body)),
             )
             .await
-            .map_err(|_| GatewayEventDispatchError)?;
+            .map_err(|error| {
+                // Game workers drop the content-free error, so the status is logged here.
+                eprintln!("{}", game_post_failure_line(guild_id, http_status(&error)));
+                GatewayEventDispatchError
+            })?;
         Ok(())
     }
 
@@ -264,7 +311,8 @@ impl GameRuntime {
             .unwrap_or(self.default_engine);
         for rendered in actions {
             if let Some(content) = rendered.content(&self.localizer, Some(locale), guild_locale) {
-                self.send_content(context, channel_id, content).await?;
+                self.send_content(context, guild_id, channel_id, content)
+                    .await?;
             }
             let Some(speech) = rendered.speech.as_ref() else {
                 continue;
@@ -345,13 +393,33 @@ impl GameRuntime {
         .await
     }
 
-    async fn schedule_thread_delete(&self, context: &Context, channel_id: String) {
+    async fn schedule_thread_delete(&self, context: &Context, channel_id: String, delay: Duration) {
+        let Some(thread) = channel_id
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .map(ChannelId::new)
+        else {
+            return;
+        };
         let http = context.http.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(GAME_THREAD_DELETE_DELAY).await;
-            let _ = ChannelId::new(channel_id.parse::<u64>().unwrap_or_default())
-                .delete(&http)
-                .await;
+            tokio::time::sleep(delay).await;
+            let mut retried = false;
+            while let Err(error) = thread.delete(&http).await {
+                match thread_delete_step(http_status(&error), retried) {
+                    ThreadDeleteStep::Done => break,
+                    ThreadDeleteStep::Retry => {
+                        eprintln!("[game] failed to delete a game thread, retrying: {error}");
+                        retried = true;
+                        tokio::time::sleep(GAME_THREAD_DELETE_RETRY_DELAY).await;
+                    }
+                    ThreadDeleteStep::GiveUp => {
+                        eprintln!("[game] gave up deleting a game thread: {error}");
+                        break;
+                    }
+                }
+            }
         });
     }
 
@@ -376,8 +444,10 @@ impl GameRuntime {
             &BTreeMap::new(),
         )?;
         // The notice is best-effort; the thread must be cleaned up even if it cannot be posted.
-        let posted = self.send_content(context, &parent, content).await;
-        self.schedule_thread_delete(context, session.channel_id)
+        let posted = self
+            .send_content(context, &session.guild_id, &parent, content)
+            .await;
+        self.schedule_thread_delete(context, session.channel_id, GAME_THREAD_DELETE_DELAY)
             .await;
         posted
     }
@@ -476,36 +546,23 @@ impl GameRuntime {
                     posted = posted.and(finished);
                 }
                 if let Some(parent) = session.parent_channel_id {
-                    let winner = session
-                        .scores
-                        .iter()
-                        .filter(|score| score.points > 0)
-                        .max_by_key(|score| score.points)
-                        .map(|score| format!("<@{}>", score.user_id));
-                    let content = if let Some(winner) = winner {
-                        let mut parameters = BTreeMap::new();
-                        parameters.insert("winner", winner);
-                        self.render(
-                            "game.thread.winner",
-                            Some(&session.locale),
-                            None,
-                            &parameters,
-                        )
-                    } else {
-                        self.render(
-                            "game.thread.ended",
-                            Some(&session.locale),
-                            None,
-                            &BTreeMap::new(),
-                        )
-                    };
+                    let result = render_game_channel_result(&session.scores);
+                    let content =
+                        self.render(result.key, Some(&session.locale), None, &result.parameters);
                     let announced = match content {
-                        Ok(content) => self.send_content(context, &parent, content).await,
+                        Ok(content) => {
+                            self.send_content(context, &session.guild_id, &parent, content)
+                                .await
+                        }
                         Err(error) => Err(error),
                     };
                     posted = posted.and(announced);
-                    self.schedule_thread_delete(context, session.channel_id)
-                        .await;
+                    self.schedule_thread_delete(
+                        context,
+                        session.channel_id,
+                        GAME_THREAD_DELETE_DELAY,
+                    )
+                    .await;
                 }
                 posted?;
             }
@@ -606,17 +663,8 @@ impl GameRuntime {
         game_name: &str,
     ) -> Option<String> {
         let parent = parent_channel_id.parse::<u64>().ok().map(ChannelId::new)?;
-        let name = format!("🎮 {}", game_name)
-            .chars()
-            .take(100)
-            .collect::<String>();
         parent
-            .create_thread(
-                &context.http,
-                CreateThread::new(name)
-                    .kind(ChannelType::PublicThread)
-                    .audit_log_reason("Vozen game session"),
-            )
+            .create_thread(&context.http, game_thread(game_name))
             .await
             .ok()
             .map(|channel| channel.id.get().to_string())
@@ -707,8 +755,9 @@ impl GameRuntime {
                 admission,
                 &locale,
                 guild_locale.as_deref(),
+                &guild_id,
                 game_id,
-                active_channel_id.as_deref(),
+                active_channel_id,
             );
         }
         let server_locale = self
@@ -730,9 +779,12 @@ impl GameRuntime {
                 .ok()
             })
             .unwrap_or_else(|| game_id.to_owned());
-        let thread_id = self
-            .create_game_thread(context, &parent_channel_id, &game_name)
-            .await;
+        let thread_id = if game_uses_thread(game_id) {
+            self.create_game_thread(context, &parent_channel_id, &game_name)
+                .await
+        } else {
+            None
+        };
         let game_channel_id = thread_id
             .clone()
             .unwrap_or_else(|| parent_channel_id.clone());
@@ -752,7 +804,8 @@ impl GameRuntime {
                 user_premium,
                 guild_premium,
                 seed: now,
-                now_ms: now,
+                // Creating the thread took time that must not come out of the first round.
+                now_ms: system_now_ms(),
             })
             .map_err(|_| GatewayEventDispatchError)?;
         let actions = match &outcome {
@@ -771,8 +824,9 @@ impl GameRuntime {
                     },
                     &locale,
                     guild_locale.as_deref(),
+                    &guild_id,
                     game_id,
-                    active_channel_id.as_deref(),
+                    active_channel_id,
                 );
             }
         };
@@ -797,6 +851,15 @@ impl GameRuntime {
                 .await;
             return Err(error);
         }
+        let finished = finished_at_start(&actions);
+        if finished {
+            // No finish event follows a one-shot game, so nothing else releases its engine.
+            release_idle_engine(&self.coordinator, &self.session_engines, &guild_id);
+            if let Some(thread_id) = thread_id.clone() {
+                self.schedule_thread_delete(context, thread_id, ONE_SHOT_THREAD_DELETE_DELAY)
+                    .await;
+            }
+        }
         if let Some(thread_id) = thread_id {
             let mut parameters = BTreeMap::new();
             parameters.insert("game", game_name);
@@ -811,7 +874,7 @@ impl GameRuntime {
             let mut parameters = BTreeMap::new();
             parameters.insert("game", game_name);
             self.render(
-                "game.start.started",
+                channel_start_key(finished),
                 None,
                 Some(&server_locale),
                 &parameters,
@@ -824,8 +887,9 @@ impl GameRuntime {
         admission: GamePlayAdmission,
         locale: &str,
         guild_locale: Option<&str>,
+        guild_id: &str,
         game_id: &str,
-        active_channel_id: Option<&str>,
+        active_channel_id: Option<String>,
     ) -> Result<String, GatewayEventDispatchError> {
         match admission {
             GamePlayAdmission::UnknownGame => {
@@ -834,19 +898,15 @@ impl GameRuntime {
                 self.render("game.unknownGame", Some(locale), guild_locale, &parameters)
             }
             GamePlayAdmission::AlreadyActive => {
-                let mut parameters = BTreeMap::new();
-                parameters.insert(
-                    "channel",
-                    active_channel_id
-                        .map(|channel| format!("<#{}>", channel))
-                        .unwrap_or_else(|| "the current game".to_owned()),
-                );
-                self.render(
-                    "game.start.alreadyActive",
-                    Some(locale),
-                    guild_locale,
-                    &parameters,
-                )
+                // Another start can win the race after the caller looked for an active game.
+                let channel_id = active_channel_id.or_else(|| {
+                    self.coordinator
+                        .lock()
+                        .ok()
+                        .and_then(|coordinator| coordinator.channel_of(guild_id).map(str::to_owned))
+                });
+                let (key, parameters) = active_game_reply(channel_id);
+                self.render(key, Some(locale), guild_locale, &parameters)
             }
             GamePlayAdmission::VoiceUnavailable => self.render(
                 "game.start.needVoice",
@@ -885,25 +945,19 @@ impl GameRuntime {
         }
     }
 
-    fn default_game_language(locale: &str) -> &'static str {
-        let locale = locale.to_ascii_lowercase();
-        if locale.starts_with("pt") {
-            "pt"
-        } else if locale.starts_with("es") {
-            "es"
-        } else if locale.starts_with("fr") {
-            "fr"
-        } else {
-            "en"
-        }
+    /// Only a language from the menu is kept. `None` leaves the game in the server language.
+    fn chosen_game_language(value: Option<&str>) -> Option<String> {
+        value
+            .filter(|value| GAME_LANGUAGE_CHOICES.iter().any(|(key, _)| key == value))
+            .map(str::to_owned)
     }
 
-    fn game_language_label(value: &str) -> &'static str {
+    fn game_language_label(selected: Option<&str>, server_language: &'static str) -> &'static str {
         GAME_LANGUAGE_CHOICES
             .iter()
-            .find(|(key, _)| *key == value)
+            .find(|(key, _)| Some(*key) == selected)
             .map(|(_, label)| *label)
-            .unwrap_or("English")
+            .unwrap_or(server_language)
     }
 
     fn game_engine(value: &str) -> Option<SynthesisEngine> {
@@ -929,7 +983,7 @@ impl GameRuntime {
         locale: &str,
         guild_locale: Option<&str>,
         selected_game: Option<&str>,
-        selected_language: &str,
+        selected_language: Option<&str>,
         selected_engine: &str,
     ) -> Result<(String, Vec<CreateActionRow>), GatewayEventDispatchError> {
         let prompt = self.render(
@@ -945,14 +999,19 @@ impl GameRuntime {
             &BTreeMap::new(),
         )?;
         let language_label = if locale.to_ascii_lowercase().starts_with("pt") {
-            "Idioma (Word Chain)"
+            "Língua do jogo"
         } else {
-            "Language (Word Chain)"
+            "Game language"
+        };
+        let server_language = if locale.to_ascii_lowercase().starts_with("pt") {
+            "Língua do servidor"
+        } else {
+            "Server language"
         };
         let language_placeholder = if locale.to_ascii_lowercase().starts_with("pt") {
-            "Escolhe uma língua (Word Chain)"
+            "Escolhe a língua do jogo"
         } else {
-            "Choose a language (Word Chain)"
+            "Choose the game language"
         };
         let engine_label = if locale.to_ascii_lowercase().starts_with("pt") {
             "Motor"
@@ -978,11 +1037,11 @@ impl GameRuntime {
                     .description(description.chars().take(100).collect::<String>())
             })
             .collect::<Vec<_>>();
-        let languages = GAME_LANGUAGE_CHOICES
-            .iter()
+        let selected_value = selected_language.unwrap_or(SERVER_LANGUAGE_CHOICE);
+        let languages = std::iter::once((SERVER_LANGUAGE_CHOICE, server_language))
+            .chain(GAME_LANGUAGE_CHOICES)
             .map(|(value, label)| {
-                CreateSelectMenuOption::new(*label, *value)
-                    .default_selection(*value == selected_language)
+                CreateSelectMenuOption::new(label, value).default_selection(value == selected_value)
             })
             .collect::<Vec<_>>();
         let engines = GAME_ENGINE_CHOICES
@@ -1030,7 +1089,7 @@ impl GameRuntime {
             });
         let content = format!(
             "{prompt}\n{language_label}: {}\n{engine_label}: {}{}",
-            Self::game_language_label(selected_language),
+            Self::game_language_label(selected_language, server_language),
             Self::game_engine_label(selected_engine),
             selected_game_label
                 .map(|game| format!("\nGame: {game}"))
@@ -1104,24 +1163,13 @@ impl GameRuntime {
                         .map_err(|_| GatewayEventDispatchError)?
                         .locale,
                 );
-                let selected_language = play
-                    .language
-                    .as_deref()
-                    .filter(|language| {
-                        GAME_LANGUAGE_CHOICES
-                            .iter()
-                            .any(|(value, _)| value == language)
-                    })
-                    .unwrap_or_else(|| {
-                        Self::default_game_language(guild_locale.as_deref().unwrap_or("en"))
-                    })
-                    .to_owned();
+                let selected_language = Self::chosen_game_language(play.language.as_deref());
                 let (content, rows) = self.game_pick_components(
                     &command.id.get().to_string(),
                     &locale,
                     guild_locale.as_deref(),
                     None,
-                    &selected_language,
+                    selected_language.as_deref(),
                     "google",
                 )?;
                 if let Ok(mut picks) = self.pending_picks.lock() {
@@ -1133,7 +1181,7 @@ impl GameRuntime {
                             parent_channel_id: command.channel_id.get().to_string(),
                             user_id: command.user.id.get().to_string(),
                             selected_game: None,
-                            language: Some(selected_language),
+                            language: selected_language,
                             engine: "google".to_owned(),
                             locale,
                             guild_locale,
@@ -1303,10 +1351,8 @@ impl GameRuntime {
                 }
                 _ => return Ok(true),
             };
-            if !GAME_LANGUAGE_CHOICES
-                .iter()
-                .any(|(value, _)| *value == selected_language)
-            {
+            let chosen_language = Self::chosen_game_language(Some(selected_language));
+            if chosen_language.is_none() && selected_language != SERVER_LANGUAGE_CHOICE {
                 return Ok(true);
             }
             let pick_state = {
@@ -1323,12 +1369,12 @@ impl GameRuntime {
                             && component.user.id.get().to_string() == pick.user_id
                     })
                     .map(|pick| {
-                        pick.language = Some(selected_language.to_owned());
+                        pick.language = chosen_language;
                         (
                             pick.locale.clone(),
                             pick.guild_locale.clone(),
                             pick.selected_game.clone(),
-                            pick.language.clone().unwrap_or_else(|| "en".to_owned()),
+                            pick.language.clone(),
                             pick.engine.clone(),
                         )
                     })
@@ -1358,7 +1404,7 @@ impl GameRuntime {
                 &locale,
                 guild_locale.as_deref(),
                 selected_game.as_deref(),
-                &selected_language,
+                selected_language.as_deref(),
                 &selected_engine,
             )?;
             context
@@ -1407,7 +1453,7 @@ impl GameRuntime {
                             pick.locale.clone(),
                             pick.guild_locale.clone(),
                             pick.selected_game.clone(),
-                            pick.language.clone().unwrap_or_else(|| "en".to_owned()),
+                            pick.language.clone(),
                             pick.engine.clone(),
                         )
                     })
@@ -1437,7 +1483,7 @@ impl GameRuntime {
                 &locale,
                 guild_locale.as_deref(),
                 selected_game.as_deref(),
-                &selected_language,
+                selected_language.as_deref(),
                 &selected_engine,
             )?;
             context
@@ -1486,7 +1532,7 @@ impl GameRuntime {
                             pick.locale.clone(),
                             pick.guild_locale.clone(),
                             pick.selected_game.clone(),
-                            pick.language.clone().unwrap_or_else(|| "en".to_owned()),
+                            pick.language.clone(),
                             pick.engine.clone(),
                         )
                     })
@@ -1516,7 +1562,7 @@ impl GameRuntime {
                 &locale,
                 guild_locale.as_deref(),
                 selected_game.as_deref(),
-                &selected_language,
+                selected_language.as_deref(),
                 &selected_engine,
             )?;
             context
@@ -1710,6 +1756,88 @@ fn game_uses_shared_standings(game_id: &str) -> bool {
     )
 }
 
+/// Roulette posts one prompt and is over, so a thread would have nothing to play in it.
+fn game_uses_thread(game_id: &str) -> bool {
+    game_id != "roulette"
+}
+
+/// A game that runs in the channel itself consumes every message there, so the reply says that
+/// reading is paused. A one-shot game is over by then and pauses nothing.
+fn channel_start_key(finished: bool) -> &'static str {
+    if finished {
+        "game.start.started"
+    } else {
+        "game.start.startedChannel"
+    }
+}
+
+/// The short auto-archive hides a thread that a restart left behind.
+fn game_thread(game_name: &str) -> CreateThread<'static> {
+    let name = format!("🎮 {}", game_name)
+        .chars()
+        .take(100)
+        .collect::<String>();
+    CreateThread::new(name)
+        .kind(ChannelType::PublicThread)
+        .auto_archive_duration(AutoArchiveDuration::OneHour)
+        .audit_log_reason("Vozen game session")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ThreadDeleteStep {
+    Done,
+    Retry,
+    GiveUp,
+}
+
+/// What to do after Discord refused to delete a game thread. A missing thread is a deleted one.
+fn thread_delete_step(status: Option<u16>, retried: bool) -> ThreadDeleteStep {
+    match (status, retried) {
+        (Some(404), _) => ThreadDeleteStep::Done,
+        (_, false) => ThreadDeleteStep::Retry,
+        (_, true) => ThreadDeleteStep::GiveUp,
+    }
+}
+
+/// Discord's answer to a failed REST call, without the URL or the response body.
+fn http_status(error: &serenity::Error) -> Option<u16> {
+    match error {
+        serenity::Error::Http(error) => error.status_code().map(|status| status.as_u16()),
+        _ => None,
+    }
+}
+
+fn game_post_failure_line(guild_id: &str, status: Option<u16>) -> String {
+    let status = status.map_or_else(|| "none".to_owned(), |status| status.to_string());
+    format!("[game] guild={guild_id} post failed status={status}")
+}
+
+fn discord_error_code(error: &serenity::Error) -> Option<isize> {
+    match error {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response)) => {
+            Some(response.error.code)
+        }
+        _ => None,
+    }
+}
+
+/// The text to send alone after Discord refused a streak announcement. Missing Permissions with a
+/// card attached can mean that only the file is denied; any other failure is not worth a retry.
+fn streak_retry_content(
+    code: Option<isize>,
+    had_card: bool,
+    content: Option<String>,
+) -> Option<String> {
+    const MISSING_PERMISSIONS: isize = 50013;
+    content.filter(|text| had_card && code == Some(MISSING_PERMISSIONS) && !text.trim().is_empty())
+}
+
+fn finished_at_start(actions: &[vozen_discord::GameDriverAction]) -> bool {
+    actions
+        .iter()
+        .any(|action| matches!(action, vozen_discord::GameDriverAction::Finished))
+}
+
 fn game_card_body(content: &str) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&json!({
         "flags": 1_u64 << 15,
@@ -1723,6 +1851,116 @@ fn game_card_body(content: &str) -> Result<Vec<u8>, serde_json::Error> {
         }],
         "allowed_mentions": { "parse": [] }
     }))
+}
+
+/// The text already has the `<#…>` around `{channel}`, so it takes the plain channel id.
+fn active_game_reply(channel_id: Option<String>) -> (&'static str, BTreeMap<&'static str, String>) {
+    match channel_id {
+        Some(channel_id) => (
+            "game.start.alreadyActive",
+            BTreeMap::from([("channel", channel_id)]),
+        ),
+        None => ("error.generic", BTreeMap::new()),
+    }
+}
+
+/// What a submitted randomizer form leads to.
+enum RandomizerSubmission {
+    Draw(RandomizerSession, Vec<String>),
+    /// The session is gone, so this form can no longer be used.
+    Expired,
+    /// An option was not usable. The session stays, so the member can send the form again.
+    Rejected,
+}
+
+fn take_randomizer_submission(
+    sessions: &mut BTreeMap<String, RandomizerSession>,
+    session_id: &str,
+    user_id: &str,
+    guild_id: &str,
+    now_ms: i64,
+    modal: &serenity::model::application::ModalInteraction,
+) -> RandomizerSubmission {
+    let Some(session) = sessions.get(session_id) else {
+        return RandomizerSubmission::Expired;
+    };
+    let amount = session.amount.filter(|_| {
+        CoreVoiceGatewaySink::randomizer_session_matches(session, user_id, guild_id, now_ms)
+    });
+    let Some(amount) = amount else {
+        sessions.remove(session_id);
+        return RandomizerSubmission::Expired;
+    };
+    let Ok(options) = parse_modal_options(modal, amount) else {
+        return RandomizerSubmission::Rejected;
+    };
+    match sessions.remove(session_id) {
+        Some(session) => RandomizerSubmission::Draw(session, options),
+        None => RandomizerSubmission::Expired,
+    }
+}
+
+/// `/cast` and `/queue` text in one language.
+#[derive(Clone, Copy)]
+struct CastText<'a> {
+    localizer: &'a VoiceResponseLocalizer,
+    locale: &'a str,
+}
+
+impl CastText<'_> {
+    fn get(&self, key: &str) -> Result<String, GatewayEventDispatchError> {
+        self.with(key, &BTreeMap::new())
+    }
+
+    fn with(
+        &self,
+        key: &str,
+        parameters: &BTreeMap<&str, String>,
+    ) -> Result<String, GatewayEventDispatchError> {
+        self.localizer
+            .render_key(key, Some(self.locale), None, parameters)
+            .ok_or(GatewayEventDispatchError)
+    }
+}
+
+/// Kokoro needs the member's Plus or the server's Premium in `/cast` too.
+fn cast_engine_allowed(engine: &str, user_premium: bool, guild_premium: bool) -> bool {
+    engine != "kokoro" || user_premium || guild_premium
+}
+
+/// Reads the plans now, so an expired one no longer counts. A store error counts as not entitled.
+fn cast_engine_entitled(
+    store: &Mutex<SqliteStore>,
+    engine: &str,
+    user_id: &str,
+    guild_id: &str,
+) -> bool {
+    let now = system_now_ms();
+    let (user_premium, guild_premium) = store
+        .lock()
+        .ok()
+        .map(|store| {
+            (
+                store.is_user_premium(user_id, now).unwrap_or(false),
+                store.is_guild_premium(guild_id, now).unwrap_or(false),
+            )
+        })
+        .unwrap_or((false, false));
+    cast_engine_allowed(engine, user_premium, guild_premium)
+}
+
+/// The reply when the first cast line was refused. `None` means that the cast is still revealed
+/// in the chat.
+fn cast_refusal_key(outcome: CoreTtsOutcome) -> Option<&'static str> {
+    match outcome {
+        CoreTtsOutcome::NotInSameVoice => Some("tts.notInVoice"),
+        CoreTtsOutcome::Blocked => Some("cast.blocked"),
+        CoreTtsOutcome::RateLimited => Some("tts.tooFast"),
+        CoreTtsOutcome::Empty | CoreTtsOutcome::FullyBlocked | CoreTtsOutcome::StoreUnavailable => {
+            Some("cast.failed")
+        }
+        _ => None,
+    }
 }
 
 impl CoreVoiceGatewaySink {
@@ -1808,8 +2046,10 @@ impl CoreVoiceGatewaySink {
             randomizer_sessions: Mutex::new(BTreeMap::new()),
             cast_sessions: Mutex::new(BTreeMap::new()),
             greet_cooldown: Mutex::new(BTreeMap::new()),
+            autojoin_failures: Mutex::new(BTreeMap::new()),
             planned_rejoin_marker,
             rejoin_attempted: AtomicBool::new(false),
+            rejoin_finished: AtomicBool::new(false),
             game_runtime,
             runtime_batch,
             voice_read_fresh: None,
@@ -1919,14 +2159,19 @@ impl CoreVoiceGatewaySink {
                 gcloud,
                 neural,
                 self.gateway_state.metrics(),
-            ),
+            )
+            .with_effects(vozen_tts::VoiceEffects::new(options.ffmpeg.clone())),
             playback: SongbirdCommandPlayback::new_with_metrics(
                 context.clone(),
                 options.queue_cap,
                 self.gateway_state.message_counter(),
                 self.gateway_state.metrics(),
             )
-            .with_telemetry(self.store.clone(), self.runtime_batch.clone()),
+            .with_telemetry(self.store.clone(), self.runtime_batch.clone())
+            .with_call_recovery(SongbirdVoiceSessionTransport::new(
+                context.clone(),
+                self.gateway_state.clone(),
+            )),
             synthesis: GuildSynthesisCoordinator::default(),
         });
         *current = Some(dependencies.clone());
@@ -1946,7 +2191,7 @@ impl CoreVoiceGatewaySink {
         let executor = CoreVoiceInteractionExecutor::new_with_synthesis_coordinator(
             self.store.clone(),
             self.gateway_state.clone(),
-            SongbirdVoiceSessionTransport::new(context.clone()),
+            SongbirdVoiceSessionTransport::new(context.clone(), self.gateway_state.clone()),
             dependencies.synthesizer.clone(),
             dependencies.playback.clone(),
             dependencies.synthesis.clone(),
@@ -2008,7 +2253,11 @@ impl CoreVoiceGatewaySink {
                 vozen_discord::should_attempt_autojoin(&store, facts.as_borrowed()).ok()
             })
             .unwrap_or(false);
-        if !eligible {
+        if !eligible
+            || self.autojoin_failures.lock().is_ok_and(|mut failures| {
+                autojoin_is_paused(&mut failures, &facts.guild_id, system_now_ms())
+            })
+        {
             return None;
         }
         let author_voice_channel_id = facts.author_voice_channel_id.as_deref()?;
@@ -2025,7 +2274,12 @@ impl CoreVoiceGatewaySink {
         let bot = context.http.get_current_user().await.ok()?;
         let bot_member = guild_id.member(&context.http, bot.id).await.ok()?;
         let permissions = guild.user_permissions_in(voice, &bot_member);
-        if !permissions.contains(Permissions::CONNECT | Permissions::SPEAK) {
+        let occupancy = self
+            .gateway_state
+            .voice_member_ids(&facts.guild_id, author_voice_channel_id)
+            .len();
+        if let Some(reason) = autojoin_obstacle(permissions, voice.user_limit, occupancy) {
+            eprintln!("[voice:autojoin] outcome={reason}");
             return None;
         }
         let core_facts = CoreVoiceInteractionFacts {
@@ -2033,14 +2287,27 @@ impl CoreVoiceGatewaySink {
             channel_id: facts.channel_id.clone(),
             user_id: facts.author_id.clone(),
             member_role_ids: None,
+            can_manage_guild: false,
         };
         let executor = self.executor(context).ok()?;
-        if !matches!(
-            executor
-                .join_for_message(&core_facts, author_voice_channel_id)
-                .await,
-            CoreVoiceOutcome::Joined(JoinVoiceOutcome::Joined)
-        ) || self
+        let CoreVoiceOutcome::Joined(outcome) = executor
+            .join_for_message(&core_facts, author_voice_channel_id)
+            .await
+        else {
+            return None;
+        };
+        if outcome != JoinVoiceOutcome::Joined {
+            eprintln!("[voice:autojoin] outcome={outcome:?}");
+            if matches!(
+                outcome,
+                JoinVoiceOutcome::Failed | JoinVoiceOutcome::Unavailable
+            ) && let Ok(mut failures) = self.autojoin_failures.lock()
+            {
+                failures.insert(facts.guild_id.clone(), system_now_ms());
+            }
+            return None;
+        }
+        if self
             .gateway_state
             .voice_channel_id(&facts.guild_id, &facts.author_id)
             .as_deref()
@@ -2116,9 +2383,8 @@ impl CoreVoiceGatewaySink {
             (config, birthday, nickname)
         };
         let today = time::OffsetDateTime::now_utc().date();
-        let is_birthday = birthday.is_some_and(|birthday| {
-            u8::from(today.month()) == birthday.month && today.day() == birthday.day
-        });
+        let is_birthday =
+            birthday.is_some_and(|birthday| is_birthday_on(birthday.day, birthday.month, today));
         if !config.enabled || (!is_birthday && !config.greet_on_join) {
             return;
         }
@@ -2144,16 +2410,11 @@ impl CoreVoiceGatewaySink {
         let Some(bot_id) = self.gateway_state.bot_user_id() else {
             return;
         };
-        let facts = CoreVoiceInteractionFacts {
-            guild_id,
-            channel_id: bot_channel_id.to_owned(),
-            user_id: bot_id,
-            member_role_ids: None,
-        };
+        let facts = bot_generated_speech_facts(&guild_id, bot_channel_id, bot_id);
         let Ok(executor) = self.executor(context) else {
             return;
         };
-        let _ = executor
+        let outcome = executor
             .speak_text_with_voice(
                 &facts,
                 &greeting.text,
@@ -2163,6 +2424,9 @@ impl CoreVoiceGatewaySink {
                 false,
             )
             .await;
+        if outcome != CoreVoiceOutcome::Tts(CoreTtsOutcome::Queued) {
+            eprintln!("[greeting] guild={guild_id} not queued outcome={outcome:?}");
+        }
     }
 
     /// Speaks a service notice (the live transcription notice) in the call Vozen is in, as
@@ -2193,12 +2457,7 @@ impl CoreVoiceGatewaySink {
             self.options.settings.default_speed,
             false,
         );
-        let facts = CoreVoiceInteractionFacts {
-            guild_id: guild_id.to_owned(),
-            channel_id,
-            user_id: bot_id,
-            member_role_ids: None,
-        };
+        let facts = bot_generated_speech_facts(guild_id, &channel_id, bot_id);
         matches!(
             executor
                 .speak_text_with_voice(
@@ -2214,17 +2473,36 @@ impl CoreVoiceGatewaySink {
         )
     }
 
-    async fn leave_if_alone(&self, context: &Context, guild_id: &str, bot_channel_id: &str) {
+    /// Leaves the empty calls that Vozen may no longer stay in. Nothing happens in an empty call,
+    /// so no voice event tells when the Premium that kept Vozen there ends.
+    pub(crate) async fn leave_empty_calls(&self) {
+        let executor = self
+            .executor
+            .lock()
+            .ok()
+            .and_then(|current| current.clone());
+        let Some(executor) = executor else {
+            return;
+        };
+        for (guild_id, channel_id) in self.gateway_state.bot_voice_sessions() {
+            self.leave_if_alone(&executor, &guild_id, &channel_id).await;
+        }
+    }
+
+    async fn leave_if_alone(&self, executor: &Executor, guild_id: &str, bot_channel_id: &str) {
         let humans = self
             .gateway_state
             .human_voice_member_count(guild_id, bot_channel_id);
         if humans > 0 {
             return;
         }
-        let Ok(executor) = self.executor(context) else {
-            return;
-        };
-        let _ = executor.leave_for_lifecycle(guild_id).await;
+        let stays = self
+            .store
+            .lock()
+            .is_ok_and(|store| should_stay_in_empty_call(&store, guild_id, system_now_ms()));
+        if !stays {
+            let _ = executor.leave_for_lifecycle(guild_id).await;
+        }
         // A new voice session must announce its first speaker again.  Keep this state
         // independent of the selected TTS engine: switching between Google and Piper must
         // never make xsaid appear to work in one engine only because the previous session's
@@ -2234,16 +2512,26 @@ impl CoreVoiceGatewaySink {
         }
     }
 
-    /// Restores calls only once per process and only after checking every persisted channel
-    /// against Discord's live REST state. This is intentionally separate from the gateway's
-    /// small transient state: no stale voice presence can authorize a join by itself.
+    /// Somebody disconnected Vozen, so it stays out until it is asked back, also after a restart.
+    /// That does not count while it replaces a lost connection or still restores earlier calls.
+    fn forget_ended_call(&self, guild_id: &str) {
+        if !self.rejoin_finished.load(Ordering::Acquire)
+            || self.gateway_state.is_joining_voice(guild_id)
+        {
+            return;
+        }
+        if let Ok(store) = self.store.lock() {
+            let _ = store.forget_voice_presence(guild_id);
+        }
+    }
+
+    /// Restores calls only after checking every persisted channel against Discord's live REST
+    /// state. This is intentionally separate from the gateway's small transient state: no stale
+    /// voice presence can authorize a join by itself.
     async fn recover_planned_sessions(
         &self,
         context: &Context,
     ) -> Result<(), GatewayEventDispatchError> {
-        if self.rejoin_attempted.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
         let scope = self
             .planned_rejoin_marker
             .as_deref()
@@ -2284,7 +2572,7 @@ impl CoreVoiceGatewaySink {
         PlannedRejoinService::new(
             self.store.clone(),
             self.gateway_state.clone(),
-            SongbirdVoiceSessionTransport::new(context.clone()),
+            SongbirdVoiceSessionTransport::new(context.clone(), self.gateway_state.clone()),
         )
         .recover(scope.as_ref(), system_now_ms(), |guild_id, channel_id| {
             states
@@ -2319,6 +2607,16 @@ impl CoreVoiceGatewaySink {
         VoiceResponseLocalizer::from_generated_contract().map_err(|_| GatewayEventDispatchError)
     }
 
+    fn randomizer_text(
+        &self,
+        key: &str,
+        locale: &str,
+    ) -> Result<String, GatewayEventDispatchError> {
+        self.randomizer_localizer()?
+            .render_key(key, Some(locale), None, &BTreeMap::new())
+            .ok_or(GatewayEventDispatchError)
+    }
+
     fn randomizer_session_matches(
         session: &RandomizerSession,
         user_id: &str,
@@ -2345,6 +2643,7 @@ impl CoreVoiceGatewaySink {
                     .map(|role_id| role_id.get().to_string())
                     .collect()
             }),
+            can_manage_guild: false,
         }
     }
 
@@ -2472,6 +2771,7 @@ impl CoreVoiceGatewaySink {
         let parsed = match parse_randomizer_command(&command.data) {
             Ok(parsed) => parsed,
             Err(_) => {
+                note_command_outcome(CommandOutcome::Refused(CommandRefusal::BadInput));
                 command.create_response(context, CreateInteractionResponse::Message(
                     CreateInteractionResponseMessage::new()
                         .content("Choose a language and voice engine in `/randomizer`, and provide at least two options.")
@@ -2507,7 +2807,7 @@ impl CoreVoiceGatewaySink {
                     .defer(context)
                     .await
                     .map_err(|_| GatewayEventDispatchError)?;
-                let content = self
+                let result = self
                     .randomizer_result(
                         context,
                         &facts,
@@ -2516,7 +2816,17 @@ impl CoreVoiceGatewaySink {
                         &options,
                         (&language, &engine),
                     )
-                    .await?;
+                    .await;
+                let Ok(content) = result else {
+                    let content = self.randomizer_text("error.generic", &command.locale)?;
+                    let _ = command
+                        .edit_response(
+                            context,
+                            EditInteractionResponse::new().embeds(vec![danger_embed(content)]),
+                        )
+                        .await;
+                    return Err(GatewayEventDispatchError);
+                };
                 command
                     .edit_response(
                         context,
@@ -2673,6 +2983,23 @@ impl CoreVoiceGatewaySink {
         }
     }
 
+    /// The answer to a form whose session is gone. A form opened by the command itself has no
+    /// panel to retire, so it gets a private message.
+    fn expired_randomizer_modal_response(
+        has_source_message: bool,
+        content: String,
+    ) -> CreateInteractionResponse {
+        if has_source_message {
+            retired_panel_response()
+        } else {
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(content)
+                    .ephemeral(true),
+            )
+        }
+    }
+
     async fn handle_randomizer_modal(
         &self,
         context: &Context,
@@ -2688,21 +3015,51 @@ impl CoreVoiceGatewaySink {
         self.prune_randomizer_sessions(now_ms);
         let guild_id = guild_id.get().to_string();
         let user_id = modal.user.id.get().to_string();
-        let session = self
-            .randomizer_sessions
-            .lock()
-            .map_err(|_| GatewayEventDispatchError)?
-            .remove(&session_id);
-        let Some(session) = session else {
-            return Ok(true);
+        let submission = {
+            let mut sessions = self
+                .randomizer_sessions
+                .lock()
+                .map_err(|_| GatewayEventDispatchError)?;
+            take_randomizer_submission(
+                &mut sessions,
+                &session_id,
+                &user_id,
+                &guild_id,
+                now_ms,
+                &modal,
+            )
         };
-        let Some(amount) = session.amount else {
-            return Ok(true);
+        let (session, options) = match submission {
+            RandomizerSubmission::Draw(session, options) => (session, options),
+            RandomizerSubmission::Expired => {
+                modal
+                    .create_response(
+                        context,
+                        Self::expired_randomizer_modal_response(
+                            modal.message.is_some(),
+                            self.randomizer_text("rand.timeout", &modal.locale)?,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| GatewayEventDispatchError)?;
+                return Ok(true);
+            }
+            RandomizerSubmission::Rejected => {
+                let content = self.randomizer_text("error.generic", &modal.locale)?;
+                modal
+                    .create_response(
+                        context,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(content)
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| GatewayEventDispatchError)?;
+                return Ok(true);
+            }
         };
-        if !Self::randomizer_session_matches(&session, &user_id, &guild_id, now_ms) {
-            return Ok(true);
-        }
-        let options = parse_modal_options(&modal, amount).map_err(|_| GatewayEventDispatchError)?;
         let facts = Self::randomizer_facts(
             &guild_id,
             &modal.channel_id.get().to_string(),
@@ -2716,7 +3073,7 @@ impl CoreVoiceGatewaySink {
             )
             .await
             .map_err(|_| GatewayEventDispatchError)?;
-        let content = self
+        let result = self
             .randomizer_result(
                 context,
                 &facts,
@@ -2725,7 +3082,17 @@ impl CoreVoiceGatewaySink {
                 &options,
                 (&session.language, &session.engine),
             )
-            .await?;
+            .await;
+        let Ok(content) = result else {
+            let content = self.randomizer_text("error.generic", &modal.locale)?;
+            let _ = modal
+                .edit_response(
+                    context,
+                    EditInteractionResponse::new().embeds(vec![danger_embed(content)]),
+                )
+                .await;
+            return Err(GatewayEventDispatchError);
+        };
         modal
             .edit_response(
                 context,
@@ -2759,13 +3126,25 @@ impl CoreVoiceGatewaySink {
         }
     }
 
-    fn cast_panel_content(session: &CastSession) -> String {
-        let theme = session
+    fn cast_text<'a>(&'a self, locale: &'a str) -> Result<CastText<'a>, GatewayEventDispatchError> {
+        self.localizer
+            .as_ref()
+            .map(|localizer| CastText { localizer, locale })
+            .ok_or(GatewayEventDispatchError)
+    }
+
+    fn cast_panel_content(
+        text: CastText<'_>,
+        session: &CastSession,
+    ) -> Result<String, GatewayEventDispatchError> {
+        let theme = match session
             .theme_key
             .as_deref()
             .and_then(vozen_discord::cast_theme_by_key)
-            .map(|theme| theme.label)
-            .unwrap_or("choose a theme");
+        {
+            Some(theme) => theme.label.to_owned(),
+            None => text.get("cast.pickTheme")?,
+        };
         let language = CAST_LANGUAGE_CHOICES
             .iter()
             .find(|choice| choice.value == session.language)
@@ -2777,52 +3156,68 @@ impl CoreVoiceGatewaySink {
             "gcloud" => "Google HD",
             _ => "Google (gTTS)",
         };
-        let mut content = format!(
-            "🎭 **Create a cast for your voice call**\nTheme: {theme}\nLanguage: {language}\nEngine: {engine}"
-        );
+        let mut content = text.with(
+            "cast.panel",
+            &BTreeMap::from([
+                ("theme", theme),
+                ("language", language.to_owned()),
+                ("engine", engine.to_owned()),
+            ]),
+        )?;
         if session.theme_key.as_deref() == Some("pokemon") {
-            content.push_str(
-                "\n-# Unofficial fan reference; not affiliated with Nintendo, Game Freak, or The Pokémon Company.",
-            );
+            content.push_str(&format!("\n-# {}", text.get("cast.fanNotice")?));
         }
-        content
+        Ok(content)
     }
 
-    fn cast_panel_payload(interaction_id: &str, session: &CastSession) -> Value {
-        json!({
+    fn cast_panel_payload(
+        text: CastText<'_>,
+        interaction_id: &str,
+        session: &CastSession,
+    ) -> Result<Value, GatewayEventDispatchError> {
+        Ok(json!({
             "type": 4,
             "data": {
                 "flags": 32832,
-                "components": [Self::cast_panel_container(interaction_id, session)]
+                "components": [Self::cast_panel_container(text, interaction_id, session)?]
             }
-        })
+        }))
     }
 
     /// Components V2 is the only Discord layout that visually nests action rows inside the
     /// rounded card. Serenity 0.12 does not expose type 17 yet, so we serialize this small
     /// payload directly while continuing to use Serenity's builders for every child control.
-    fn cast_panel_container(interaction_id: &str, session: &CastSession) -> Value {
-        let rows = serde_json::to_value(Self::cast_panel_components(interaction_id, session))
-            .expect("cast action rows are serializable");
+    fn cast_panel_container(
+        text: CastText<'_>,
+        interaction_id: &str,
+        session: &CastSession,
+    ) -> Result<Value, GatewayEventDispatchError> {
+        let rows =
+            serde_json::to_value(Self::cast_panel_components(text, interaction_id, session)?)
+                .expect("cast action rows are serializable");
         let mut children = vec![json!({
             "type": 10,
-            "content": Self::cast_panel_content(session),
+            "content": Self::cast_panel_content(text, session)?,
         })];
         if let Value::Array(rows) = rows {
             children.extend(rows);
         }
-        json!({
+        Ok(json!({
             "type": 17,
             "accent_color": 0x5865F2u32,
             "components": children,
-        })
+        }))
     }
 
-    fn cast_panel_edit_payload(interaction_id: &str, session: &CastSession) -> Value {
-        json!({
+    fn cast_panel_edit_payload(
+        text: CastText<'_>,
+        interaction_id: &str,
+        session: &CastSession,
+    ) -> Result<Value, GatewayEventDispatchError> {
+        Ok(json!({
             "flags": 32768,
-            "components": [Self::cast_panel_container(interaction_id, session)]
-        })
+            "components": [Self::cast_panel_container(text, interaction_id, session)?]
+        }))
     }
 
     fn cast_terminal_edit_payload(content: &str, accent_color: u32) -> Value {
@@ -2834,76 +3229,6 @@ impl CoreVoiceGatewaySink {
                 "components": [{"type": 10, "content": content}]
             }]
         })
-    }
-
-    #[allow(dead_code)]
-    fn cast_panel_response_legacy(
-        interaction_id: &str,
-        session: &CastSession,
-    ) -> CreateInteractionResponse {
-        let themes = CAST_THEMES
-            .iter()
-            .map(|theme| {
-                CreateSelectMenuOption::new(theme.label, theme.key)
-                    .default_selection(session.theme_key.as_deref() == Some(theme.key))
-            })
-            .collect();
-        let languages = CAST_LANGUAGE_CHOICES
-            .iter()
-            .map(|choice| {
-                CreateSelectMenuOption::new(choice.name, choice.value)
-                    .default_selection(choice.value == session.language)
-            })
-            .collect();
-        let engines = [
-            ("Google (gTTS)", "google"),
-            ("Piper", "piper"),
-            ("Kokoro", "kokoro"),
-        ]
-        .into_iter()
-        .map(|(label, value)| {
-            CreateSelectMenuOption::new(label, value).default_selection(value == session.engine)
-        })
-        .collect();
-        let theme_menu = CreateSelectMenu::new(
-            format!("cast:theme:{interaction_id}"),
-            CreateSelectMenuKind::String { options: themes },
-        )
-        .placeholder("Choose a theme")
-        .min_values(1)
-        .max_values(1);
-        let language_menu = CreateSelectMenu::new(
-            format!("cast:language:{interaction_id}"),
-            CreateSelectMenuKind::String { options: languages },
-        )
-        .placeholder("Choose a language")
-        .min_values(1)
-        .max_values(1);
-        let engine_menu = CreateSelectMenu::new(
-            format!("cast:engine:{interaction_id}"),
-            CreateSelectMenuKind::String { options: engines },
-        )
-        .placeholder("Choose a voice engine")
-        .min_values(1)
-        .max_values(1);
-        let reveal = CreateButton::new(format!("cast:reveal:{interaction_id}"))
-            .label("Reveal cast")
-            .style(ButtonStyle::Primary)
-            .disabled(session.theme_key.is_none());
-        let cancel = CreateButton::new(format!("cast:cancel:{interaction_id}"))
-            .label("Cancel")
-            .style(ButtonStyle::Secondary);
-        CreateInteractionResponse::Message(
-            CreateInteractionResponseMessage::new()
-                .embed(message_embed(Self::cast_panel_content(session)))
-                .ephemeral(true)
-                .components(vec![
-                    CreateActionRow::SelectMenu(theme_menu),
-                    CreateActionRow::SelectMenu(language_menu),
-                    CreateActionRow::SelectMenu(engine_menu),
-                    CreateActionRow::Buttons(vec![reveal, cancel]),
-                ]),
-        )
     }
 
     /// Called only after the setup session's current actor/guild/Manage Server checks.
@@ -3344,6 +3669,7 @@ impl CoreVoiceGatewaySink {
         let Some(facts) = CoreVoiceInteractionFacts::from_command(command) else {
             return Ok(());
         };
+        let text = self.cast_text(&command.locale)?;
         let guild_id = guild_id.get().to_string();
         let user_id = command.user.id.get().to_string();
         let Some(user_voice) = self.gateway_state.voice_channel_id(&guild_id, &user_id) else {
@@ -3352,7 +3678,7 @@ impl CoreVoiceGatewaySink {
                     context,
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
-                            .embed(danger_embed(CAST_NOT_IN_VOICE))
+                            .embed(danger_embed(text.get("tts.notInVoice")?))
                             .ephemeral(true),
                     ),
                 )
@@ -3371,7 +3697,7 @@ impl CoreVoiceGatewaySink {
                     context,
                     CreateInteractionResponse::Message(
                         CreateInteractionResponseMessage::new()
-                            .embed(danger_embed(CAST_NOT_IN_VOICE))
+                            .embed(danger_embed(text.get("tts.notInVoice")?))
                             .ephemeral(true),
                     ),
                 )
@@ -3389,8 +3715,14 @@ impl CoreVoiceGatewaySink {
                 vozen_store::UserEngine::Kokoro => "kokoro",
                 _ => "google",
             })
-            .unwrap_or("piper")
-            .to_owned();
+            .unwrap_or("piper");
+        // The saved preference stays as it is; only this panel starts on the free engine.
+        let engine = if cast_engine_entitled(&self.store, engine, &user_id, &guild_id) {
+            engine
+        } else {
+            "piper"
+        }
+        .to_owned();
         let session = CastSession {
             user_id,
             guild_id: guild_id.clone(),
@@ -3411,7 +3743,7 @@ impl CoreVoiceGatewaySink {
             .create_interaction_response(
                 command.id,
                 &command.token,
-                &Self::cast_panel_payload(&command.id.get().to_string(), &session),
+                &Self::cast_panel_payload(text, &command.id.get().to_string(), &session)?,
                 Vec::new(),
             )
             .await
@@ -3462,6 +3794,8 @@ impl CoreVoiceGatewaySink {
                 .map_err(|_| GatewayEventDispatchError)?;
             return Ok(true);
         };
+        let text = self.cast_text(&component.locale)?;
+        let mut engine_locked = false;
 
         let selected = match &component.data.kind {
             ComponentInteractionDataKind::StringSelect { values } if values.len() == 1 => {
@@ -3497,7 +3831,12 @@ impl CoreVoiceGatewaySink {
                 {
                     return Ok(true);
                 }
-                session.engine = selected.expect("validated engine");
+                let engine = selected.expect("validated engine");
+                if cast_engine_entitled(&self.store, &engine, &user_id, &guild_id) {
+                    session.engine = engine;
+                } else {
+                    engine_locked = true;
+                }
             }
             CastAction::Cancel => {
                 if let Ok(mut sessions) = self.cast_sessions.lock() {
@@ -3511,7 +3850,7 @@ impl CoreVoiceGatewaySink {
                     .http
                     .edit_original_interaction_response(
                         &component.token,
-                        &Self::cast_terminal_edit_payload("Cast cancelled.", 0x5865F2),
+                        &Self::cast_terminal_edit_payload(&text.get("cast.cancelled")?, 0x5865F2),
                         Vec::new(),
                     )
                     .await
@@ -3547,15 +3886,31 @@ impl CoreVoiceGatewaySink {
             .http
             .edit_original_interaction_response(
                 &component.token,
-                &Self::cast_panel_edit_payload(&session_id, &session),
+                &Self::cast_panel_edit_payload(text, &session_id, &session)?,
                 Vec::new(),
             )
             .await
             .map_err(|_| GatewayEventDispatchError)?;
+        if engine_locked {
+            // The panel above is back on the previous engine; say why.
+            component
+                .create_followup(
+                    context,
+                    CreateInteractionResponseFollowup::new()
+                        .embed(message_embed(text.get("voice.engine.kokoroLocked")?))
+                        .ephemeral(true),
+                )
+                .await
+                .map_err(|_| GatewayEventDispatchError)?;
+        }
         Ok(true)
     }
 
-    fn cast_panel_components(interaction_id: &str, session: &CastSession) -> Vec<CreateActionRow> {
+    fn cast_panel_components(
+        text: CastText<'_>,
+        interaction_id: &str,
+        session: &CastSession,
+    ) -> Result<Vec<CreateActionRow>, GatewayEventDispatchError> {
         let themes = CAST_THEMES
             .iter()
             .map(|theme| {
@@ -3584,36 +3939,36 @@ impl CoreVoiceGatewaySink {
             format!("cast:theme:{interaction_id}"),
             CreateSelectMenuKind::String { options: themes },
         )
-        .placeholder("Choose a theme")
+        .placeholder(text.get("cast.pickTheme")?)
         .min_values(1)
         .max_values(1);
         let language_menu = CreateSelectMenu::new(
             format!("cast:language:{interaction_id}"),
             CreateSelectMenuKind::String { options: languages },
         )
-        .placeholder("Choose a language")
+        .placeholder(text.get("voice.config.pickLanguage")?)
         .min_values(1)
         .max_values(1);
         let engine_menu = CreateSelectMenu::new(
             format!("cast:engine:{interaction_id}"),
             CreateSelectMenuKind::String { options: engines },
         )
-        .placeholder("Choose a voice engine")
+        .placeholder(text.get("voice.config.pickEngine")?)
         .min_values(1)
         .max_values(1);
         let reveal = CreateButton::new(format!("cast:reveal:{interaction_id}"))
-            .label("Reveal cast")
+            .label(text.get("cast.reveal")?)
             .style(ButtonStyle::Primary)
             .disabled(session.theme_key.is_none());
         let cancel = CreateButton::new(format!("cast:cancel:{interaction_id}"))
-            .label("Cancel")
+            .label(text.get("voice.config.cancel")?)
             .style(ButtonStyle::Secondary);
-        vec![
+        Ok(vec![
             CreateActionRow::SelectMenu(theme_menu),
             CreateActionRow::SelectMenu(language_menu),
             CreateActionRow::SelectMenu(engine_menu),
             CreateActionRow::Buttons(vec![reveal, cancel]),
-        ]
+        ])
     }
 
     async fn finish_cast_reveal(
@@ -3622,6 +3977,7 @@ impl CoreVoiceGatewaySink {
         component: &serenity::model::application::ComponentInteraction,
         session: &CastSession,
     ) -> Result<(), GatewayEventDispatchError> {
+        let text = self.cast_text(&component.locale)?;
         if self
             .gateway_state
             .voice_channel_id(&session.guild_id, &session.user_id)
@@ -3637,7 +3993,27 @@ impl CoreVoiceGatewaySink {
                 .http
                 .edit_original_interaction_response(
                     &component.token,
-                    &Self::cast_terminal_edit_payload(CAST_NOT_IN_VOICE, 0xED4245),
+                    &Self::cast_terminal_edit_payload(&text.get("tts.notInVoice")?, 0xED4245),
+                    Vec::new(),
+                )
+                .await
+                .map_err(|_| GatewayEventDispatchError)?;
+            return Ok(());
+        }
+        if !cast_engine_entitled(
+            &self.store,
+            &session.engine,
+            &session.user_id,
+            &session.guild_id,
+        ) {
+            context
+                .http
+                .edit_original_interaction_response(
+                    &component.token,
+                    &Self::cast_terminal_edit_payload(
+                        &text.get("voice.engine.kokoroLocked")?,
+                        0xED4245,
+                    ),
                     Vec::new(),
                 )
                 .await
@@ -3653,15 +4029,18 @@ impl CoreVoiceGatewaySink {
             .collect::<Vec<_>>();
         if humans.is_empty() || humans.len() > CAST_MAX_MEMBERS {
             let message = if humans.len() > CAST_MAX_MEMBERS {
-                "There are too many people in this call. `/cast` supports up to 25 humans."
+                text.with(
+                    "cast.tooMany",
+                    &BTreeMap::from([("max", CAST_MAX_MEMBERS.to_string())]),
+                )?
             } else {
-                "Ninguem esta disponivel no canal de voz."
+                text.get("cast.nobodyInCall")?
             };
             context
                 .http
                 .edit_original_interaction_response(
                     &component.token,
-                    &Self::cast_terminal_edit_payload(message, 0xED4245),
+                    &Self::cast_terminal_edit_payload(&message, 0xED4245),
                     Vec::new(),
                 )
                 .await
@@ -3686,7 +4065,7 @@ impl CoreVoiceGatewaySink {
                 .edit_original_interaction_response(
                     &component.token,
                     &Self::cast_terminal_edit_payload(
-                        "A lingua selecionada nao tem uma voz instalada. Escolhe outra lingua e corre `/cast` novamente.",
+                        &text.get("cast.noVoiceForLanguage")?,
                         0xED4245,
                     ),
                     Vec::new(),
@@ -3716,6 +4095,7 @@ impl CoreVoiceGatewaySink {
                     .map(|role_id| role_id.get().to_string())
                     .collect()
             }),
+            can_manage_guild: false,
         };
         let executor = self.executor(context)?;
         let first_outcome = executor
@@ -3724,28 +4104,13 @@ impl CoreVoiceGatewaySink {
         let CoreVoiceOutcome::Tts(first_tts) = first_outcome else {
             return Ok(());
         };
-        if matches!(
-            first_tts,
-            CoreTtsOutcome::NotInSameVoice
-                | CoreTtsOutcome::Blocked
-                | CoreTtsOutcome::RateLimited
-                | CoreTtsOutcome::Empty
-                | CoreTtsOutcome::FullyBlocked
-                | CoreTtsOutcome::StoreUnavailable
-        ) {
-            let message = match first_tts {
-                CoreTtsOutcome::NotInSameVoice => CAST_NOT_IN_VOICE,
-                CoreTtsOutcome::Blocked => "You cannot use voice commands in this server.",
-                CoreTtsOutcome::RateLimited => {
-                    "You're doing that too quickly. Try again in a moment."
-                }
-                _ => "This cast could not be spoken right now. Run `/cast` again.",
-            };
+        if let Some(key) = cast_refusal_key(first_tts) {
+            let message = text.get(key)?;
             context
                 .http
                 .edit_original_interaction_response(
                     &component.token,
-                    &Self::cast_terminal_edit_payload(message, 0xED4245),
+                    &Self::cast_terminal_edit_payload(&message, 0xED4245),
                     Vec::new(),
                 )
                 .await
@@ -3763,7 +4128,17 @@ impl CoreVoiceGatewaySink {
             .find(|choice| choice.value == session.language)
             .map(|choice| choice.name)
             .unwrap_or("English");
-        let mut public = format!("🎭 **Cast revealed — {theme_label} · {language_label}**");
+        // The reveal is public, so it follows the server language, not the member's own.
+        let public_locale = crate::ui::guild_locale(&self.store, component.guild_id)
+            .unwrap_or_else(|_| component.locale.clone());
+        let public_text = self.cast_text(&public_locale)?;
+        let mut public = public_text.with(
+            "cast.revealed",
+            &BTreeMap::from([
+                ("theme", theme_label.to_owned()),
+                ("language", language_label.to_owned()),
+            ]),
+        )?;
         for assignment in &assignments {
             public.push_str(&format!(
                 "\n• <@{}> → {}",
@@ -3771,9 +4146,7 @@ impl CoreVoiceGatewaySink {
             ));
         }
         if session.theme_key.as_deref() == Some("pokemon") {
-            public.push_str(
-                "\n-# Unofficial fan reference; not affiliated with Nintendo, Game Freak, or The Pokémon Company.",
-            );
+            public.push_str(&format!("\n-# {}", public_text.get("cast.fanNotice")?));
         }
         component
             .create_followup(
@@ -3801,17 +4174,17 @@ impl CoreVoiceGatewaySink {
                 }
             }
         }
-        let terminal_message = if spoken {
-            "Cast revelado e falado no canal de voz."
+        let terminal_message = text.get(if spoken {
+            "cast.revealedSpoken"
         } else {
-            "Cast revelado no chat; a voz esta ocupada."
-        };
+            "cast.revealedBusy"
+        })?;
         context
             .http
             .edit_original_interaction_response(
                 &component.token,
                 &Self::cast_terminal_edit_payload(
-                    terminal_message,
+                    &terminal_message,
                     if spoken { 0x57F287 } else { 0xED4245 },
                 ),
                 Vec::new(),
@@ -3822,12 +4195,33 @@ impl CoreVoiceGatewaySink {
     }
 }
 
+/// Runs `restore` for the first READY of the process only. The READY of another shard can arrive
+/// while it still works, and must not count it as finished.
+async fn restore_once(
+    attempted: &AtomicBool,
+    finished: &AtomicBool,
+    restore: impl Future<Output = Result<(), GatewayEventDispatchError>>,
+) -> Result<(), GatewayEventDispatchError> {
+    if attempted.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let restored = restore.await;
+    finished.store(true, Ordering::Release);
+    restored
+}
+
 #[async_trait]
 impl GatewayEventSink for CoreVoiceGatewaySink {
     async fn on_ready(&self, context: Context) -> Result<(), GatewayEventDispatchError> {
-        self.recover_planned_sessions(&context).await?;
+        restore_once(
+            &self.rejoin_attempted,
+            &self.rejoin_finished,
+            self.recover_planned_sessions(&context),
+        )
+        .await?;
+        // `leave_empty_calls` needs the executor, also when no command has been used yet.
+        let executor = self.executor(&context)?;
         if let Some(game) = &self.game_runtime {
-            let executor = self.executor(&context)?;
             game.start_tick(context.clone(), executor);
         }
         Ok(())
@@ -3873,11 +4267,7 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
         let service = self.message_service(&context)?;
         let announce_speaker = self.announce_speaker(&facts, &message);
         let detected_language = self.detected_language(&facts, &message.content);
-        let mentioned_users = message
-            .mentions
-            .iter()
-            .map(|user| (user.id.get().to_string(), user.name.clone()))
-            .collect::<BTreeMap<_, _>>();
+        let mentioned_users = mentioned_member_names(&message.mentions);
         let mentioned_channels = message
             .mention_channels
             .iter()
@@ -3885,17 +4275,13 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
             .collect::<BTreeMap<_, _>>();
         // These maps are derived only from this gateway payload. They avoid a guild-wide member
         // cache and are discarded after the message is prepared.
-        let resolve_user = |id: &str| {
-            mentioned_users
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| "someone".to_owned())
-        };
+        let resolve_user = |id: &str| mentioned_users.get(id).cloned().unwrap_or_default();
         let resolve_channel = |id: &str| {
             mentioned_channels
                 .get(id)
                 .cloned()
-                .unwrap_or_else(|| "a channel".to_owned())
+                .or_else(|| self.gateway_state.public_channel_name(&facts.guild_id, id))
+                .unwrap_or_default()
         };
         let outcome = service
             .execute(MessageVoiceInvocation {
@@ -3955,12 +4341,17 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                     .map(|content| style_streak_message(content, talk.streak));
                 let avatar_url = card_avatar_url(&message.author.static_face());
                 let avatar_data_url = fetch_avatar_data_url(Some(&avatar_url)).await;
+                let author_name = message.author.name.clone();
+                // Drawing the card is CPU work, so it stays off the gateway threads.
+                let card = tokio::task::spawn_blocking(move || {
+                    build_streak_card(&author_name, talk.streak, avatar_data_url.as_deref())
+                })
+                .await
+                .ok()
+                .flatten();
+                let has_card = card.is_some();
                 let mut outgoing = CreateMessage::new().allowed_mentions(no_mentions());
-                if let Some(card_bytes) = build_streak_card(
-                    &message.author.name,
-                    talk.streak,
-                    avatar_data_url.as_deref(),
-                ) {
+                if let Some(card_bytes) = card {
                     outgoing =
                         outgoing.add_file(CreateAttachment::bytes(card_bytes, "vozen-streak.png"));
                 } else {
@@ -3969,16 +4360,34 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                         facts.author_id
                     );
                 }
-                if let Some(content) = content {
+                if let Some(content) = &content {
                     outgoing = outgoing.content(content);
                 }
-                if let Err(error) = message
-                    .channel_id
-                    .send_message(&context.http, outgoing)
-                    .await
+                if (has_card || content.is_some())
+                    && let Err(error) = message
+                        .channel_id
+                        .send_message(&context.http, outgoing)
+                        .await
                 {
+                    let retry = streak_retry_content(discord_error_code(&error), has_card, content);
+                    let result = match retry {
+                        Some(content) => message
+                            .channel_id
+                            .send_message(
+                                &context.http,
+                                CreateMessage::new()
+                                    .allowed_mentions(no_mentions())
+                                    .content(content),
+                            )
+                            .await
+                            .map_or_else(
+                                |retry_error| format!("text retry failed: {retry_error}"),
+                                |_| "announced without the card".to_owned(),
+                            ),
+                        None => "not retried".to_owned(),
+                    };
                     eprintln!(
-                        "[streak] announcement send failed for user {}: {error}",
+                        "[streak] announcement send failed for user {}: {error}; {result}",
                         facts.author_id
                     );
                 }
@@ -4166,6 +4575,7 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(_)) => {
                     eprintln!("[setup] setup flow failed after claiming the interaction");
+                    note_command_outcome(CommandOutcome::Failed(CommandFailure::Internal));
                     command
                         .edit_response(
                             &context,
@@ -4181,6 +4591,7 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                 }
                 Err(_) => {
                     eprintln!("[setup] setup flow timed out after claiming the interaction");
+                    note_command_outcome(CommandOutcome::Failed(CommandFailure::Timeout));
                     command
                         .edit_response(
                             &context,
@@ -4280,8 +4691,12 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
                 &command.data,
                 &facts,
                 Some(&command.locale),
-                &|_| "someone".into(),
-                &|_| "channel".into(),
+                &|_| String::new(),
+                &|id| {
+                    self.gateway_state
+                        .public_channel_name(&facts.guild_id, id)
+                        .unwrap_or_default()
+                },
                 |channel_id| async move {
                     let (Some(guild_id), Ok(channel_id)) = (guild_id, channel_id.parse::<u64>())
                     else {
@@ -4390,12 +4805,19 @@ impl GatewayEventSink for CoreVoiceGatewaySink {
         if let Some(bot_channel_id) = self.gateway_state.bot_voice_channel_id(&guild_id) {
             self.greet_joining_member(&context, old.as_ref(), &new, &bot_channel_id)
                 .await;
-            self.leave_if_alone(&context, &guild_id, &bot_channel_id)
-                .await;
-        } else if let Ok(mut speakers) = self.last_speakers.lock() {
-            // The bot left the call (manual leave, disconnect, or permission loss).  The next
-            // session starts fresh so xsaid behaves identically for Google and Piper.
-            speakers.remove(&guild_id);
+            if let Ok(executor) = self.executor(&context) {
+                self.leave_if_alone(&executor, &guild_id, &bot_channel_id)
+                    .await;
+            }
+        } else {
+            if self.gateway_state.bot_user_id() == Some(new.user_id.get().to_string()) {
+                self.forget_ended_call(&guild_id);
+            }
+            if let Ok(mut speakers) = self.last_speakers.lock() {
+                // The bot left the call (manual leave, disconnect, or permission loss).  The next
+                // session starts fresh so xsaid behaves identically for Google and Piper.
+                speakers.remove(&guild_id);
+            }
         }
         Ok(())
     }
@@ -4439,7 +4861,19 @@ impl CoreVoiceGatewaySink {
                     .render_key("speak.emptyMessage", &facts, Some(&command.locale))
                     .map_err(|_| GatewayEventDispatchError)?
             } else {
-                let outcome = executor.speak_text(&facts, raw).await;
+                let mentioned_users = mentioned_member_names(&parsed.message.mentions);
+                let outcome = executor
+                    .speak_text(
+                        &facts,
+                        raw,
+                        &|id| mentioned_users.get(id).cloned().unwrap_or_default(),
+                        &|id| {
+                            self.gateway_state
+                                .public_channel_name(&facts.guild_id, id)
+                                .unwrap_or_default()
+                        },
+                    )
+                    .await;
                 executor
                     .render_speak_outcome(outcome, &facts, Some(&command.locale))
                     .map_err(|_| GatewayEventDispatchError)?
@@ -4486,12 +4920,13 @@ impl CoreVoiceGatewaySink {
                 queue,
             )
             .await;
+        let content = queue_response(self.cast_text(&command.locale)?, outcome)?;
         command
             .create_response(
                 context,
                 CreateInteractionResponse::Message(
                     CreateInteractionResponseMessage::new()
-                        .content(queue_response(outcome))
+                        .content(content)
                         .ephemeral(true),
                 ),
             )
@@ -4540,16 +4975,41 @@ impl CoreVoiceGatewaySink {
         {
             return None;
         }
-        let raw = nickname
-            .or_else(|| {
-                message
-                    .member
-                    .as_ref()
-                    .and_then(|member| member.nick.clone())
-            })
-            .unwrap_or_else(|| message.author.name.clone());
-        sanitize_speaker_name(&raw)
+        let server_nick = message
+            .member
+            .as_ref()
+            .and_then(|member| member.nick.as_deref());
+        spoken_member_name(nickname.as_deref(), server_nick, &message.author)
     }
+}
+
+/// The name Vozen says for a member: the nickname saved in Vozen, the server nickname, the Discord
+/// display name or the username. A name with nothing readable falls back to the username.
+fn spoken_member_name(
+    vozen_nickname: Option<&str>,
+    server_nick: Option<&str>,
+    user: &User,
+) -> Option<String> {
+    let chosen = vozen_nickname
+        .or(server_nick)
+        .unwrap_or_else(|| user.display_name());
+    sanitize_speaker_name(chosen).or_else(|| sanitize_speaker_name(&user.name))
+}
+
+/// Spoken names by user ID. The nickname saved in Vozen is left out, because it would cost one
+/// database read for each mentioned member.
+fn mentioned_member_names(mentions: &[User]) -> BTreeMap<String, String> {
+    mentions
+        .iter()
+        .filter_map(|user| {
+            let server_nick = user
+                .member
+                .as_ref()
+                .and_then(|member| member.nick.as_deref());
+            let name = spoken_member_name(None, server_nick, user)?;
+            Some((user.id.get().to_string(), name))
+        })
+        .collect()
 }
 
 fn sanitize_speaker_name(raw: &str) -> Option<String> {
@@ -4578,60 +5038,67 @@ fn sanitize_speaker_name(raw: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
-fn queue_response(outcome: QueueControlOutcome) -> String {
-    match outcome {
-        QueueControlOutcome::Empty => "The queue is empty.".to_owned(),
-        QueueControlOutcome::Snapshot(items) => {
-            let lines = items.iter().map(queue_item_line).collect::<Vec<_>>();
-            if lines.is_empty() {
-                "The queue is empty.".to_owned()
-            } else {
-                format!("Pending queue ({}):\n{}", lines.len(), lines.join("\n"))
-            }
+fn queue_response(
+    text: CastText<'_>,
+    outcome: QueueControlOutcome,
+) -> Result<String, GatewayEventDispatchError> {
+    text.get(match outcome {
+        QueueControlOutcome::Snapshot(items) if !items.is_empty() => {
+            let title = text.with(
+                "queue.title",
+                &BTreeMap::from([("count", items.len().to_string())]),
+            )?;
+            let lines = items
+                .iter()
+                .map(|item| queue_item_line(text, item))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("{title}\n{}", lines.join("\n")));
         }
-        QueueControlOutcome::Removed => "Removed that queued item.".to_owned(),
-        QueueControlOutcome::Unavailable => "That queue item is unavailable.".to_owned(),
-        QueueControlOutcome::RequiresManageGuild => {
-            "You need Manage Server to control the queue.".to_owned()
-        }
-        QueueControlOutcome::NotInSameVoice => {
-            "Join Vozen's voice channel to control audio.".to_owned()
-        }
-        QueueControlOutcome::Cleared => "Cleared the queue.".to_owned(),
-        QueueControlOutcome::Paused => "Audio paused.".to_owned(),
-        QueueControlOutcome::NothingToPause => "There is no audio to pause.".to_owned(),
-        QueueControlOutcome::Resumed => "Audio resumed.".to_owned(),
-        QueueControlOutcome::NotPaused => "Audio is not paused.".to_owned(),
-        QueueControlOutcome::Skipped => "Skipped the current audio.".to_owned(),
-        QueueControlOutcome::NothingPlaying => "There is no audio to skip.".to_owned(),
-        QueueControlOutcome::PlaybackFailed => "The queue is unavailable right now.".to_owned(),
-    }
+        QueueControlOutcome::Empty | QueueControlOutcome::Snapshot(_) => "queue.empty",
+        QueueControlOutcome::Removed => "queue.removed",
+        QueueControlOutcome::Unavailable => "queue.itemUnavailable",
+        QueueControlOutcome::RequiresManageGuild => "error.needManageGuild",
+        QueueControlOutcome::NotInSameVoice => "queue.joinCall",
+        QueueControlOutcome::Cleared => "queue.cleared",
+        QueueControlOutcome::Paused => "queue.paused",
+        QueueControlOutcome::NothingToPause => "queue.nothingToPause",
+        QueueControlOutcome::Resumed => "queue.resumed",
+        QueueControlOutcome::NotPaused => "queue.notPaused",
+        QueueControlOutcome::Skipped => "skip.skipped",
+        QueueControlOutcome::NothingPlaying => "skip.nothing",
+        QueueControlOutcome::PlaybackFailed => "error.generic",
+    })
 }
 
-fn queue_item_line(item: &PublicQueueItem) -> String {
-    format!(
-        "- `{}` - {}, {}, {}s waiting",
-        item.id,
-        queue_source_label(item.source),
-        queue_lane_label(item.lane),
-        item.age_ms / 1_000
+fn queue_item_line(
+    text: CastText<'_>,
+    item: &PublicQueueItem,
+) -> Result<String, GatewayEventDispatchError> {
+    text.with(
+        "queue.item",
+        &BTreeMap::from([
+            ("id", item.id.clone()),
+            ("source", text.get(queue_source_key(item.source))?),
+            ("lane", text.get(queue_lane_key(item.lane))?),
+            ("seconds", (item.age_ms / 1_000).to_string()),
+        ]),
     )
 }
 
-fn queue_source_label(source: QueueSource) -> &'static str {
+fn queue_source_key(source: QueueSource) -> &'static str {
     match source {
-        QueueSource::Message => "message",
-        QueueSource::Command => "command",
-        QueueSource::Game => "game",
-        QueueSource::Sound => "sound",
-        QueueSource::System => "system",
+        QueueSource::Message => "queue.source.message",
+        QueueSource::Command => "queue.source.command",
+        QueueSource::Game => "queue.source.game",
+        QueueSource::Sound => "queue.source.sound",
+        QueueSource::System => "queue.source.system",
     }
 }
 
-fn queue_lane_label(lane: QueueLane) -> &'static str {
+fn queue_lane_key(lane: QueueLane) -> &'static str {
     match lane {
-        QueueLane::Standard => "standard",
-        QueueLane::Accessibility => "accessibility",
+        QueueLane::Standard => "queue.lane.standard",
+        QueueLane::Accessibility => "queue.lane.accessibility",
     }
 }
 
@@ -4641,6 +5108,24 @@ fn retired_panel_response() -> CreateInteractionResponse {
     CreateInteractionResponse::UpdateMessage(
         CreateInteractionResponseMessage::new().components(Vec::new()),
     )
+}
+
+/// Drops the engine kept for a guild whose game is over. Another game may have started while the
+/// last messages were being posted; its engine stays.
+fn release_idle_engine(
+    coordinator: &Mutex<GameCoordinator>,
+    session_engines: &Mutex<BTreeMap<String, SynthesisEngine>>,
+    guild_id: &str,
+) {
+    let Ok(coordinator) = coordinator.lock() else {
+        return;
+    };
+    if coordinator.active(guild_id) {
+        return;
+    }
+    if let Ok(mut engines) = session_engines.lock() {
+        engines.remove(guild_id);
+    }
 }
 
 /// Forgets a game that was registered with the coordinator but never announced.
@@ -4660,6 +5145,295 @@ fn end_registered_game(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_play_request(game_id: &str) -> GamePlayRequest {
+        GamePlayRequest {
+            guild_id: Some("guild".into()),
+            parent_channel_id: "parent".into(),
+            game_channel_id: "parent".into(),
+            starter_id: "starter".into(),
+            game_id: Some(game_id.into()),
+            language: None,
+            locale: "en".into(),
+            bot_voice_channel_id: Some("voice".into()),
+            user_premium: true,
+            guild_premium: true,
+            seed: 7,
+            now_ms: 100,
+        }
+    }
+
+    fn start_test_game(coordinator: &Mutex<GameCoordinator>, game_id: &str) -> GameStartOutcome {
+        coordinator
+            .lock()
+            .unwrap()
+            .start(test_play_request(game_id))
+            .expect("start")
+    }
+
+    fn started_actions(outcome: GameStartOutcome) -> Vec<vozen_discord::GameDriverAction> {
+        match outcome {
+            GameStartOutcome::Started { actions, .. } => actions,
+            other => panic!("game did not start: {other:?}"),
+        }
+    }
+
+    fn test_game_runtime() -> GameRuntime {
+        let models = vec![
+            "en_US-amy-medium".to_owned(),
+            "de_DE-google-medium".to_owned(),
+        ];
+        GameRuntime {
+            store: Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            gateway_state: GatewayState::default(),
+            coordinator: Arc::new(Mutex::new(GameCoordinator::new(GameDriverFactory::new(
+                models.clone(),
+                "en_US-amy-medium",
+                "en",
+            )))),
+            pending_picks: Mutex::new(BTreeMap::new()),
+            session_engines: Mutex::new(BTreeMap::new()),
+            localizer: VoiceResponseLocalizer::from_generated_contract().expect("catalog"),
+            available_models: models,
+            default_voice: "en_US-amy-medium".into(),
+            default_speed: 1.0,
+            default_engine: SynthesisEngine::Default,
+            executor: Mutex::new(None),
+            tick_started: AtomicBool::new(false),
+            guild_dispatchers: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[test]
+    fn a_game_follows_the_server_language_until_somebody_picks_one() {
+        for (picked, expected) in [
+            (None, "de"),
+            (Some(SERVER_LANGUAGE_CHOICE), "de"),
+            (Some("fr"), "fr"),
+            (Some("it"), "it"),
+            (Some("xx"), "de"),
+        ] {
+            let runtime = test_game_runtime();
+            let mut coordinator = runtime.coordinator.lock().unwrap();
+            coordinator
+                .start(GamePlayRequest {
+                    language: GameRuntime::chosen_game_language(picked),
+                    locale: "de".into(),
+                    ..test_play_request("math")
+                })
+                .expect("start");
+            let session = coordinator.session("guild").expect("session");
+            assert_eq!(session.locale, expected, "{picked:?}");
+        }
+    }
+
+    #[test]
+    fn the_game_picker_shows_the_server_language_first_and_selected() {
+        let runtime = test_game_runtime();
+        let picker = |locale: &str, language: Option<&str>| {
+            let (content, rows) = runtime
+                .game_pick_components("1", locale, Some("de"), None, language, "google")
+                .expect("picker");
+            let rows = serde_json::to_value(rows).expect("rows");
+            let options = rows[1]["components"][0]["options"]
+                .as_array()
+                .expect("language options")
+                .clone();
+            (content, options)
+        };
+        let selected = |options: &[Value]| {
+            options
+                .iter()
+                .filter(|option| option["default"] == true)
+                .map(|option| option["value"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let (content, options) = picker("en-US", None);
+        assert!(
+            content.contains("Game language: Server language"),
+            "{content}"
+        );
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option["value"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["server", "en", "pt", "es", "fr", "de", "it"]
+        );
+        assert_eq!(selected(&options), ["server"]);
+
+        let (content, options) = picker("pt-BR", Some("de"));
+        assert!(content.contains("Língua do jogo: German"), "{content}");
+        assert_eq!(selected(&options), ["de"]);
+    }
+
+    #[test]
+    fn only_roulette_is_played_without_a_thread() {
+        assert!(!game_uses_thread("roulette"));
+        for game in GAME_CATALOG.iter().filter(|game| game.id != "roulette") {
+            assert!(game_uses_thread(game.id), "{}", game.id);
+        }
+    }
+
+    #[test]
+    fn a_game_played_in_the_channel_says_that_reading_is_paused_there() {
+        let reply_key = |game_id: &str| {
+            let coordinator = Mutex::new(GameCoordinator::new(GameDriverFactory::new(
+                vec!["en_US-amy-medium".into()],
+                "en_US-amy-medium",
+                "en",
+            )));
+            let actions = started_actions(start_test_game(&coordinator, game_id));
+            channel_start_key(finished_at_start(&actions))
+        };
+        assert_eq!(reply_key("chess"), "game.start.startedChannel");
+        assert_eq!(reply_key("roulette"), "game.start.started");
+
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let reply = |key: &str, locale: &str| {
+            let parameters = BTreeMap::from([("game", "Test game".to_owned())]);
+            localizer
+                .render_key(key, None, Some(locale), &parameters)
+                .expect("reply")
+        };
+        let catalog: Value =
+            serde_json::from_str(include_str!("../../../contracts/voice-response-i18n.json"))
+                .expect("i18n contract");
+        for locale in catalog["supported_locales"].as_array().expect("locales") {
+            let locale = locale.as_str().expect("locale");
+            let paused = reply("game.start.startedChannel", locale);
+            assert!(paused.contains("**Test game**"), "{locale}: {paused}");
+            assert!(paused.contains("`/game stop`"), "{locale}: {paused}");
+            assert_ne!(paused, reply("game.start.started", locale), "{locale}");
+        }
+        assert!(
+            reply("game.start.startedChannel", "en").contains("not read aloud until the game ends")
+        );
+    }
+
+    #[test]
+    fn a_refused_thread_deletion_is_retried_once_and_a_missing_thread_is_done() {
+        assert_eq!(thread_delete_step(Some(404), false), ThreadDeleteStep::Done);
+        assert_eq!(thread_delete_step(Some(404), true), ThreadDeleteStep::Done);
+        for status in [Some(403), Some(500), None] {
+            assert_eq!(thread_delete_step(status, false), ThreadDeleteStep::Retry);
+            assert_eq!(thread_delete_step(status, true), ThreadDeleteStep::GiveUp);
+        }
+    }
+
+    #[test]
+    fn streak_card_denied_by_permissions_retries_as_text() {
+        let text = || Some("🔥 streak".to_owned());
+        assert_eq!(streak_retry_content(Some(50013), true, text()), text());
+        // Without a card the same message would be refused again.
+        assert_eq!(streak_retry_content(Some(50013), false, text()), None);
+        for code in [Some(50001), Some(50035), None] {
+            assert_eq!(streak_retry_content(code, true, text()), None, "{code:?}");
+        }
+        assert_eq!(streak_retry_content(Some(50013), true, None), None);
+        assert_eq!(
+            streak_retry_content(Some(50013), true, Some(" ".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn game_threads_archive_themselves_after_an_hour() {
+        let thread = serde_json::to_value(game_thread(&"x".repeat(200))).expect("thread");
+        assert_eq!(thread["auto_archive_duration"], 60);
+        assert_eq!(thread["type"], 11);
+        assert_eq!(thread["name"].as_str().unwrap().chars().count(), 100);
+    }
+
+    #[test]
+    fn a_one_shot_game_leaves_no_engine_behind_and_spares_a_newer_game() {
+        let coordinator = Mutex::new(GameCoordinator::new(GameDriverFactory::new(
+            vec!["en_US-amy-medium".into()],
+            "en_US-amy-medium",
+            "en",
+        )));
+        let engines = Mutex::new(BTreeMap::from([(
+            "guild".to_owned(),
+            SynthesisEngine::Piper,
+        )]));
+        let roulette = started_actions(start_test_game(&coordinator, "roulette"));
+        assert!(finished_at_start(&roulette));
+        release_idle_engine(&coordinator, &engines, "guild");
+        assert!(engines.lock().unwrap().is_empty());
+
+        let math = started_actions(start_test_game(&coordinator, "math"));
+        assert!(!finished_at_start(&math));
+        engines
+            .lock()
+            .unwrap()
+            .insert("guild".to_owned(), SynthesisEngine::Piper);
+        release_idle_engine(&coordinator, &engines, "guild");
+        assert_eq!(engines.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn autojoin_skips_full_or_hidden_channels() {
+        let access = Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK;
+        assert_eq!(autojoin_obstacle(access, None, 40), None);
+        assert_eq!(autojoin_obstacle(access, Some(0), 40), None);
+        assert_eq!(autojoin_obstacle(access, Some(5), 4), None);
+        assert_eq!(autojoin_obstacle(access, Some(5), 5), Some("channel_full"));
+        assert_eq!(
+            autojoin_obstacle(access | Permissions::MOVE_MEMBERS, Some(5), 5),
+            None
+        );
+        assert_eq!(
+            autojoin_obstacle(access | Permissions::ADMINISTRATOR, Some(5), 5),
+            None
+        );
+        assert_eq!(
+            autojoin_obstacle(Permissions::CONNECT | Permissions::SPEAK, None, 1),
+            Some("missing_permissions")
+        );
+    }
+
+    #[test]
+    fn autojoin_waits_after_a_failed_join_in_that_guild_only() {
+        let mut failures = BTreeMap::from([("guild".to_owned(), 1_000)]);
+        assert!(autojoin_is_paused(&mut failures, "guild", 1_000));
+        assert!(!autojoin_is_paused(&mut failures, "other", 1_000));
+        assert!(autojoin_is_paused(
+            &mut failures,
+            "guild",
+            1_000 + AUTOJOIN_RETRY_DELAY_MS - 1
+        ));
+        assert!(!autojoin_is_paused(
+            &mut failures,
+            "guild",
+            1_000 + AUTOJOIN_RETRY_DELAY_MS
+        ));
+        assert!(failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_later_ready_does_not_end_a_restore_that_is_still_running() {
+        let (attempted, finished) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (restored, waiting) = tokio::sync::oneshot::channel::<()>();
+        let first = restore_once(&attempted, &finished, async {
+            waiting.await.map_err(|_| GatewayEventDispatchError)
+        });
+        let later = async {
+            let mut restored_again = false;
+            restore_once(&attempted, &finished, async {
+                restored_again = true;
+                Ok(())
+            })
+            .await
+            .expect("later READY");
+            assert!(!restored_again);
+            assert!(!finished.load(Ordering::Acquire));
+            restored.send(()).expect("the first READY still waits");
+        };
+        let (first, ()) = tokio::join!(first, later);
+        first.expect("first READY");
+        assert!(finished.load(Ordering::Acquire));
+    }
 
     #[test]
     fn a_game_whose_start_could_not_be_announced_is_fully_forgotten() {
@@ -4700,11 +5474,225 @@ mod tests {
     }
 
     #[test]
+    fn already_active_reply_has_one_channel_mention() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let catalog: Value =
+            serde_json::from_str(include_str!("../../../contracts/voice-response-i18n.json"))
+                .expect("contract");
+        for locale in catalog["supported_locales"].as_array().expect("locales") {
+            let locale = locale.as_str().expect("locale");
+            let (key, parameters) = active_game_reply(Some("123".into()));
+            let reply = localizer
+                .render_key(key, Some(locale), None, &parameters)
+                .expect("reply");
+            assert_eq!(reply.matches("<#").count(), 1, "{locale}: {reply}");
+            assert!(reply.contains("<#123>"), "{locale}: {reply}");
+            assert!(!reply.contains("<<#"), "{locale}: {reply}");
+        }
+        assert_eq!(active_game_reply(None), ("error.generic", BTreeMap::new()));
+    }
+
+    #[test]
     fn randomizer_modal_acknowledges_without_editing_a_missing_source_message() {
         let slash = CoreVoiceGatewaySink::randomizer_modal_acknowledgment(false);
         let component = CoreVoiceGatewaySink::randomizer_modal_acknowledgment(true);
         assert_eq!(serde_json::to_value(slash).unwrap()["type"], 5);
         assert_eq!(serde_json::to_value(component).unwrap()["type"], 6);
+    }
+
+    fn randomizer_form(options: &[&str]) -> serenity::model::application::ModalInteraction {
+        let rows = options
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                json!({
+                    "type": 1,
+                    "components": [
+                        {"type": 4, "custom_id": format!("opt{}", index + 1), "value": value}
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "id": "1",
+            "application_id": "2",
+            "data": {"custom_id": "randFill:panel", "components": rows},
+            "guild_id": "3",
+            "channel_id": "4",
+            "token": "token",
+            "version": 1,
+            "locale": "pt-BR",
+            "entitlements": [],
+            "attachment_size_limit": 0
+        }))
+        .expect("modal")
+    }
+
+    fn randomizer_sessions() -> BTreeMap<String, RandomizerSession> {
+        BTreeMap::from([(
+            "panel".to_owned(),
+            RandomizerSession {
+                user_id: "5".into(),
+                guild_id: "3".into(),
+                amount: Some(2),
+                locale: "pt-BR".into(),
+                language: "pt".into(),
+                engine: "piper".into(),
+                issued_at_ms: 100,
+            },
+        )])
+    }
+
+    #[test]
+    fn randomizer_modal_without_a_session_always_gets_a_response() {
+        let form = randomizer_form(&["pizza", "sushi"]);
+        let expired_at = 100 + 24 * 60 * 60 * 1_000;
+        for (mut sessions, user, now_ms) in [
+            (BTreeMap::new(), "5", 200),
+            (randomizer_sessions(), "5", expired_at),
+            (randomizer_sessions(), "6", 200),
+        ] {
+            assert!(matches!(
+                take_randomizer_submission(&mut sessions, "panel", user, "3", now_ms, &form),
+                RandomizerSubmission::Expired
+            ));
+            assert!(sessions.is_empty());
+        }
+
+        let response = |has_source_message| {
+            serde_json::to_value(CoreVoiceGatewaySink::expired_randomizer_modal_response(
+                has_source_message,
+                "expired".into(),
+            ))
+            .expect("response")
+        };
+        let slash = response(false);
+        assert_eq!(slash["type"], 4);
+        assert_eq!(slash["data"]["flags"], 64);
+        assert_eq!(slash["data"]["content"], "expired");
+        let panel = response(true);
+        assert_eq!(panel["type"], 7);
+        assert_eq!(panel["data"]["components"], json!([]));
+    }
+
+    #[test]
+    fn a_rejected_randomizer_option_keeps_the_session() {
+        let mut sessions = randomizer_sessions();
+        let mut submit = |options: &[&str]| {
+            take_randomizer_submission(
+                &mut sessions,
+                "panel",
+                "5",
+                "3",
+                200,
+                &randomizer_form(options),
+            )
+        };
+        assert!(matches!(
+            submit(&["pizza", "   "]),
+            RandomizerSubmission::Rejected
+        ));
+        let RandomizerSubmission::Draw(session, options) = submit(&["pizza", "sushi"]) else {
+            panic!("the corrected form uses the same session");
+        };
+        assert_eq!(session.language, "pt");
+        assert_eq!(options, ["pizza", "sushi"]);
+        assert!(matches!(
+            submit(&["pizza", "sushi"]),
+            RandomizerSubmission::Expired
+        ));
+    }
+
+    fn cast_session(engine: &str) -> CastSession {
+        CastSession {
+            user_id: "1".into(),
+            guild_id: "2".into(),
+            channel_id: "3".into(),
+            voice_channel_id: "4".into(),
+            theme_key: Some("pokemon".into()),
+            language: "en".into(),
+            engine: engine.into(),
+            issued_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn cast_messages_follow_the_interaction_locale() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let text = |locale| CastText {
+            localizer: &localizer,
+            locale,
+        };
+        let session = cast_session("piper");
+        // The panel text and its controls: (text, theme menu, reveal label, cancel label).
+        let panel = |locale| {
+            let payload = CoreVoiceGatewaySink::cast_panel_payload(text(locale), "9", &session)
+                .expect("panel");
+            let parts = &payload["data"]["components"][0]["components"];
+            [
+                &parts[0]["content"],
+                &parts[1]["components"][0]["placeholder"],
+                &parts[4]["components"][0]["label"],
+                &parts[4]["components"][1]["label"],
+            ]
+            .map(|value| value.as_str().expect("panel text").to_owned())
+        };
+        let english = panel("en-US");
+        assert_eq!(
+            english[0],
+            "🎭 **Create a cast for your voice call**\nTheme: Pokémon\nLanguage: English\nEngine: Piper\n-# Unofficial fan reference; not affiliated with Nintendo, Game Freak, or The Pokémon Company."
+        );
+        assert_eq!(english[1..], ["Choose a theme", "Reveal cast", "Cancel"]);
+        assert_eq!(
+            panel("fr")[1..],
+            ["Choisissez un thème", "Révéler la distribution", "Annuler"]
+        );
+        for (translated, english) in panel("pt-BR").iter().zip(&english) {
+            assert_ne!(translated, english);
+        }
+
+        for (outcome, key) in [
+            (CoreTtsOutcome::NotInSameVoice, "tts.notInVoice"),
+            (CoreTtsOutcome::Blocked, "cast.blocked"),
+            (CoreTtsOutcome::RateLimited, "tts.tooFast"),
+            (CoreTtsOutcome::StoreUnavailable, "cast.failed"),
+        ] {
+            assert_eq!(cast_refusal_key(outcome), Some(key));
+            assert_ne!(
+                text("en-US").get(key).expect(key),
+                text("ja").get(key).expect(key)
+            );
+        }
+        assert_eq!(cast_refusal_key(CoreTtsOutcome::Queued), None);
+        assert_eq!(cast_refusal_key(CoreTtsOutcome::Busy), None);
+    }
+
+    #[test]
+    fn cast_locks_kokoro_without_plus_or_premium() {
+        assert!(!cast_engine_allowed("kokoro", false, false));
+        assert!(cast_engine_allowed("kokoro", true, false));
+        assert!(cast_engine_allowed("kokoro", false, true));
+        assert!(cast_engine_allowed("piper", false, false));
+        assert!(cast_engine_allowed("google", false, false));
+
+        let now = system_now_ms();
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .grant_user_premium("plus", 1, "manual", now)
+            .expect("active Plus");
+        store
+            .grant_guild_premium("premium", 1, "manual", now)
+            .expect("active Premium");
+        store
+            .grant_user_premium("expired", 1, "manual", now - 86_400_000 - 1_000)
+            .expect("expired Plus");
+        let store = Mutex::new(store);
+        let entitled = |user, guild| cast_engine_entitled(&store, "kokoro", user, guild);
+        assert!(entitled("plus", "free"));
+        assert!(entitled("member", "premium"));
+        assert!(!entitled("expired", "free"));
+        assert!(!entitled("member", "free"));
+        assert!(cast_engine_entitled(&store, "piper", "member", "free"));
     }
 
     #[test]
@@ -4740,18 +5728,41 @@ mod tests {
 
     #[test]
     fn queue_responses_keep_items_opaque_and_match_node_wording() {
-        assert_eq!(
-            queue_response(QueueControlOutcome::Snapshot(vec![PublicQueueItem {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let response = |locale, outcome| {
+            let text = CastText {
+                localizer: &localizer,
+                locale,
+            };
+            queue_response(text, outcome).expect("queue text")
+        };
+        let pending = || {
+            QueueControlOutcome::Snapshot(vec![PublicQueueItem {
                 id: "opaque".into(),
                 source: QueueSource::Message,
                 lane: QueueLane::Standard,
                 age_ms: 3_200,
-            }])),
+            }])
+        };
+        assert_eq!(
+            response("en-US", pending()),
             "Pending queue (1):\n- `opaque` - message, standard, 3s waiting"
         );
         assert_eq!(
-            queue_response(QueueControlOutcome::NotInSameVoice),
+            response("en-US", QueueControlOutcome::NotInSameVoice),
             "Join Vozen's voice channel to control audio."
+        );
+        assert_eq!(
+            response("pt-BR", pending()),
+            "Fila de espera (1):\n- `opaque` - mensagem, normal, 3s à espera"
+        );
+        assert_eq!(
+            response("pt-BR", QueueControlOutcome::Snapshot(Vec::new())),
+            "A fila está vazia."
+        );
+        assert_eq!(
+            response("pt-BR", QueueControlOutcome::RequiresManageGuild),
+            "Precisas da permissão **Gerir Servidor** para fazer isto."
         );
     }
 
@@ -4809,6 +5820,96 @@ mod tests {
         assert_eq!(
             sanitize_speaker_name("Rexy’s test").as_deref(),
             Some("Rexy’s test")
+        );
+    }
+
+    fn discord_user(value: Value) -> User {
+        serde_json::from_value(value).expect("Discord user payload")
+    }
+
+    #[test]
+    fn announced_name_prefers_nick_then_display_name_then_username() {
+        let user = discord_user(json!({
+            "id": "1",
+            "username": "rexy_2009",
+            "global_name": "Rexy",
+        }));
+        assert_eq!(
+            spoken_member_name(Some("Boss"), Some("Rex"), &user).as_deref(),
+            Some("Boss")
+        );
+        assert_eq!(
+            spoken_member_name(None, Some("Rex"), &user).as_deref(),
+            Some("Rex")
+        );
+        assert_eq!(
+            spoken_member_name(None, None, &user).as_deref(),
+            Some("Rexy")
+        );
+
+        let without_display_name = discord_user(json!({ "id": "1", "username": "rexy_2009" }));
+        assert_eq!(
+            spoken_member_name(None, None, &without_display_name).as_deref(),
+            Some("rexy 2009")
+        );
+    }
+
+    #[test]
+    fn mentions_use_the_display_name() {
+        let names = mentioned_member_names(&[
+            discord_user(json!({
+                "id": "1",
+                "username": "rexy_2009",
+                "global_name": "Rexy",
+            })),
+            discord_user(json!({
+                "id": "2",
+                "username": "ana_77",
+                "global_name": "Ana",
+                "member": { "nick": "Captain", "roles": [] },
+            })),
+        ]);
+        assert_eq!(
+            names,
+            BTreeMap::from([
+                ("1".to_owned(), "Rexy".to_owned()),
+                ("2".to_owned(), "Captain".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_symbol_only_name_falls_back_to_the_username() {
+        let user = discord_user(json!({
+            "id": "1",
+            "username": "rexy",
+            "global_name": "\u{2728}\u{2728}",
+        }));
+        assert_eq!(
+            spoken_member_name(None, None, &user).as_deref(),
+            Some("rexy")
+        );
+        assert_eq!(
+            spoken_member_name(None, Some("***"), &user).as_deref(),
+            Some("rexy")
+        );
+        assert_eq!(
+            mentioned_member_names(&[user]).get("1").map(String::as_str),
+            Some("rexy")
+        );
+    }
+
+    #[test]
+    fn bot_generated_speech_facts_carry_an_empty_role_list() {
+        assert_eq!(
+            bot_generated_speech_facts("guild", "voice", "bot".into()),
+            CoreVoiceInteractionFacts {
+                guild_id: "guild".into(),
+                channel_id: "voice".into(),
+                user_id: "bot".into(),
+                member_role_ids: Some(Vec::new()),
+                can_manage_guild: false,
+            }
         );
     }
 
@@ -4875,6 +5976,19 @@ mod tests {
             .set_detection_on("guild", "user", true)
             .expect("enable");
         assert_eq!(sink.detected_language(&facts, "Olá!"), Some("por"));
+    }
+
+    #[test]
+    fn a_failed_game_post_is_logged_with_guild_and_status_only() {
+        assert_eq!(
+            game_post_failure_line("42", Some(403)),
+            "[game] guild=42 post failed status=403"
+        );
+        let status = http_status(&serenity::Error::Other("private detail"));
+        assert_eq!(
+            game_post_failure_line("42", status),
+            "[game] guild=42 post failed status=none"
+        );
     }
 
     #[test]

@@ -7,7 +7,11 @@
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::{SqliteStore, StoreError, utc_day_key_from_unix_millis};
+use crate::{
+    SqliteStore, StoreError,
+    command_usage::{mark_journey_left, mark_journey_setup, mark_journey_use, start_journey},
+    utc_day_key_from_unix_millis,
+};
 
 const PRODUCT: &str = "tts";
 const UNKNOWN_SOURCE: &str = "unknown";
@@ -158,6 +162,10 @@ impl SqliteStore {
                 false
             }
         };
+        // Inventory that is only being written down is not a server that was just added.
+        if counted && source != BASELINE_SOURCE {
+            start_journey(&transaction, guild_id, now)?;
+        }
         transaction.commit()?;
         Ok(counted)
     }
@@ -227,6 +235,7 @@ impl SqliteStore {
         if changed != 0 {
             let source = lifecycle_source(&transaction, guild_id)?;
             add_daily(&transaction, now, &source, GrowthEvent::Left)?;
+            mark_journey_left(&transaction, guild_id, now)?;
         }
         transaction.commit()?;
         Ok(changed != 0)
@@ -272,6 +281,7 @@ impl SqliteStore {
             record_fixed_window_return(&transaction, guild_id, now)?;
         }
         record_due_retention(&transaction, guild_id, now)?;
+        mark_journey_use(&transaction, guild_id, now)?;
         transaction.commit()?;
         Ok(())
     }
@@ -495,6 +505,10 @@ impl SqliteStore {
                     [utc_day_key_from_unix_millis(now.saturating_add(DAY_MS))],
                 )?;
             }
+        }
+        // Also when nothing changed above: a server that returned keeps its old growth dates.
+        if event == GrowthEvent::SetupCompleted {
+            mark_journey_setup(&transaction, guild_id, now)?;
         }
         transaction.commit()?;
         Ok(())

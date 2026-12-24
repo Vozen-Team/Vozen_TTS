@@ -31,6 +31,7 @@ use vozen_store::{SqliteStore, UserEngine, VoiceEffect};
 
 use crate::system_now_ms;
 use crate::ui::message_embed;
+use crate::voice_order::{voice_locale, voice_priority};
 
 const BROWSE_PAGE_SIZE: usize = 8;
 const BROWSE_TTL_SECONDS: i64 = 120;
@@ -75,8 +76,10 @@ struct VoiceConfigSession {
 }
 
 impl VoiceConfigSession {
-    fn select_compatible_engine(&mut self) {
-        if !voice_engines_for_model(&self.model).any(|engine| engine_token(engine) == self.engine) {
+    fn select_compatible_engine(&mut self, kokoro_languages: Option<&[String]>) {
+        if !voice_engines_for_model(&self.model, kokoro_languages)
+            .any(|engine| engine_token(engine) == self.engine)
+        {
             self.engine = engine_token(UserEngine::Google).to_owned();
         }
     }
@@ -89,6 +92,7 @@ pub struct VoicePreferenceGatewaySink {
     displays: VoiceDisplayCatalog,
     available_models: Vec<String>,
     default_speed: f64,
+    kokoro_languages: Option<Vec<String>>,
     browse_sessions: Arc<Mutex<BTreeMap<String, BrowseSession>>>,
     config_sessions: Arc<Mutex<BTreeMap<String, VoiceConfigSession>>>,
 }
@@ -100,6 +104,7 @@ impl VoicePreferenceGatewaySink {
     ) -> Result<Self, GatewayEventDispatchError> {
         let available_models = settings.available_models.clone();
         let default_speed = settings.default_speed;
+        let kokoro_languages = settings.kokoro_languages.clone();
         Ok(Self {
             store: store.clone(),
             service: VoicePreferenceService::new(store, settings),
@@ -109,6 +114,7 @@ impl VoicePreferenceGatewaySink {
                 .map_err(|_| GatewayEventDispatchError)?,
             available_models,
             default_speed,
+            kokoro_languages,
             browse_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             config_sessions: Arc::new(Mutex::new(BTreeMap::new())),
         })
@@ -146,36 +152,25 @@ impl VoicePreferenceGatewaySink {
         }
     }
 
-    fn config_locales(&self) -> Vec<String> {
-        let mut locales = self
+    /// The languages of the menu, in the order of its pages for somebody with this Discord language.
+    fn config_locales(&self, discord_locale: &str) -> Vec<String> {
+        let models = self
             .available_models
             .iter()
-            .map(|model| model.split('-').next().unwrap_or(model).to_owned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        locales.sort_by(|left, right| {
-            let left_model = self
-                .available_models
-                .iter()
-                .find(|model| model.starts_with(&format!("{left}-")))
-                .map(String::as_str)
-                .unwrap_or(left);
-            let right_model = self
-                .available_models
-                .iter()
-                .find(|model| model.starts_with(&format!("{right}-")))
-                .map(String::as_str)
-                .unwrap_or(right);
-            self.displays
-                .language_name(Some("en"), &self.available_models, left_model)
-                .cmp(
-                    &self
-                        .displays
-                        .language_name(Some("en"), &self.available_models, right_model),
-                )
+            .map(|model| (voice_locale(model), model.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let mut locales = models.into_iter().collect::<Vec<_>>();
+        locales.sort_by_cached_key(|(locale, model)| {
+            (
+                voice_priority(locale, discord_locale),
+                self.displays
+                    .language_name(Some(discord_locale), &self.available_models, model),
+            )
         });
         locales
+            .into_iter()
+            .map(|(locale, _)| locale.to_owned())
+            .collect()
     }
 
     fn models_for_locale<'a>(&'a self, models: &'a [String], locale: &str) -> Vec<&'a String> {
@@ -298,7 +293,7 @@ impl VoicePreferenceGatewaySink {
             ));
         }
 
-        let engines = voice_engines_for_model(&session.model)
+        let engines = voice_engines_for_model(&session.model, self.kokoro_languages.as_deref())
             .map(|engine| {
                 let label = if engine == UserEngine::Kokoro {
                     format!("💎 {}", engine_label(engine))
@@ -414,7 +409,12 @@ impl VoicePreferenceGatewaySink {
         let default_model = if self.available_models.contains(&guild_config.default_voice) {
             guild_config.default_voice
         } else {
-            self.available_models[0].clone()
+            // Nobody chose a voice yet: start from the language of this person's Discord.
+            self.available_models
+                .iter()
+                .min_by_key(|model| voice_priority(model, &command.locale))
+                .cloned()
+                .unwrap_or_default()
         };
         let model = current_voice
             .as_ref()
@@ -444,14 +444,14 @@ impl VoicePreferenceGatewaySink {
             locale: command.locale.clone(),
             guild_locale: command.guild_locale.clone(),
             models: self.available_models.clone(),
-            locales: self.config_locales(),
+            locales: self.config_locales(&command.locale),
             model,
             engine,
             speed,
             language_page: 0,
             issued_at_ms: system_now_ms(),
         };
-        session.select_compatible_engine();
+        session.select_compatible_engine(self.kokoro_languages.as_deref());
         let content = self.config_summary(&session)?;
         let rows = self.config_components(&session_id, &session)?;
         self.prune_config_sessions(session.issued_at_ms);
@@ -662,7 +662,7 @@ impl VoicePreferenceGatewaySink {
                 }
             }
             "engine"
-                if voice_engines_for_model(&session.model)
+                if voice_engines_for_model(&session.model, self.kokoro_languages.as_deref())
                     .any(|engine| engine_token(engine) == selected) =>
             {
                 session.engine = selected;
@@ -683,7 +683,7 @@ impl VoicePreferenceGatewaySink {
                 .insert(session_id.to_owned(), session);
             return Ok(true);
         }
-        session.select_compatible_engine();
+        session.select_compatible_engine(self.kokoro_languages.as_deref());
         let content = self.config_summary(&session)?;
         let rows = self.config_components(session_id, &session)?;
         self.config_sessions
@@ -1161,10 +1161,13 @@ fn engine_label(engine: UserEngine) -> &'static str {
     }
 }
 
-pub(crate) fn voice_engines_for_model(model: &str) -> impl Iterator<Item = UserEngine> {
+pub(crate) fn voice_engines_for_model(
+    model: &str,
+    kokoro_languages: Option<&[String]>,
+) -> impl Iterator<Item = UserEngine> {
     [UserEngine::Google, UserEngine::Piper, UserEngine::Kokoro]
         .into_iter()
-        .filter(move |&engine| voice_engine_supports_model(engine, model))
+        .filter(move |&engine| voice_engine_supports_model(engine, model, kokoro_languages))
 }
 
 pub(crate) fn engine_token(engine: UserEngine) -> &'static str {
@@ -1300,49 +1303,7 @@ impl GatewayEventSink for VoicePreferenceGatewaySink {
             },
             parsed,
         );
-        let content = match outcome {
-            VoicePreferenceOutcome::FavoriteSaved { model } => format!(
-                "Added **{}** to your favourites.",
-                self.displays
-                    .voice_name(Some(&command.locale), &self.available_models, &model)
-            ),
-            VoicePreferenceOutcome::FavoriteLimit => {
-                "Your favourites are full. Remove one before adding another.".to_owned()
-            }
-            VoicePreferenceOutcome::FavoriteRemoved { .. } => {
-                "Voice removed from your favourites.".to_owned()
-            }
-            VoicePreferenceOutcome::FavoriteNotSaved { .. } => {
-                "That voice was not saved.".to_owned()
-            }
-            VoicePreferenceOutcome::VoiceLibrary { favorites, models } => {
-                let title = if favorites {
-                    "Favourite voices"
-                } else {
-                    "Recent voices"
-                };
-                if models.is_empty() {
-                    format!("**{title}**\nNo available voices yet.")
-                } else {
-                    let lines = models
-                        .iter()
-                        .map(|model| {
-                            format!(
-                                "• {} — `{model}`",
-                                self.displays.voice_name(
-                                    Some(&command.locale),
-                                    &self.available_models,
-                                    model,
-                                )
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    format!("**{title}**\n{lines}")
-                }
-            }
-            outcome => self.localized_outcome(outcome, &command.locale, guild_locale)?,
-        };
+        let content = self.localized_outcome(outcome, &command.locale, guild_locale)?;
         command
             .edit_response(
                 &context,
@@ -1417,9 +1378,6 @@ impl VoicePreferenceGatewaySink {
             VoicePreferenceOutcome::PremiumEngineLocked {
                 engine: UserEngine::Kokoro,
             } => "voice.engine.kokoroLocked",
-            VoicePreferenceOutcome::PremiumEngineLocked {
-                engine: UserEngine::Gcloud,
-            } => "voice.engine.gcloudLocked",
             // Any other condition is a malformed command or an unavailable dependency. Keep
             // the response generic rather than leaking storage/provider detail.
             VoicePreferenceOutcome::InvalidEngine
@@ -1427,12 +1385,51 @@ impl VoicePreferenceGatewaySink {
             | VoicePreferenceOutcome::PremiumEngineLocked { .. }
             | VoicePreferenceOutcome::GuildRequired
             | VoicePreferenceOutcome::StoreUnavailable => "error.generic",
-            VoicePreferenceOutcome::FavoriteSaved { .. }
-            | VoicePreferenceOutcome::FavoriteLimit
-            | VoicePreferenceOutcome::FavoriteRemoved { .. }
-            | VoicePreferenceOutcome::FavoriteNotSaved { .. }
-            | VoicePreferenceOutcome::VoiceLibrary { .. } => {
-                unreachable!("voice-library outcomes render before localization")
+            VoicePreferenceOutcome::FavoriteSaved { model } => {
+                parameters.insert(
+                    "name",
+                    self.displays.voice_name(
+                        Some(interaction_locale),
+                        &self.available_models,
+                        &model,
+                    ),
+                );
+                "voice.favorite.saved"
+            }
+            VoicePreferenceOutcome::FavoriteLimit => "voice.favorite.full",
+            VoicePreferenceOutcome::FavoriteRemoved { .. } => "voice.favorite.removed",
+            VoicePreferenceOutcome::FavoriteNotSaved { .. } => "voice.favorite.notSaved",
+            VoicePreferenceOutcome::VoiceLibrary { favorites, models } => {
+                let title = if favorites {
+                    "voice.library.favorites"
+                } else {
+                    "voice.library.recent"
+                };
+                let title = self.message(title, interaction_locale, guild_locale, &parameters)?;
+                let lines = if models.is_empty() {
+                    self.message(
+                        "voice.library.empty",
+                        interaction_locale,
+                        guild_locale,
+                        &parameters,
+                    )?
+                } else {
+                    models
+                        .iter()
+                        .map(|model| {
+                            format!(
+                                "• {} — `{model}`",
+                                self.displays.voice_name(
+                                    Some(interaction_locale),
+                                    &self.available_models,
+                                    model,
+                                )
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                return Ok(format!("**{title}**\n{lines}"));
             }
         };
         self.message(key, interaction_locale, guild_locale, &parameters)
@@ -1537,6 +1534,27 @@ mod tests {
     }
 
     #[test]
+    fn voice_config_shows_the_persons_language_and_the_common_ones_first() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let sink = VoicePreferenceGatewaySink::new(
+            store,
+            VoicePreferenceSettings {
+                available_models: ["af_ZA", "en_US", "pt_BR", "sq_AL", "sw_CD"]
+                    .map(|locale| format!("{locale}-google-medium"))
+                    .to_vec(),
+                default_speed: 1.0,
+                kokoro_languages: None,
+            },
+        )
+        .expect("voice configuration sink");
+        assert_eq!(
+            sink.config_locales("pt-BR"),
+            ["pt_BR", "en_US", "af_ZA", "sq_AL", "sw_CD"]
+        );
+        assert_eq!(sink.config_locales("sq")[..2], ["sq_AL", "en_US"]);
+    }
+
+    #[test]
     fn voice_config_updates_engine_choices_when_the_language_changes() {
         let english = "en_US-amy-medium";
         let german = "de_DE-thorsten-medium";
@@ -1547,6 +1565,7 @@ mod tests {
             VoicePreferenceSettings {
                 available_models: models.clone(),
                 default_speed: 1.0,
+                kokoro_languages: Some(vec!["en".into(), "de".into()]),
             },
         )
         .expect("voice configuration sink");
@@ -1557,7 +1576,7 @@ mod tests {
             locale: "en".into(),
             guild_locale: None,
             models,
-            locales: sink.config_locales(),
+            locales: sink.config_locales("en"),
             model: english.into(),
             engine: "kokoro".into(),
             speed: 1.0,
@@ -1584,12 +1603,59 @@ mod tests {
                 .any(|option| { option["value"] == "kokoro" && option["default"] == true })
         );
         session.model = german.into();
-        session.select_compatible_engine();
+        session.select_compatible_engine(None);
         let options = engine_options(&session);
         assert_eq!(options.len(), 2);
         assert_eq!(options[0]["value"], "google");
         assert_eq!(options[0]["default"], true);
         assert_eq!(options[1]["value"], "piper");
+        session.model = "fr_FR-siwis-medium".into();
+        assert_eq!(engine_options(&session), options);
+    }
+
+    #[test]
+    fn favourites_and_recent_voices_follow_the_interaction_locale() {
+        let model = "en_US-amy-medium".to_owned();
+        let sink = VoicePreferenceGatewaySink::new(
+            Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store"))),
+            VoicePreferenceSettings {
+                available_models: vec![model.clone()],
+                default_speed: 1.0,
+                kokoro_languages: None,
+            },
+        )
+        .expect("voice preference sink");
+        let text = |outcome, locale| {
+            sink.localized_outcome(outcome, locale, None)
+                .expect("voice preference text")
+        };
+        let library =
+            |favorites, models| VoicePreferenceOutcome::VoiceLibrary { favorites, models };
+        assert_eq!(
+            text(VoicePreferenceOutcome::FavoriteLimit, "en-US"),
+            "Your favourites are full. Remove one before adding another."
+        );
+        assert_eq!(
+            text(library(true, Vec::new()), "en-US"),
+            "**Favourite voices**\nNo available voices yet."
+        );
+        assert_eq!(
+            text(VoicePreferenceOutcome::FavoriteLimit, "pt-BR"),
+            "Os teus favoritos estão cheios. Tira um antes de adicionares outro."
+        );
+        let saved = text(
+            VoicePreferenceOutcome::FavoriteSaved {
+                model: model.clone(),
+            },
+            "pt-BR",
+        );
+        assert!(
+            saved.ends_with("** adicionada aos teus favoritos."),
+            "{saved}"
+        );
+        let recent = text(library(false, vec![model.clone()]), "pt-BR");
+        assert!(recent.starts_with("**Vozes recentes**\n• "), "{recent}");
+        assert!(recent.ends_with(&format!(" — `{model}`")), "{recent}");
     }
 
     #[test]

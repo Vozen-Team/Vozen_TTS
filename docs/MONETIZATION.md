@@ -1,16 +1,19 @@
 # Vozen — Monetization Plan
 
 > Status: **implemented pricing and entitlement model**. Piper and the essential TTS
-> workflow remain free; Kokoro/Google HD, higher limits and extras require personal Plus
+> workflow remain free; Kokoro, higher limits and extras require personal Plus
 > or server Premium. Free is marketing; Premium funds the servers.
 
 ## Pricing (decided)
 
-| Tier | Price | Scope | Notes |
-|------|-------|-------|-------|
-| **Vozen Premium** | **€6.99 / month** or **€66.99 / year** | up to **2 servers** | Full Premium benefits for everyone in the activated servers |
-| **Vozen Premium Max** | **€14.99 / month** or **€133.99 / year** | up to **5 servers** | The same benefits with five server licences |
-| **Vozen Plus** | **€3.99 / month** or **€37.99 / year** | per **user** | Personal perks that follow the user across servers |
+The amounts are published in one place only, https://vozen.org/premium#plans. Bot messages
+link there and never quote a price.
+
+| Tier | Billing | Scope | Notes |
+|------|---------|-------|-------|
+| **Vozen Premium** | monthly or yearly | up to **2 servers** | Full Premium benefits for everyone in the activated servers |
+| **Vozen Premium Max** | monthly or yearly | up to **5 servers** | The same benefits with five server licences |
+| **Vozen Plus** | monthly or yearly | per **user** | Personal perks that follow the user across servers; 24/7 in the call is Premium only |
 
 Payment: the hosted plans currently use the site's **Stripe Checkout** flow (the six
 monthly/yearly price IDs are injected by the production deploy workflow). Discord **Premium
@@ -22,9 +25,9 @@ used: its webhook and claim routes were removed, and passes it granted run until
 
 ## 🆓 FREE — the essential Piper-powered core stays free
 
-- **Core TTS:** auto-read channel, `/tts`, "Speak" context menu, 35 languages, automatic
+- **Core TTS:** auto-read channel, `/tts`, "Speak" context menu, 65+ languages, automatic
   language detection, mixed-language synthesis in one sentence.
-- **Voices:** all 38 current Piper voices, speed control, `/voice preview`.
+- **Voices:** all 50+ Piper voices, speed control, `/voice preview`.
 - **Personalization:** spoken nickname, the 5 personas (pirate, uwu, Yoda, cowboy,
   medieval), 10 personal abbreviations.
 - **Fun:** `/joke`, `/laugh`, `/8-ball`, `/fortune`, `/fact`, `/wyr`, birthday shout-outs,
@@ -82,7 +85,7 @@ used: its webhook and claim routes were removed, and passes it granted run until
 ## ⚠️ Honest notes (read before flipping the switch)
 
 1. **Site copy:** say exactly which engine belongs to each tier: Piper is free;
-   Kokoro and Google HD require Plus or server Premium. Avoid blanket “no paywall” claims.
+   Kokoro requires Plus or server Premium. Avoid blanket “no paywall” claims.
 2. **gTTS is an unofficial endpoint** — can't sell reliability on top of it. Premium must
    run on Piper/Kokoro (local, controlled). Revenue pays for serious infra.
 3. **The bot runs on a home PC.** Before charging, it needs a VPS (~€5–10/mo). First goal
@@ -120,10 +123,10 @@ app. Vozen is neither yet (verification needs ~75 servers), so the rule does not
 
 | Offering | Ko-fi / external | Discord SKU (USD) | Discord type | Notes |
 |---|---|---|---|---|
-| **Vozen Premium** (2 servers) | €6.99 / mo | Configure at or below the external EUR-equivalent | subscription | Preserve price parity during Discord onboarding. |
-| **Vozen Premium Max** (5 servers) | €14.99 / mo | Configure at or below the external EUR-equivalent | subscription | Preserve price parity during Discord onboarding. |
-| **Vozen Plus** (per user) | €3.99 / mo | Configure at or below the external EUR-equivalent | user subscription | Personal entitlement. |
-| **Annual plans** | €37.99 / €66.99 / €133.99 | — | annual sub ⏳ not yet supported | Offer via Discord once annual subs ship; grace period applies. |
+| **Vozen Premium** (2 servers) | site price, monthly | Configure at or below the external EUR-equivalent | subscription | Preserve price parity during Discord onboarding. |
+| **Vozen Premium Max** (5 servers) | site price, monthly | Configure at or below the external EUR-equivalent | subscription | Preserve price parity during Discord onboarding. |
+| **Vozen Plus** (per user) | site price, monthly | Configure at or below the external EUR-equivalent | user subscription | Personal entitlement. |
+| **Annual plans** | site price, yearly | — | annual sub ⏳ not yet supported | Offer via Discord once annual subs ship; grace period applies. |
 
 > Rule of thumb: the **final** Discord price (after any discount) must be **≤** the price on
 > any other channel. Keep the USD SKU at or below the EUR-equivalent so parity always holds.

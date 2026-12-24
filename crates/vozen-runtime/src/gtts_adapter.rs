@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 use async_trait::async_trait;
 use vozen_core::{RuntimeMetrics, SynthRequest, SynthesisEngine};
 use vozen_discord::{CommandSpeechSynthesizer, CommandSynthesisError};
-use vozen_tts::{GttsEngine, GttsOptions};
+use vozen_tts::{GttsEngine, GttsOptions, gtts_supports};
 
 #[derive(Clone)]
 pub struct GttsCommandSynthesizer {
@@ -89,17 +89,29 @@ impl CommandSpeechSynthesizer for GttsWithPiperFallback {
         (PathBuf, vozen_store::OperationalProvider),
         (CommandSynthesisError, vozen_store::OperationalProvider),
     > {
-        match self.primary.synthesize_measured(request).await {
-            Ok(path) => Ok(path),
-            Err(_) => {
-                self.metrics.record_synth_fallback();
-                eprintln!("[tts:gtts] using Piper fallback");
-                let mut fallback_request = request.clone();
-                fallback_request.engine = SynthesisEngine::Piper;
-                self.fallback.synthesize_measured(&fallback_request).await
+        if google_can_speak(request) {
+            if let Ok(spoken) = self.primary.synthesize_measured(request).await {
+                return Ok(spoken);
             }
+            self.metrics.record_synth_fallback();
+            eprintln!("[tts:gtts] using Piper fallback");
         }
+        let mut fallback_request = request.clone();
+        fallback_request.engine = SynthesisEngine::Piper;
+        self.fallback.synthesize_measured(&fallback_request).await
     }
+}
+
+/// One segment in a language Google does not have fails the whole request, so such a message goes
+/// to Piper at once. That is its normal route, not a provider failure. Assets are not synthesized.
+fn google_can_speak(request: &SynthRequest) -> bool {
+    request.asset_path.is_some()
+        || (gtts_supports(&request.model)
+            && request
+                .segments
+                .iter()
+                .flatten()
+                .all(|segment| gtts_supports(&segment.model)))
 }
 
 #[cfg(test)]
@@ -118,6 +130,7 @@ mod tests {
             single_voice: None,
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         }
     }
 
@@ -131,6 +144,86 @@ mod tests {
             request(SynthesisEngine::Piper).engine,
             SynthesisEngine::Piper
         ));
+    }
+
+    /// Returns the provider that spoke `request` and the fallbacks and errors it left behind.
+    async fn spoken_by(request: &SynthRequest) -> (vozen_store::OperationalProvider, u64, u64) {
+        struct Provider(vozen_store::OperationalProvider);
+        #[async_trait]
+        impl CommandSpeechSynthesizer for Provider {
+            fn provider(&self) -> vozen_store::OperationalProvider {
+                self.0
+            }
+            async fn synthesize(
+                &self,
+                request: &SynthRequest,
+            ) -> Result<PathBuf, CommandSynthesisError> {
+                let expected = if self.0 == vozen_store::OperationalProvider::Piper {
+                    SynthesisEngine::Piper
+                } else {
+                    SynthesisEngine::Default
+                };
+                assert_eq!(request.engine, expected);
+                Ok("speech.wav".into())
+            }
+        }
+
+        let metrics = Arc::new(RuntimeMetrics::default());
+        let router = GttsWithPiperFallback::new_with_metrics(
+            Arc::new(Provider(vozen_store::OperationalProvider::Gtts)),
+            Arc::new(Provider(vozen_store::OperationalProvider::Piper)),
+            metrics.clone(),
+        );
+        let (_, provider) = router.synthesize_measured(request).await.expect("speech");
+        let counters = metrics.snapshot();
+        (provider, counters.synth_fallbacks, counters.synth_errors)
+    }
+
+    #[tokio::test]
+    async fn unsupported_google_languages_go_straight_to_piper() {
+        use vozen_store::OperationalProvider as Provider;
+
+        for model in [
+            "fa_IR-amir-medium",
+            "ka_GE-natia-medium",
+            "kk_KZ-google-medium",
+            "lb_LU-marylux-medium",
+            "sl_SI-artur-medium",
+        ] {
+            let mut unsupported = request(SynthesisEngine::Default);
+            unsupported.model = model.into();
+            assert_eq!(spoken_by(&unsupported).await, (Provider::Piper, 0, 0));
+        }
+        assert_eq!(
+            spoken_by(&request(SynthesisEngine::Default)).await,
+            (Provider::Gtts, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn one_unsupported_segment_sends_the_whole_message_straight_to_piper() {
+        use vozen_store::OperationalProvider as Provider;
+
+        let segment = |model: &str| vozen_core::SpeechSegment {
+            text: "part".into(),
+            model: model.into(),
+        };
+        let mut mixed = request(SynthesisEngine::Default);
+        mixed.segments = Some(vec![
+            segment("en_US-amy-medium"),
+            segment("sl_SI-artur-medium"),
+        ]);
+        assert_eq!(spoken_by(&mixed).await, (Provider::Piper, 0, 0));
+
+        mixed.asset_path = Some("curated-clip.wav".into());
+        assert_eq!(spoken_by(&mixed).await, (Provider::Gtts, 0, 0));
+
+        mixed.asset_path = None;
+        mixed.segments = Some(vec![
+            segment("en_US-amy-medium"),
+            segment("pt_PT-google-medium"),
+        ]);
+        assert_eq!(spoken_by(&mixed).await, (Provider::Gtts, 0, 0));
     }
 
     #[tokio::test]

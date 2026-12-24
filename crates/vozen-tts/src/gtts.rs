@@ -24,6 +24,9 @@ pub const GTTS_TIMEOUT: Duration = Duration::from_secs(15);
 pub const GTTS_CONVERSION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const GTTS_RETRY_BASE: Duration = Duration::from_millis(300);
 
+/// The free endpoint answers HTTP 400 to every request in these languages.
+const UNSUPPORTED_LANGUAGES: [&str; 5] = ["fa", "ka", "kk", "lb", "sl"];
+
 #[derive(Clone)]
 pub struct GttsOptions {
     pub ffmpeg: PathBuf,
@@ -206,13 +209,13 @@ impl GttsEngine {
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                     TtsError::GttsRequest
                 } else {
-                    TtsError::GttsResponse
+                    invalid_response(status, language)
                 },
             );
         }
         let bytes = response.bytes().await.map_err(|_| TtsError::GttsRequest)?;
         if bytes.is_empty() {
-            return Err(TtsError::GttsResponse);
+            return Err(invalid_response(status, language));
         }
         Ok(bytes.to_vec())
     }
@@ -293,6 +296,15 @@ impl GttsEngine {
     }
 }
 
+/// Says which language Google refused. The text of the message is never logged.
+fn invalid_response(status: reqwest::StatusCode, language: &str) -> TtsError {
+    eprintln!(
+        "[tts:gtts] invalid response status={} language={language}",
+        status.as_u16()
+    );
+    TtsError::GttsResponse
+}
+
 pub fn gtts_lang_of_model(model: &str) -> String {
     let Some((prefix, _)) = model.split_once('_') else {
         return "en".to_owned();
@@ -309,6 +321,12 @@ pub fn gtts_lang_of_model(model: &str) -> String {
     } else {
         prefix
     }
+}
+
+/// Whether the free Google endpoint has any voice for the language of this model.
+#[must_use]
+pub fn gtts_supports(model: &str) -> bool {
+    !UNSUPPORTED_LANGUAGES.contains(&gtts_lang_of_model(model).as_str())
 }
 
 pub fn chunk_text(text: &str, max: usize) -> Vec<String> {
@@ -378,6 +396,26 @@ mod tests {
         assert_eq!(gtts_lang_of_model("jv_ID-google-medium"), "jw");
         assert_eq!(gtts_lang_of_model("yue_HK-google-medium"), "yue");
         assert_eq!(gtts_lang_of_model("unknown"), "en");
+    }
+
+    #[test]
+    fn knows_the_languages_the_free_google_endpoint_refuses() {
+        for model in [
+            "fa_IR-amir-medium",
+            "ka_GE-natia-medium",
+            "kk_KZ-google-medium",
+            "lb_LU-marylux-medium",
+            "sl_SI-artur-medium",
+        ] {
+            assert!(!gtts_supports(model), "{model}");
+        }
+        for model in [
+            "en_US-amy-medium",
+            "pt_PT-google-medium",
+            "sk_SK-lili-medium",
+        ] {
+            assert!(gtts_supports(model), "{model}");
+        }
     }
 
     #[test]

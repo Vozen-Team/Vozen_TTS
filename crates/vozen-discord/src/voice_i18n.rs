@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use vozen_contracts::{VoiceResponseCatalog, VoiceResponseContractError};
 
-use crate::CoreVoiceResponse;
+use crate::{
+    CoreVoiceResponse,
+    command_outcome::{note_key, note_voice_response},
+};
 
 const VOICE_RESPONSE_I18N: &str = include_str!("../../../contracts/voice-response-i18n.json");
 
@@ -43,6 +46,7 @@ impl VoiceResponseLocalizer {
         parameters: &BTreeMap<&str, String>,
     ) -> Option<String> {
         let key = response.catalog_key()?;
+        note_voice_response(response);
         self.render_key(key, interaction_locale, guild_locale, parameters)
     }
 
@@ -57,6 +61,7 @@ impl VoiceResponseLocalizer {
         guild_locale: Option<&str>,
         parameters: &BTreeMap<&str, String>,
     ) -> Option<String> {
+        note_key(key);
         let locale = self
             .catalog
             .resolve_locale(interaction_locale, guild_locale);
@@ -182,6 +187,178 @@ mod tests {
     }
 
     #[test]
+    fn every_locale_uses_the_same_placeholders_as_english() {
+        fn placeholders(copy: &str) -> std::collections::BTreeSet<&str> {
+            copy.split('{')
+                .skip(1)
+                .filter_map(|rest| rest.split_once('}'))
+                .map(|(name, _)| name)
+                .collect()
+        }
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let english = &localizer.catalog.messages["en"];
+        assert!(placeholders(&english["voice.set"]).contains("engine"));
+        for locale in &localizer.catalog.supported_locales {
+            for (key, copy) in &localizer.catalog.messages[locale] {
+                assert_eq!(
+                    placeholders(copy),
+                    placeholders(&english[key]),
+                    "{locale}/{key}: {copy}"
+                );
+            }
+        }
+    }
+
+    /// Discord rejects a whole message when one button label or menu placeholder is too long.
+    #[test]
+    fn cast_controls_fit_discord_limits_in_every_locale() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for locale in &localizer.catalog.supported_locales {
+            for (key, limit) in [
+                ("cast.reveal", 80),
+                ("voice.config.cancel", 80),
+                ("cast.pickTheme", 150),
+                ("voice.config.pickLanguage", 150),
+                ("voice.config.pickEngine", 150),
+            ] {
+                let copy = localizer.catalog.message(key, locale).expect("cast copy");
+                assert!(copy.chars().count() <= limit, "{locale}/{key}: {copy}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_and_game_plan_labels_include_personal_plus() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for locale in &localizer.catalog.supported_locales {
+            let message = |key| localizer.catalog.message(key, locale).expect("message");
+            for key in ["welcome.enginePlans", "premium.enginePerks"] {
+                let copy = message(key);
+                assert!(copy.contains("Kokoro") && copy.contains("Plus"));
+                assert!(!copy.contains("Google HD"), "{locale}/{key}");
+            }
+            for key in [
+                "game.wordle.desc",
+                "game.chess.desc",
+                "game.wordChain.descr",
+            ] {
+                let copy = message(key);
+                assert!(
+                    copy.contains("Plus") && copy.contains("Premium"),
+                    "{locale}/{key}"
+                );
+            }
+            for key in ["help.groupFunBody", "help.groupAdminBody"] {
+                let copy = message(key);
+                assert!(copy.encode_utf16().count() <= 1024);
+                for line in copy.lines().filter(|line| {
+                    ["/rizz", "/server-stats", "/transcribe"]
+                        .iter()
+                        .any(|name| line.contains(name))
+                }) {
+                    assert!(
+                        line.contains("Plus") && line.contains("Premium"),
+                        "{locale}/{key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn portuguese_copy_keeps_its_accents() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for (key, copy) in &localizer.catalog.messages["pt"] {
+            for word in copy.split(|character: char| !character.is_alphabetic()) {
+                let word = word.to_lowercase();
+                assert!(
+                    !["cao", "coes", "nao", "sao", "soes"]
+                        .iter()
+                        .any(|ending| word.ends_with(ending)),
+                    "{key}: {word}"
+                );
+            }
+        }
+    }
+
+    /// Personal Plus unlocks live transcription too, with more minutes than server Premium.
+    #[test]
+    fn transcription_lock_message_names_plus_and_premium() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for locale in &localizer.catalog.supported_locales {
+            let copy = localizer
+                .catalog
+                .message("stt.notPremium", locale)
+                .expect("transcription lock message");
+            assert!(
+                copy.contains("Plus") && copy.contains("**Premium"),
+                "{locale}: {copy}"
+            );
+        }
+    }
+
+    /// Prices are published only on the site: a copy in a message would silently go stale.
+    #[test]
+    fn premium_copy_has_no_currency_amounts() {
+        let quotes_a_price = |copy: &str| {
+            copy.contains('€')
+                || copy.as_bytes().windows(4).any(|part| {
+                    part[0].is_ascii_digit()
+                        && matches!(part[1], b'.' | b',')
+                        && part[2].is_ascii_digit()
+                        && part[3].is_ascii_digit()
+                })
+        };
+        assert!(quotes_a_price("€3") && quotes_a_price("3.99") && quotes_a_price("3,99"));
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for locale in &localizer.catalog.supported_locales {
+            for (key, copy) in &localizer.catalog.messages[locale] {
+                assert!(!quotes_a_price(copy), "{locale}/{key}: {copy}");
+            }
+            let hint = localizer
+                .catalog
+                .message("premium.buyHint", locale)
+                .expect("buy hint");
+            assert!(hint.contains("{link}"), "{locale}: {hint}");
+        }
+    }
+
+    #[test]
+    fn no_message_offers_the_retired_google_hd_voice() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for locale in &localizer.catalog.supported_locales {
+            for (key, copy) in &localizer.catalog.messages[locale] {
+                assert!(
+                    !copy.to_lowercase().contains("google hd"),
+                    "{locale}/{key}: {copy}"
+                );
+            }
+        }
+    }
+
+    /// Plus is personal and never keeps the bot in an empty call; only server Premium does.
+    #[test]
+    fn premium_pitch_lists_plus_and_premium_separately_in_every_locale() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        for locale in &localizer.catalog.supported_locales {
+            let pitch = localizer
+                .catalog
+                .message("premium.pitch", locale)
+                .expect("premium pitch");
+            let lines = pitch.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), 3, "{locale}: {pitch}");
+            assert!(lines[1].contains("**Vozen Premium**"), "{locale}: {pitch}");
+            assert!(lines[2].contains("**Vozen Plus**"), "{locale}: {pitch}");
+            for line in &lines[1..] {
+                assert!(line.contains("/rizz"), "{locale}: {pitch}");
+            }
+            // The reply is sent as is, so a placeholder here would be shown to the user.
+            assert!(!pitch.contains('{'), "{locale}: {pitch}");
+            assert!(pitch.chars().count() <= 1_000, "{locale}: {pitch}");
+        }
+    }
+
+    #[test]
     fn vote_copy_uses_the_current_rolling_reward_policy_for_all_locales() {
         let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
         let mut parameters = BTreeMap::new();
@@ -202,6 +379,26 @@ mod tests {
         assert!(portuguese.contains("4 recompensas"));
     }
 
+    #[test]
+    fn streak_notice_and_automatic_leaderboard_title_render_in_every_locale() {
+        let localizer = VoiceResponseLocalizer::from_generated_contract().expect("catalog");
+        let parameters = BTreeMap::from([("user", "42".to_owned()), ("n", "7".to_owned())]);
+        for locale in &localizer.catalog.supported_locales {
+            let render = |key: &str| {
+                localizer
+                    .render_key(key, Some(locale), None, &parameters)
+                    .unwrap_or_else(|| panic!("{locale} lacks {key}"))
+            };
+            let streak = render("streak.day");
+            assert!(
+                streak.contains("<@42>") && streak.contains('7') && streak.contains('🔥'),
+                "{locale}: {streak}"
+            );
+            let title = render("leaderboard.autoTitle");
+            assert!(!title.contains('{'), "{locale}: {title}");
+        }
+    }
+
     /// Legal notices must exist in every locale and fit Discord's limits there too: a single
     /// long translation would otherwise break `/help`, `/join` or `/transcribe start` only in
     /// that language.
@@ -217,12 +414,9 @@ mod tests {
                     .unwrap_or_else(|| panic!("{locale} lacks {key}"))
                     .to_owned()
             };
-            let ai = message("welcome.aiVoices");
-            assert!(ai.contains("Vozen") && chars(&ai) <= 200, "{locale}: {ai}");
             let help = [
                 "help.title",
                 "help.intro",
-                "welcome.aiVoices",
                 "welcome.enginePlans",
                 "help.support",
                 "help.source",
@@ -230,9 +424,9 @@ mod tests {
             .map(message)
             .join("\n");
             assert!(chars(&help) + 200 <= 4_096, "{locale} help description");
-            let welcome = message("welcome.description") + &ai;
+            let welcome = message("welcome.description");
             assert!(chars(&welcome) + 10 <= 4_096, "{locale} welcome");
-            let joined = message("join.joinedAutoread") + &ai;
+            let joined = message("join.joinedAutoread");
             assert!(chars(&joined) + 200 <= 2_000, "{locale} join reply");
             let opted_out = message("speak.authorOptedOut");
             assert!(

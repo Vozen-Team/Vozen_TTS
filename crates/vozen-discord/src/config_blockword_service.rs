@@ -8,6 +8,7 @@ use vozen_store::{AddBlockwordResult, MAX_BLOCKWORDS, SqliteStore};
 pub enum ConfigBlockwordOutcome {
     Added { word: String },
     Removed { word: String },
+    NotFound { word: String },
     Limit,
     Empty,
 }
@@ -62,7 +63,13 @@ impl ConfigBlockwordService {
             },
             ConfigBlockwordAction::Remove => store
                 .remove_blockword(guild_id, &command.word)
-                .map(|_| ConfigBlockwordOutcome::Removed { word: command.word })
+                .map(|removed| {
+                    if removed {
+                        ConfigBlockwordOutcome::Removed { word: command.word }
+                    } else {
+                        ConfigBlockwordOutcome::NotFound { word: command.word }
+                    }
+                })
                 .map_err(|_| ConfigBlockwordFailure::StoreUnavailable),
         }
     }
@@ -110,6 +117,37 @@ mod tests {
                 .get_blocklist("guild")
                 .expect("list")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn removing_an_unknown_word_is_reported() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        store.add_blockword("guild", "Spam").expect("add");
+        let service = ConfigBlockwordService::new(Arc::new(Mutex::new(store)));
+        let remove = |word: &str| {
+            service.execute(
+                ConfigBlockwordInvocation {
+                    guild_id: Some("guild"),
+                    can_manage_guild: true,
+                },
+                ConfigBlockwordCommand {
+                    action: ConfigBlockwordAction::Remove,
+                    word: word.into(),
+                },
+            )
+        };
+        assert_eq!(
+            remove("spma"),
+            Ok(ConfigBlockwordOutcome::NotFound {
+                word: "spma".into()
+            })
+        );
+        assert_eq!(
+            remove("spam"),
+            Ok(ConfigBlockwordOutcome::Removed {
+                word: "spam".into()
+            })
         );
     }
 }

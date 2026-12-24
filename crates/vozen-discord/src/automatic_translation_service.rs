@@ -12,13 +12,15 @@ use vozen_core::{
     admit_automatic_translation, translation_input,
 };
 use vozen_store::{
-    OperationalMetric, OperationalProvider, ProviderHealth, SqliteStore, TranslationReservation,
+    OperationalMetric, OperationalProvider, ProviderHealth, SqliteStore, StoreError,
+    TranslationMapping, TranslationReservation, TranslationReservationDenial,
     utc_day_key_from_unix_millis,
 };
 
 use crate::{
     ExplicitTranslationProvider, FREE_GUILD_TRANSLATION_LIMIT, FREE_USER_TRANSLATION_LIMIT,
     PREMIUM_GUILD_TRANSLATION_LIMIT, PREMIUM_USER_TRANSLATION_LIMIT,
+    explicit_translation::reached_limit,
 };
 
 pub const MAX_AUTOMATIC_TRANSLATION_IN_FLIGHT: usize = 8;
@@ -39,7 +41,10 @@ pub struct AutomaticTranslationInvocation<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AutomaticTranslationOutcome {
     Ignored(AutomaticTranslationDenial),
-    QuotaExceeded,
+    QuotaExceeded {
+        denial: TranslationReservationDenial,
+        limit: i64,
+    },
     ProviderDisabled,
     Busy,
     Unavailable,
@@ -167,10 +172,49 @@ impl<P> AutomaticTranslationService<P> {
     }
 }
 
+/// Local admission: the saved switches, the mapping and the member's own choice.
+fn admitted_mapping(
+    store: &SqliteStore,
+    invocation: &AutomaticTranslationInvocation<'_>,
+) -> Result<Result<TranslationMapping, AutomaticTranslationDenial>, StoreError> {
+    let config = store.guild_config(invocation.guild_id)?;
+    let profile = store.channel_profile(invocation.guild_id, invocation.channel_id)?;
+    let mapping = store
+        .translation_mappings(invocation.guild_id)?
+        .into_iter()
+        .find(|mapping| mapping.source_channel_id == invocation.channel_id);
+    let preference = store.translation_preference(invocation.guild_id, invocation.author_id)?;
+    let decision = admit_automatic_translation(AutomaticTranslationFacts {
+        content: invocation.raw,
+        is_self: invocation.is_self,
+        is_bot: invocation.is_bot,
+        is_webhook: invocation.is_webhook,
+        server_enabled: config.enabled,
+        guild_translation_enabled: config.translation_enabled,
+        channel_translation_enabled: profile.and_then(|profile| profile.translation_enabled),
+        has_mapping: mapping.is_some(),
+        opted_out: preference.opted_out,
+    });
+    if let AutomaticTranslationDecision::Ignore(reason) = decision {
+        return Ok(Err(reason));
+    }
+    Ok(mapping.ok_or(AutomaticTranslationDenial::NoMapping))
+}
+
 impl<P> AutomaticTranslationService<P>
 where
     P: ExplicitTranslationProvider,
 {
+    /// Answers from local state only and reserves nothing, so an adapter can skip its Discord
+    /// permission requests for messages that `prepare` would ignore anyway.
+    pub fn would_translate(&self, invocation: &AutomaticTranslationInvocation<'_>) -> bool {
+        self.provider.is_enabled()
+            && self
+                .store
+                .lock()
+                .is_ok_and(|store| matches!(admitted_mapping(&store, invocation), Ok(Ok(_))))
+    }
+
     pub async fn prepare(
         &self,
         invocation: AutomaticTranslationInvocation<'_>,
@@ -181,42 +225,10 @@ where
                 Ok(store) => store,
                 Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
             };
-            let config = match store.guild_config(invocation.guild_id) {
-                Ok(config) => config,
+            let mapping = match admitted_mapping(&store, &invocation) {
+                Ok(Ok(mapping)) => mapping,
+                Ok(Err(reason)) => return AutomaticTranslationOutcome::Ignored(reason),
                 Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
-            };
-            let profile = match store.channel_profile(invocation.guild_id, invocation.channel_id) {
-                Ok(profile) => profile,
-                Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
-            };
-            let mapping = match store.translation_mappings(invocation.guild_id) {
-                Ok(mappings) => mappings
-                    .into_iter()
-                    .find(|mapping| mapping.source_channel_id == invocation.channel_id),
-                Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
-            };
-            let preference =
-                match store.translation_preference(invocation.guild_id, invocation.author_id) {
-                    Ok(preference) => preference,
-                    Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
-                };
-            let decision = admit_automatic_translation(AutomaticTranslationFacts {
-                content: invocation.raw,
-                is_self: invocation.is_self,
-                is_bot: invocation.is_bot,
-                is_webhook: invocation.is_webhook,
-                server_enabled: config.enabled,
-                guild_translation_enabled: config.translation_enabled,
-                channel_translation_enabled: profile
-                    .and_then(|profile| profile.translation_enabled),
-                has_mapping: mapping.is_some(),
-                opted_out: preference.opted_out,
-            });
-            if let AutomaticTranslationDecision::Ignore(reason) = decision {
-                return AutomaticTranslationOutcome::Ignored(reason);
-            }
-            let Some(mapping) = mapping else {
-                return AutomaticTranslationOutcome::Ignored(AutomaticTranslationDenial::NoMapping);
             };
             if invocation.authorized_destination_channel_id
                 != Some(mapping.destination_channel_id.as_str())
@@ -238,27 +250,32 @@ where
                 Ok(value) => value,
                 Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
             };
+            let guild_limit = if premium {
+                PREMIUM_GUILD_TRANSLATION_LIMIT
+            } else {
+                FREE_GUILD_TRANSLATION_LIMIT
+            };
+            let user_limit = if plus || premium {
+                PREMIUM_USER_TRANSLATION_LIMIT
+            } else {
+                FREE_USER_TRANSLATION_LIMIT
+            };
             let reservation = match store.reserve_translation_chars(
                 invocation.guild_id,
                 invocation.author_id,
                 source_chars as i64,
-                if premium {
-                    PREMIUM_GUILD_TRANSLATION_LIMIT
-                } else {
-                    FREE_GUILD_TRANSLATION_LIMIT
-                },
-                if plus || premium {
-                    PREMIUM_USER_TRANSLATION_LIMIT
-                } else {
-                    FREE_USER_TRANSLATION_LIMIT
-                },
+                guild_limit,
+                user_limit,
                 &utc_day_key_from_unix_millis(now_ms),
             ) {
                 Ok(TranslationReservation::Reserved { chars, day }) => {
                     TranslationReservation::Reserved { chars, day }
                 }
-                Ok(TranslationReservation::Denied(_)) => {
-                    return AutomaticTranslationOutcome::QuotaExceeded;
+                Ok(TranslationReservation::Denied(denial)) => {
+                    return AutomaticTranslationOutcome::QuotaExceeded {
+                        denial,
+                        limit: reached_limit(denial, guild_limit, user_limit),
+                    };
                 }
                 Err(_) => return AutomaticTranslationOutcome::StoreUnavailable,
             };
@@ -426,6 +443,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn would_translate_is_false_when_disabled_opted_out_or_without_a_provider() {
+        let provider = |enabled| FakeProvider {
+            enabled,
+            result: Ok("unused".into()),
+            calls: AtomicUsize::new(0),
+        };
+        // The destination is authorised later, so its absence must not matter here.
+        let request = || AutomaticTranslationInvocation {
+            authorized_destination_channel_id: None,
+            ..invocation("hello")
+        };
+        let (_, without_provider) = service(provider(false));
+        assert!(!without_provider.would_translate(&request()));
+
+        let (store, service) = service(provider(true));
+        assert!(service.would_translate(&request()));
+        assert!(!service.would_translate(&AutomaticTranslationInvocation {
+            channel_id: "unmapped",
+            ..request()
+        }));
+
+        let opt_out = |opted_out| {
+            store
+                .lock()
+                .expect("store")
+                .update_translation_preference(
+                    "guild",
+                    "user",
+                    vozen_store::TranslationPreferencePatch {
+                        opted_out: Some(opted_out),
+                        ..Default::default()
+                    },
+                )
+                .expect("preference");
+        };
+        opt_out(true);
+        assert!(!service.would_translate(&request()));
+        opt_out(false);
+        assert!(service.would_translate(&request()));
+
+        store
+            .lock()
+            .expect("store")
+            .update_guild_config(
+                "guild",
+                GuildConfigPatch {
+                    translation_enabled: Some(false),
+                    ..GuildConfigPatch::default()
+                },
+            )
+            .expect("config");
+        assert!(!service.would_translate(&request()));
+        assert_eq!(service.provider.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn would_translate_never_reserves_quota() {
+        let (store, service) = service(FakeProvider {
+            enabled: true,
+            result: Ok("unused".into()),
+            calls: AtomicUsize::new(0),
+        });
+        assert!(service.would_translate(&invocation("hello")));
+        assert!(matches!(
+            store.lock().expect("store").reserve_translation_chars(
+                "guild",
+                "user",
+                FREE_USER_TRANSLATION_LIMIT,
+                FREE_USER_TRANSLATION_LIMIT,
+                FREE_USER_TRANSLATION_LIMIT,
+                "2024-03-01"
+            ),
+            Ok(TranslationReservation::Reserved { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn only_records_success_after_the_adapter_confirms_delivery() {
         let (store, service) = service(FakeProvider {
@@ -509,6 +603,34 @@ mod tests {
             Ok(TranslationReservation::Reserved { .. })
         ));
         assert_eq!(service.provider.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_the_allowance_that_ran_out() {
+        let (store, service) = service(FakeProvider {
+            enabled: true,
+            result: Ok("unused".into()),
+            calls: AtomicUsize::new(0),
+        });
+        store
+            .lock()
+            .expect("store")
+            .reserve_translation_chars(
+                "guild",
+                "someone-else",
+                FREE_GUILD_TRANSLATION_LIMIT,
+                FREE_GUILD_TRANSLATION_LIMIT,
+                FREE_GUILD_TRANSLATION_LIMIT,
+                "2024-03-01",
+            )
+            .expect("server usage");
+        assert_eq!(
+            service.prepare(invocation("hello")).await,
+            AutomaticTranslationOutcome::QuotaExceeded {
+                denial: TranslationReservationDenial::GuildQuota,
+                limit: FREE_GUILD_TRANSLATION_LIMIT,
+            }
+        );
     }
 
     #[tokio::test]

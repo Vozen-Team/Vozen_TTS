@@ -5,11 +5,13 @@ use crate::{GameDriver, GameDriverAction, GameMessage};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouletteDriverAction {
     pub prompt: String,
+    pub model: Option<String>,
 }
 
 /// A roulette round has no message or timer lifecycle: it emits one prompt and closes.
 pub struct RouletteGameDriver {
     prompt: String,
+    model: Option<String>,
 }
 
 impl RouletteGameDriver {
@@ -17,7 +19,15 @@ impl RouletteGameDriver {
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             prompt: prompt.into(),
+            model: None,
         }
+    }
+
+    /// Voice for a prompt that is not in the language of the game. `None` keeps the game's voice.
+    #[must_use]
+    pub fn with_voice(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
     }
 }
 
@@ -26,6 +36,7 @@ impl GameDriver for RouletteGameDriver {
         vec![
             GameDriverAction::Roulette(RouletteDriverAction {
                 prompt: self.prompt.clone(),
+                model: self.model.clone(),
             }),
             GameDriverAction::Finished,
         ]
@@ -63,7 +74,7 @@ mod tests {
         assert!(matches!(
             initial.as_slice(),
             [
-                GameDriverAction::Roulette(RouletteDriverAction { prompt }),
+                GameDriverAction::Roulette(RouletteDriverAction { prompt, .. }),
                 GameDriverAction::Finished
             ] if prompt == "take a sip of water"
         ));

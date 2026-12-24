@@ -149,7 +149,7 @@ impl GiveawayBot {
                 return self.db(|db| {
                     db.giveaway_error(
                         g.id,
-                        "Publication could not be confirmed. Check the channel before cancelling.",
+                        "Publication could not be confirmed. Check the channel before cancelling or trying again.",
                     )
                 });
             }
@@ -169,8 +169,9 @@ impl GiveawayBot {
                 Ok(message) => message,
                 Err(error) if discord_permission_error(&error) => {
                     return self.db(|db| {
-                        db.giveaway_error(
+                        db.giveaway_publish_refused(
                             g.id,
+                            now,
                             "The bot could not post in this channel. Check its permissions.",
                         )
                     });
@@ -588,6 +589,120 @@ mod tests {
             serde_json::to_value(buttons).unwrap()[0]["components"][0]["label"],
             "Claim prize"
         );
+    }
+    #[tokio::test]
+    async fn a_refused_announcement_can_be_retried_and_an_unconfirmed_one_needs_confirmation() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use serenity::http::HttpBuilder;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vozen_store::GiveawayAction;
+
+        for earlier_attempt in [false, true] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            let now = system_now_ms();
+            let action = serde_json::from_value(serde_json::json!({
+                "action":"save","request_id":"ea01298f-a728-489a-9639-856befd711cc",
+                "channel_id":"200","title":"","description":"","plan":"plus","days":30,"seats":0,
+                "winner_count":1,"starts_at":0,"ends_at":now+3_600_000,"claim_hours":48
+            }))
+            .unwrap();
+            let id = store.giveaway_admin("100", action, now).unwrap().unwrap();
+            store
+                .giveaway_admin("100", GiveawayAction::Schedule { id }, now)
+                .unwrap()
+                .unwrap();
+            if earlier_attempt {
+                assert!(store.giveaway_publish_attempt(id, now - 5_000).unwrap());
+            }
+            let accept = Arc::new(AtomicBool::new(false));
+            let accepted = accept.clone();
+            let server = Router::new()
+                .route(
+                    "/api/v10/channels/200",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "id":"200","type":0,"guild_id":"100","name":"giveaways"
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v10/channels/200/messages",
+                    post(move || {
+                        let accept = accepted.load(Ordering::SeqCst);
+                        async move {
+                            if accept {
+                                let mut message = serenity::all::Message::default();
+                                message.id = MessageId::new(500);
+                                message.channel_id = ChannelId::new(200);
+                                (StatusCode::OK, Json(serde_json::to_value(message).unwrap()))
+                            } else {
+                                (
+                                    StatusCode::FORBIDDEN,
+                                    Json(serde_json::json!({
+                                        "code":50013,"message":"Missing Permissions"
+                                    })),
+                                )
+                            }
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, server).await.unwrap();
+            });
+            let http = HttpBuilder::new("synthetic-token")
+                .proxy(format!("http://{address}"))
+                .ratelimiter_disabled(true)
+                .build();
+            let bot = GiveawayBot {
+                store: Arc::new(Mutex::new(store)),
+                guild: GuildId::new(100),
+                music_votes: false,
+            };
+            let publish = async || {
+                let mut jobs = bot
+                    .db(|db| db.giveaway_jobs("100", system_now_ms()))
+                    .unwrap();
+                assert_eq!(jobs.len(), 1);
+                bot.process(&http, &jobs.remove(0)).await.unwrap();
+                bot.db(|db| db.giveaways("100")).unwrap().remove(0)
+            };
+            let retry = |confirmed: bool| {
+                bot.db(|db| {
+                    db.giveaway_admin(
+                        "100",
+                        GiveawayAction::Retry { id, confirmed },
+                        system_now_ms(),
+                    )
+                })
+                .unwrap()
+            };
+
+            let refused = publish().await;
+            assert_eq!(refused.status, "scheduled");
+            assert!(refused.error.is_some());
+            assert_eq!(refused.publish_attempt_at.is_some(), earlier_attempt);
+            if earlier_attempt {
+                assert_eq!(retry(false), None);
+                assert_eq!(retry(true), Some(id));
+            } else {
+                assert_eq!(retry(false), Some(id));
+            }
+
+            accept.store(true, Ordering::SeqCst);
+            bot.db(|db| db.giveaway_admin("100", GiveawayAction::Schedule { id }, system_now_ms()))
+                .unwrap()
+                .unwrap();
+            let published = publish().await;
+            assert_eq!(published.status, "open");
+            assert_eq!(published.message_id.as_deref(), Some("500"));
+            task.abort();
+        }
     }
     #[tokio::test]
     async fn winner_dm_persists_the_message_and_enables_public_claim_when_discord_blocks_delivery()

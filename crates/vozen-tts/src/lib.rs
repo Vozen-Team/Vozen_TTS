@@ -8,6 +8,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    process::ExitStatus,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use vozen_core::{RuntimeMetrics, SynthRequest};
 
 mod cache_retention;
+mod effects;
 mod gcloud;
 mod gtts;
 mod kokoro;
@@ -31,14 +33,18 @@ use cache_retention::non_empty_file;
 pub use cache_retention::{
     AUDIO_CACHE_MAX_AGE, AUDIO_CACHE_SWEEP_INTERVAL, purge_expired_audio_cache,
 };
+pub use effects::VoiceEffects;
 pub use gcloud::{
     GcloudEngine, GcloudLedgerError, GcloudLimits, GcloudOptions, GcloudUsageLedger,
     bcp47_of_model, monthly_limit_for,
 };
-pub use gtts::{GttsEngine, GttsOptions, chunk_text, gtts_lang_of_model, lower_all_caps_runs};
+pub use gtts::{
+    GttsEngine, GttsOptions, chunk_text, gtts_lang_of_model, gtts_supports, lower_all_caps_runs,
+};
 pub use kokoro::{
     KokoroCommand, KokoroEngine, KokoroOptions, KokoroVoice, kokoro_voice_for_model,
-    language_key as kokoro_language_key, parse_command as parse_kokoro_command,
+    language_allowed as kokoro_language_allowed, language_key as kokoro_language_key,
+    parse_command as parse_kokoro_command,
 };
 pub use neural::{NeuralEngine, NeuralOptions, openai_voice_for_model};
 pub use wav_concat::{
@@ -57,8 +63,9 @@ pub enum TtsError {
     ModelMissing,
     #[error("Piper synthesis timed out")]
     Timeout,
-    #[error("Piper process failed")]
-    ProcessFailed,
+    /// Only the exit code or signal: Piper's own error output can quote the message text.
+    #[error("Piper process failed ({})", exit_reason(.0))]
+    ProcessFailed(Option<ExitStatus>),
     #[error("Piper did not produce a non-empty WAV")]
     EmptyOutput,
     #[error("Piper WAV composition failed: {0}")]
@@ -101,8 +108,16 @@ pub enum TtsError {
     KokoroResponse,
     #[error("Kokoro does not support this language")]
     KokoroUnsupportedLanguage,
+    #[error("voice effect processing failed")]
+    Effect,
+    #[error("voice effect processing timed out")]
+    EffectTimeout,
     #[error("TTS I/O failed: {0}")]
     Io(#[from] std::io::Error),
+}
+
+fn exit_reason(status: &Option<ExitStatus>) -> String {
+    status.map_or_else(|| "no exit status".to_owned(), |status| status.to_string())
 }
 
 /// Returns false for every path-like or empty identifier before a filesystem path is built.
@@ -167,17 +182,23 @@ impl PiperRunner for CommandPiperRunner {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(TtsError::Io)?;
         let Some(mut stdin) = child.stdin.take() else {
-            return Err(TtsError::ProcessFailed);
+            return Err(TtsError::ProcessFailed(None));
         };
-        stdin.write_all(text.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
+        // A process that dies early also breaks this pipe; its exit status is the better answer.
+        let written = async {
+            stdin.write_all(text.as_bytes()).await?;
+            stdin.write_all(b"\n").await
+        }
+        .await;
         drop(stdin);
         match timeout(self.timeout, child.wait()).await {
-            Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(_)) | Ok(Err(_)) => Err(TtsError::ProcessFailed),
+            Ok(Ok(status)) if status.success() => written.map_err(TtsError::Io),
+            Ok(Ok(status)) => Err(TtsError::ProcessFailed(Some(status))),
+            Ok(Err(_)) => Err(TtsError::ProcessFailed(None)),
             Err(_) => {
                 let _ = child.kill().await;
                 Err(TtsError::Timeout)
@@ -362,7 +383,7 @@ impl<R: PiperRunner> PiperEngine<R> {
             .permits
             .acquire()
             .await
-            .map_err(|_| TtsError::ProcessFailed)?;
+            .map_err(|_| TtsError::ProcessFailed(None))?;
         // Check again after waiting: another request may have completed this exact cache key.
         if non_empty_file(&destination).await? {
             self.metrics.record_cache_hit();
@@ -458,21 +479,33 @@ fn single_segment_request(
         single_voice: Some(true),
         emphasis_source: None,
         lead_silence_ms: 0,
+        effect: None,
     }
 }
 
-/// Marks a cache hit as the newest entry. Eviction removes the oldest files by mtime, and a hit's
-/// path may already sit in a Songbird queue (which opens files lazily), so a frequently used file
-/// must not look old. Best-effort: a failure only weakens the eviction order.
+/// Marks a cache hit as the newest entry. Eviction removes the files unused for longest, and a
+/// hit's path may already sit in a Songbird queue (which opens files lazily), so a frequently used
+/// file must not look old. Only the access time moves: the retention limit counts from the last
+/// write, and a replay must not restart it. Best-effort: a failure only weakens the eviction order.
 pub(crate) async fn touch_cached(path: &Path) {
     let path = path.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
         std::fs::File::options()
             .write(true)
             .open(&path)
-            .and_then(|file| file.set_modified(SystemTime::now()))
+            .and_then(|file| {
+                file.set_times(std::fs::FileTimes::new().set_accessed(SystemTime::now()))
+            })
     })
     .await;
+}
+
+/// The moment a cached file was written or last replayed, whichever is later.
+pub(crate) fn last_used(metadata: &std::fs::Metadata) -> SystemTime {
+    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    metadata
+        .accessed()
+        .map_or(modified, |accessed| accessed.max(modified))
 }
 
 /// Keeps only the oldest `max_files` completed WAVs. Cleanup is deliberately best-effort: cache
@@ -496,13 +529,12 @@ async fn evict_cache_files(
             Ok(metadata) if metadata.is_file() => metadata,
             _ => continue,
         };
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((path, modified));
+        files.push((path, last_used(&metadata)));
     }
     if files.len() <= max_files {
         return Ok(());
     }
-    files.sort_by_key(|(_, modified)| *modified);
+    files.sort_by_key(|(_, last_used)| *last_used);
     let mut remaining = files.len().saturating_sub(max_files);
     for (path, _) in files {
         if remaining == 0 {
@@ -648,7 +680,27 @@ mod tests {
         ))
     }
 
-    fn request() -> SynthRequest {
+    pub(crate) fn set_file_times(path: &Path, modified: SystemTime, accessed: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| {
+                file.set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(modified)
+                        .set_accessed(accessed),
+                )
+            })
+            .expect("file times");
+    }
+
+    pub(crate) fn modified_time(path: &Path) -> SystemTime {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .expect("mtime")
+    }
+
+    pub(crate) fn request() -> SynthRequest {
         SynthRequest {
             text: "hello".into(),
             model: "en_US-amy-medium".into(),
@@ -660,6 +712,7 @@ mod tests {
             single_voice: None,
             emphasis_source: None,
             lead_silence_ms: 0,
+            effect: None,
         }
     }
 
@@ -841,8 +894,43 @@ mod tests {
         ) -> Result<(), TtsError> {
             // Piper may already have written part of its output before it fails or times out.
             tokio::fs::write(output, b"RIFF partial").await?;
-            Err(TtsError::ProcessFailed)
+            Err(TtsError::ProcessFailed(None))
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_piper_process_reports_its_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("exit-code");
+        tokio::fs::create_dir_all(&root).await.expect("root");
+        let executable = root.join("piper");
+        let runner = CommandPiperRunner::new(&executable);
+        for (script, reason) in [
+            ("cat >/dev/null\nexit 7", "exit status: 7"),
+            ("cat >/dev/null\nkill -9 $$", "signal: 9"),
+        ] {
+            tokio::fs::write(&executable, format!("#!/bin/sh\n{script}\n"))
+                .await
+                .expect("test executable");
+            tokio::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+                .await
+                .expect("executable permission");
+            let error = runner
+                .run(
+                    Path::new("model.onnx"),
+                    &root.join("speech.wav"),
+                    "private text",
+                    1.0,
+                )
+                .await
+                .expect_err("the process failed");
+            assert!(matches!(error, TtsError::ProcessFailed(Some(_))));
+            let message = error.to_string();
+            assert!(message.contains(reason), "{message}");
+        }
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     #[tokio::test]
@@ -994,21 +1082,68 @@ mod tests {
             calls: AtomicUsize::new(0),
             bytes: b"wav".to_vec(),
         });
-        let engine = PiperEngine::new(runner.clone(), &models, root.join("cache"), 1);
+        let cache = root.join("cache");
+        let engine = PiperEngine::new(runner.clone(), &models, &cache, 1);
         let cached = engine.synth(&request()).await.expect("first");
-        // Older than "now" but well inside the 7-day retention window, so it is still a hit.
-        let long_ago = SystemTime::now() - Duration::from_secs(60 * 60);
-        std::fs::File::options()
-            .write(true)
-            .open(&cached)
-            .and_then(|file| file.set_modified(long_ago))
-            .expect("age the cache entry");
+        let idle = cache.join("idle.wav");
+        let just_written = cache.join("new.wav");
+        for path in [&idle, &just_written] {
+            tokio::fs::write(path, b"wav").await.expect("cache entry");
+        }
+        // The oldest entry, but well inside the 7-day retention window, so it is still a hit.
+        let now = SystemTime::now();
+        let three_hours_ago = now - Duration::from_secs(3 * 60 * 60);
+        let two_hours_ago = now - Duration::from_secs(2 * 60 * 60);
+        set_file_times(&cached, three_hours_ago, three_hours_ago);
+        set_file_times(&idle, two_hours_ago, two_hours_ago);
+        let written = modified_time(&cached);
+
         assert_eq!(engine.synth(&request()).await.expect("hit"), cached);
         assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
-        let modified = std::fs::metadata(&cached)
-            .and_then(|metadata| metadata.modified())
-            .expect("mtime");
-        assert!(modified > long_ago + Duration::from_secs(60));
+        assert_eq!(modified_time(&cached), written);
+
+        evict_cache_files(&cache, &just_written, 2)
+            .await
+            .expect("eviction");
+        assert!(cached.is_file());
+        assert!(!idle.exists());
+        assert!(just_written.is_file());
+        let _ = tokio::fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn a_replayed_piper_file_still_expires_after_seven_days() {
+        let root = temp_dir("cache-expiry");
+        let models = root.join("models");
+        tokio::fs::create_dir_all(&models).await.expect("models");
+        tokio::fs::write(models.join("en_US-amy-medium.onnx"), b"model")
+            .await
+            .expect("model");
+        let runner = Arc::new(FakeRunner {
+            calls: AtomicUsize::new(0),
+            bytes: b"wav".to_vec(),
+        });
+        let cache = root.join("cache");
+        let engine = PiperEngine::new(runner.clone(), &models, &cache, 1);
+        let cached = engine.synth(&request()).await.expect("first");
+        let now = SystemTime::now();
+        let six_days_ago = now - Duration::from_secs(6 * 24 * 60 * 60);
+        set_file_times(&cached, six_days_ago, six_days_ago);
+
+        assert_eq!(engine.synth(&request()).await.expect("replay"), cached);
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            purge_expired_audio_cache(&cache, now).await.expect("sweep"),
+            0
+        );
+        let a_day_later = now + Duration::from_secs(25 * 60 * 60);
+        assert_eq!(
+            purge_expired_audio_cache(&cache, a_day_later)
+                .await
+                .expect("sweep"),
+            1
+        );
+        assert!(!cached.exists());
         let _ = tokio::fs::remove_dir_all(root).await;
     }
 

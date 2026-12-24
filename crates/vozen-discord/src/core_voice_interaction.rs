@@ -4,7 +4,7 @@
 //! fetch members, request the privileged member intent, or infer a voice channel from the command
 //! text: `GatewayState` remains the sole current-call source.
 
-use serenity::model::application::CommandInteraction;
+use serenity::model::{Permissions, application::CommandInteraction};
 
 use crate::CoreVoiceInvocation;
 
@@ -16,6 +16,8 @@ pub struct CoreVoiceInteractionFacts {
     /// `None` has a precise security meaning: the interaction did not include a member object.
     /// The core service consequently fails closed if the guild configured a role policy.
     pub member_role_ids: Option<Vec<String>>,
+    /// From the permissions that Discord sent with the interaction. False when they are absent.
+    pub can_manage_guild: bool,
 }
 
 impl CoreVoiceInteractionFacts {
@@ -35,6 +37,11 @@ impl CoreVoiceInteractionFacts {
                     .map(|role_id| role_id.get().to_string())
                     .collect()
             }),
+            can_manage_guild: command
+                .member
+                .as_ref()
+                .and_then(|member| member.permissions)
+                .is_some_and(|permissions| permissions.contains(Permissions::MANAGE_GUILD)),
         })
     }
 
@@ -52,6 +59,7 @@ impl CoreVoiceInteractionFacts {
             channel_id: &self.channel_id,
             user_id: &self.user_id,
             member_role_ids: self.member_role_ids.as_deref(),
+            can_manage_guild: self.can_manage_guild,
             resolve_user,
             resolve_channel,
         }
@@ -69,6 +77,7 @@ mod tests {
             channel_id: "text".into(),
             user_id: "user".into(),
             member_role_ids: Some(vec!["reader".into()]),
+            can_manage_guild: true,
         };
         let user = |id: &str| format!("user-{id}");
         let channel = |id: &str| format!("channel-{id}");
@@ -76,6 +85,7 @@ mod tests {
 
         assert_eq!(invocation.guild_id, "guild");
         assert_eq!(invocation.member_role_ids, Some(&["reader".to_owned()][..]));
+        assert!(invocation.can_manage_guild);
         assert_eq!((invocation.resolve_user)("42"), "user-42");
     }
 }
