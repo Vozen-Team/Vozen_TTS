@@ -206,6 +206,10 @@ impl SongbirdVoiceSessionTransport {
                 if !hung_up {
                     continue;
                 }
+                // Until it is back, a restart has to bring this call back too.
+                if !joins.leave_requested(&guild_key) {
+                    self.gateway_state.note_lost_call(&guild_key);
+                }
                 if !self.left_channel(&guild_key).await {
                     break;
                 }
@@ -251,6 +255,7 @@ impl SongbirdVoiceSessionTransport {
         }
         // Autojoin and `/join` only work once Vozen counts as out of the channel.
         self.gateway_state.set_bot_voice_channel(&guild_key, None);
+        self.gateway_state.note_lost_call(&guild_key);
         eprintln!("[voice:connection] left the channel after losing the connection");
     }
 

@@ -38,4 +38,6 @@ vozen-tts = { path = "../vozen-tts" }
 workspace = true
 
 [dev-dependencies]
+futures-util = "0.3.34"
 ringbuf = "=0.5.3"
+tokio-tungstenite = "0.21.0"

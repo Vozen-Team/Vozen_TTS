@@ -2513,10 +2513,12 @@ impl CoreVoiceGatewaySink {
     }
 
     /// Somebody disconnected Vozen, so it stays out until it is asked back, also after a restart.
-    /// That does not count while it replaces a lost connection or still restores earlier calls.
+    /// That does not count while it replaces a lost connection or still restores earlier calls,
+    /// nor when it gave a lost connection up.
     fn forget_ended_call(&self, guild_id: &str) {
         if !self.rejoin_finished.load(Ordering::Acquire)
             || self.gateway_state.is_joining_voice(guild_id)
+            || self.gateway_state.call_was_lost(guild_id)
         {
             return;
         }
@@ -5913,12 +5915,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn language_detection_requires_the_members_opt_in() {
-        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
-        let sink = CoreVoiceGatewaySink::new(
-            store.clone(),
-            GatewayState::default(),
+    fn test_sink(
+        store: Arc<Mutex<SqliteStore>>,
+        gateway_state: GatewayState,
+    ) -> CoreVoiceGatewaySink {
+        CoreVoiceGatewaySink::new(
+            store,
+            gateway_state,
             CoreVoiceRuntimeOptions {
                 piper_path: "piper".into(),
                 models_dir: "models".into(),
@@ -5957,7 +5960,39 @@ mod tests {
                     default_engine: SynthesisEngine::Piper,
                 },
             },
-        );
+        )
+    }
+
+    #[test]
+    fn a_lost_call_can_come_back_after_a_restart_and_one_that_somebody_ended_cannot() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let state = GatewayState::default();
+        let sink = test_sink(store.clone(), state.clone());
+        sink.rejoin_finished.store(true, Ordering::Release);
+        state.note_lost_call("lost");
+        for guild in ["ended", "lost"] {
+            store
+                .lock()
+                .expect("store lock")
+                .remember_voice_presence(guild, "voice", 1)
+                .expect("presence");
+            sink.forget_ended_call(guild);
+        }
+        let left = store
+            .lock()
+            .expect("store lock")
+            .voice_presences()
+            .expect("presences")
+            .into_iter()
+            .map(|presence| presence.guild_id)
+            .collect::<Vec<_>>();
+        assert_eq!(left, ["lost"]);
+    }
+
+    #[test]
+    fn language_detection_requires_the_members_opt_in() {
+        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().expect("store")));
+        let sink = test_sink(store.clone(), GatewayState::default());
         let facts = DiscordMessageFactsOwned {
             guild_id: "guild".into(),
             channel_id: "text".into(),

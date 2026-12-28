@@ -87,6 +87,11 @@ jobs:
         run: python3 -m unittest discover -s deploy/cloudflare -p 'test_api_proxy.py' -v
       - run: npm run check:rust-canaries
       - run: npm run check:rust
+      # Waits for the real two minute limit, so the normal test run leaves it out. The same
+      # arguments as in check:rust reuse its build: another one fills the disk of this machine.
+      - name: The bot restarts itself when a reconnection never ends
+        timeout-minutes: 10
+        run: cargo test --workspace --locked -- --ignored a_reconnection_that_never_ends
       # The portable Rust build deliberately omits Songbird's native Opus driver. Verify the
       # production voice feature separately on Linux, where CMake and the compiler toolchain are
       # present, so a control-plane-only green build can never hide a broken voice cutover.

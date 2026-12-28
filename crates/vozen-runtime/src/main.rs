@@ -2987,6 +2987,7 @@ async fn run() -> Result<(), RuntimeError> {
         )
         .await;
         if matches!(result, Err(DiscordRuntimeError::GatewayWatchdogRestart)) {
+            end_even_if_stuck();
             write_current_rejoin_marker(&gateway_state, planned_rejoin_marker.as_deref());
         }
         result
@@ -3140,10 +3141,28 @@ async fn wait_for_clean_shutdown_signal() {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = terminate.recv() => {},
             }
+            end_even_if_stuck();
             return;
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+    end_even_if_stuck();
+}
+
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(20);
+
+/// Ends the process when its orderly shutdown takes too long. A thread or a blocking task that
+/// never returns would otherwise keep a dead bot alive until Docker kills it a minute later.
+/// SQLite commits are on disk by then, and the rejoin marker is the first thing a shutdown writes.
+fn end_even_if_stuck() {
+    std::thread::spawn(|| {
+        std::thread::sleep(SHUTDOWN_LIMIT);
+        eprintln!(
+            "[shutdown] not finished after {}s; ending now",
+            SHUTDOWN_LIMIT.as_secs()
+        );
+        std::process::exit(1);
+    });
 }
 
 fn planned_rejoin_marker_path(database_path: &Path) -> Option<PathBuf> {
@@ -3158,17 +3177,15 @@ fn planned_rejoin_marker_path(database_path: &Path) -> Option<PathBuf> {
 }
 
 fn write_current_rejoin_marker(gateway_state: &GatewayState, path: Option<&Path>) {
-    let sessions = gateway_state.bot_voice_sessions();
-    if sessions.is_empty() {
+    let guilds = gateway_state.calls_to_restore(std::time::Instant::now());
+    if guilds.is_empty() {
         return;
     }
     let Some(path) = path else {
         eprintln!("[voice] planned rejoin marker path unavailable");
         return;
     };
-    if let Err(error) =
-        write_planned_rejoin_marker(sessions.into_iter().map(|(guild_id, _)| guild_id), path)
-    {
+    if let Err(error) = write_planned_rejoin_marker(guilds, path) {
         eprintln!(
             "[voice] could not write planned rejoin marker: {}",
             error.kind()

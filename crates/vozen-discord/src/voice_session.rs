@@ -279,6 +279,7 @@ impl<T: VoiceSessionTransport> VoiceSessionService<T> {
         // An explicit leave must immediately stop message admission even if the driver is
         // already gone. The later gateway update merely confirms this fail-closed state.
         self.gateway_state.set_bot_voice_channel(guild_id, None);
+        self.gateway_state.forget_lost_call(guild_id);
         let erased = self
             .store
             .lock()
@@ -545,10 +546,14 @@ mod tests {
             .expect("store")
             .remember_voice_presence("guild", "voice", 1)
             .expect("presence");
+        // The connection is being replaced when somebody asks Vozen to leave.
+        state.note_lost_call("guild");
         assert_eq!(
             service.leave_explicitly("guild").await,
             LeaveVoiceOutcome::TransportFailed
         );
+        assert!(!state.call_was_lost("guild"));
+        assert!(state.calls_to_restore(std::time::Instant::now()).is_empty());
         assert!(
             store
                 .lock()

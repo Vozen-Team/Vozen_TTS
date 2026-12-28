@@ -86,6 +86,8 @@ mod game_play_admission;
 mod game_score_command;
 mod game_session;
 mod gateway_composite;
+#[cfg(test)]
+mod gateway_silence_test;
 mod gateway_watch;
 mod greeting;
 mod guess_language_driver;
@@ -593,6 +595,8 @@ pub struct GatewayState {
     voice_bots: Arc<RwLock<BTreeMap<String, BTreeMap<String, bool>>>>,
     shard_stages: Arc<RwLock<BTreeMap<u64, ConnectionStage>>>,
     voice_drops_pending_reconnect: Arc<RwLock<BTreeSet<String>>>,
+    /// Servers whose call Vozen lost and could not join again, with the time of the loss.
+    lost_calls: Arc<RwLock<BTreeMap<String, std::time::Instant>>>,
     voice_joins: voice_session::VoiceJoins,
     #[cfg(feature = "voice-driver")]
     call_speakers: voice_receiver::CallSpeakers,
@@ -800,6 +804,47 @@ impl GatewayState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Remembers a call that ended because its connection was lost, not because somebody wanted it.
+    pub fn note_lost_call(&self, guild_id: &str) {
+        if let Ok(mut lost) = self.lost_calls.write() {
+            lost.insert(guild_id.to_owned(), std::time::Instant::now());
+        }
+    }
+
+    /// Whether the last call of this guild was lost and not ended by somebody.
+    pub fn call_was_lost(&self, guild_id: &str) -> bool {
+        self.lost_calls
+            .read()
+            .is_ok_and(|lost| lost.contains_key(guild_id))
+    }
+
+    pub(crate) fn forget_lost_call(&self, guild_id: &str) {
+        if let Ok(mut lost) = self.lost_calls.write() {
+            lost.remove(guild_id);
+        }
+    }
+
+    /// The servers whose call a planned restart has to restore: the current calls, and the ones
+    /// that were lost shortly before. A dead gateway takes the calls down with it, so the restart
+    /// that repairs it finds none of them left.
+    pub fn calls_to_restore(&self, now: std::time::Instant) -> BTreeSet<String> {
+        let mut guilds: BTreeSet<String> = self
+            .bot_voice_sessions()
+            .into_iter()
+            .map(|(guild_id, _)| guild_id)
+            .collect();
+        if let Ok(lost) = self.lost_calls.read() {
+            guilds.extend(
+                lost.iter()
+                    .filter(|(_, since)| {
+                        now.saturating_duration_since(**since) <= MAX_PLANNED_REJOIN_AGE
+                    })
+                    .map(|(guild_id, _)| guild_id.clone()),
+            );
+        }
+        guilds
     }
 
     /// Current bot identity received from Discord READY. It is transient process state, never a
@@ -1085,6 +1130,10 @@ impl GatewayState {
         if let Ok(mut guilds) = self.voice_channels.write() {
             if is_our_bot {
                 self.update_voice_destination(guild_id, channel_id.as_deref());
+                // Discord's late word that Vozen is out does not undo the loss.
+                if channel_id.is_some() {
+                    self.forget_lost_call(guild_id);
+                }
             }
             let users = guilds.entry(guild_id.to_owned()).or_default();
             // Stream numbers start over in another channel, also when a moderator moves Vozen.
@@ -1159,6 +1208,7 @@ impl GatewayState {
         if let Ok(mut pending) = self.voice_drops_pending_reconnect.write() {
             pending.remove(guild_id);
         }
+        self.forget_lost_call(guild_id);
         if let Ok(mut channel_names) = self.channel_names.write() {
             channel_names.remove(guild_id);
         }
@@ -1387,12 +1437,23 @@ fn system_now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+const SHARD_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn shard_reports(shard_manager: &ShardManager) -> BTreeMap<u64, gateway_watch::ShardReport> {
+    let runners = shard_manager.runners.lock().await;
+    runners
+        .iter()
+        .map(|(id, runner)| (id.get() as u64, (runner.stage, runner.latency)))
+        .collect()
+}
+
 async fn run_gateway_watch(gateway_state: GatewayState, shard_manager: Arc<ShardManager>) {
     let check_interval = std::time::Duration::from_millis(gateway_watch::CHECK_INTERVAL_MS as u64);
     let mut interval = tokio::time::interval(check_interval);
     let mut last_tick = std::time::Instant::now();
     let mut unhealthy_since_ms = None;
     let mut healthy_ticks = 0_u32;
+    let mut pulses = gateway_watch::ShardPulses::new(last_tick);
     loop {
         interval.tick().await;
         let now = std::time::Instant::now();
@@ -1410,14 +1471,23 @@ async fn run_gateway_watch(gateway_state: GatewayState, shard_manager: Arc<Shard
             );
             return;
         }
-        let live_stages = {
-            let runners = shard_manager.runners.lock().await;
-            runners
-                .iter()
-                .map(|(id, runner)| (id.get() as u64, runner.stage))
-                .collect()
-        };
-        gateway_state.reconcile_live_shards(live_stages);
+        // Without an answer the last stages stay, and the silence goes on.
+        if let Ok(live) =
+            tokio::time::timeout(SHARD_REPORT_TIMEOUT, shard_reports(&shard_manager)).await
+        {
+            pulses.observe(&live, now);
+            let live_stages = live.into_iter().map(|(id, (stage, _))| (id, stage));
+            gateway_state.reconcile_live_shards(live_stages.collect());
+        }
+        let silence = pulses.silence(now);
+        if silence >= gateway_watch::MAX_SILENCE {
+            gateway_state.ready.store(false, Ordering::Release);
+            eprintln!(
+                "[gateway] no heartbeat confirmed by Discord for {}s; requesting supervisor restart",
+                silence.as_secs()
+            );
+            return;
+        }
         let decision = gateway_watch::evaluate_gateway(
             gateway_state.is_ready(),
             unhealthy_since_ms,
@@ -1427,7 +1497,7 @@ async fn run_gateway_watch(gateway_state: GatewayState, shard_manager: Arc<Shard
         );
         unhealthy_since_ms = decision.unhealthy_since_ms;
         if decision.healthy {
-            if healthy_ticks.is_multiple_of(5) {
+            if healthy_ticks.is_multiple_of(gateway_watch::HEALTHY_LOG_CHECKS) {
                 eprintln!(
                     "[gateway] healthy: Ready, {} guild(s)",
                     gateway_state.guild_count()
@@ -1966,6 +2036,33 @@ mod tests {
             state.bot_voice_sessions(),
             vec![("guild-c".into(), "voice".into())]
         );
+    }
+
+    #[test]
+    fn a_restart_restores_current_and_recently_lost_calls_only() {
+        let state = GatewayState::default();
+        state.remember_bot_user("bot".into());
+        for guild in ["live", "lost", "asked-to-leave", "back-again", "left-guild"] {
+            state.set_bot_voice_channel(guild, Some("voice".into()));
+        }
+        state.set_bot_voice_channel("asked-to-leave", None);
+        for guild in ["lost", "back-again", "left-guild"] {
+            state.set_bot_voice_channel(guild, None);
+            state.note_lost_call(guild);
+        }
+        // Discord confirms the leave after the call was given up.
+        state.update_voice_state("lost", "bot", None);
+        assert!(state.call_was_lost("lost"));
+        state.set_bot_voice_channel("back-again", Some("other".into()));
+        state.set_bot_voice_channel("back-again", None);
+        assert!(!state.call_was_lost("back-again"));
+        state.forget_guild("left-guild");
+
+        let now = std::time::Instant::now();
+        let restored = |now| state.calls_to_restore(now).into_iter().collect::<Vec<_>>();
+        assert_eq!(restored(now), ["live", "lost"]);
+        let too_late = now + MAX_PLANNED_REJOIN_AGE + Duration::from_secs(1);
+        assert_eq!(restored(too_late), ["live"]);
     }
 
     #[test]
