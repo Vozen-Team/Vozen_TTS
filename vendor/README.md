@@ -37,6 +37,13 @@ instead of as "no message yet", which made a join or resume loop without a pause
 log shows that either has happened in production. Test both in a real call before
 release.
 
+The numbers of a speaker's packets wrap after 65535. The published code took the last
+number before the wrap for 65535 lost packets and decoded all of them at once, on a
+thread that also serves Discord. In production this held the whole bot for 5 to 10
+seconds, about once in 22 minutes of speech of each speaker (measured with perf on
+2026-12-27). That comparison gave zero for every other packet, so it is removed; real
+losses are still concealed one tick at a time.
+
 ## Experimental MLS dependency upgrade
 
 Davey 0.1.4 is also copied from its published package, with the MIT license and

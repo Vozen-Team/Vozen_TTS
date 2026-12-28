@@ -2,7 +2,7 @@
   "crate": "songbird",
   "version": "0.6.0",
   "source": "https://crates.io/api/v1/crates/songbird/0.6.0/download",
-  "change": "Cargo.toml ringbuf 0.4 -> 0.5.3; source security corrections for event cancellation, unauthenticated RTP/RTCP admission bounded payload slicing, cancellation of queued speech when the voice destination changes, creation of the encryption session during a call and voice websockets closed without a status code; regressions included.",
+  "change": "Cargo.toml ringbuf 0.4 -> 0.5.3; source security corrections for event cancellation, unauthenticated RTP/RTCP admission bounded payload slicing, cancellation of queued speech when the voice destination changes, creation of the encryption session during a call, voice websockets closed without a status code and the wrap of the packet numbers of a speaker; regressions included.",
   "originalFiles": {
     ".cargo_vcs_info.json": "f95f4696fe25a5144d38cec5c5cc27dc91d35ec799ad93bc5a7faed05adb5eec",
     "build.rs": "66e6fc51409659a193de07a83605acd7dd8b563247b87d08c936e80138552111",
@@ -186,8 +186,28 @@
         "body,"
       ],
       [
+        "use tracing::{error, warn};",
+        "use tracing::error;"
+      ],
+      [
+        "            // We still need to compute missed packets here in case of long loss chains or similar.\n            // This occurs due to the fallback in 'store_packet' (i.e., empty buffer and massive seq difference).\n            // Normal losses should be handled by the below `else` branch.\n            let new_seq: u16 = rtp.get_sequence().into();\n            let missed_packets = new_seq.saturating_sub(self.playout_buffer.next_seq().0);\n",
+        "            // Losses are handled by the below `else` branch, one per tick. Upstream also compared this\n            // packet with the next number of the playout buffer, which already counts it: the result\n            // was 0, and 65535 for the last number before the wrap. Decoding that many missed packets\n            // at once held the async runtime for 5 to 10 seconds.\n"
+      ],
+      [
+        "                missed_packets,\n                should_decode && decrypted,",
+        "                should_decode && decrypted,"
+      ],
+      [
+        "        missed_packets: u16,\n        decode: bool,",
+        "        decode: bool,"
+      ],
+      [
+        "            for _ in 0..missed_packets {\n                let dest_samples = (&mut out[..])\n                    .try_into()\n                    .expect(\"Decode logic will cap decode buffer size at i32::MAX.\");\n                if let Err(e) = self.decoder.decode(&[], dest_samples, false) {\n                    warn!(\"Issue while decoding for missed packet: {:?}.\", e);\n                }\n            }\n\n            // In general, we should expect 20 ms frames.",
+        "            // In general, we should expect 20 ms frames."
+      ],
+      [
         "",
-        "\n#[cfg(test)]\nmod security_tests {\n    use super::*;\n    use bytes::Bytes;\n    use std::num::NonZeroU8;\n\n    #[test]\n    fn malformed_decrypted_ranges_are_rejected_and_raw_pass_mode_is_preserved() {\n        for mode in [CryptoMode::Aes256Gcm, CryptoMode::XChaCha20Poly1305] {\n            for size in 0..mode.payload_suffix_len() {\n                for decrypted in [false, true] {\n                    let mut data = vec![0; 12 + size];\n                    data[0] = 0x80; data[1] = 120;\n                    let mut config = Config::default();\n                    config.playout_buffer_length = NonZeroU8::new(1).unwrap();\n                    config.decode_mode = if decrypted { DecodeMode::Decrypt } else { DecodeMode::Pass };\n                    let mut state = SsrcState::new(&RtpPacket::new(&data).unwrap(), mode, &config);\n                    state.store_packet(StoredPacket { packet: Bytes::from(data), decrypted }, &config);\n                    let result = state.get_voice_tick(&config);\n                    if decrypted {\n                        assert!(result.is_err());\n                    } else {\n                        let tick = result.unwrap().unwrap();\n                        assert!(tick.decoded_voice.is_none());\n                        let packet = tick.packet.unwrap();\n                        assert_eq!((packet.payload_offset, packet.payload_end_pad), (0, 0));\n                    }\n                }\n            }\n        }\n    }\n}\n"
+        "\n#[cfg(test)]\nmod security_tests {\n    use super::*;\n    use bytes::Bytes;\n    use std::num::NonZeroU8;\n\n    #[test]\n    fn malformed_decrypted_ranges_are_rejected_and_raw_pass_mode_is_preserved() {\n        for mode in [CryptoMode::Aes256Gcm, CryptoMode::XChaCha20Poly1305] {\n            for size in 0..mode.payload_suffix_len() {\n                for decrypted in [false, true] {\n                    let mut data = vec![0; 12 + size];\n                    data[0] = 0x80; data[1] = 120;\n                    let mut config = Config::default();\n                    config.playout_buffer_length = NonZeroU8::new(1).unwrap();\n                    config.decode_mode = if decrypted { DecodeMode::Decrypt } else { DecodeMode::Pass };\n                    let mut state = SsrcState::new(&RtpPacket::new(&data).unwrap(), mode, &config);\n                    state.store_packet(StoredPacket { packet: Bytes::from(data), decrypted }, &config);\n                    let result = state.get_voice_tick(&config);\n                    if decrypted {\n                        assert!(result.is_err());\n                    } else {\n                        let tick = result.unwrap().unwrap();\n                        assert!(tick.decoded_voice.is_none());\n                        let packet = tick.packet.unwrap();\n                        assert_eq!((packet.payload_offset, packet.payload_end_pad), (0, 0));\n                    }\n                }\n            }\n        }\n    }\n\n    /// The same speech has to sound the same whatever number its packets start at.\n    #[test]\n    fn the_sequence_wrap_is_not_a_loss() {\n        let mode = CryptoMode::Aes256Gcm;\n        let mut config = Config::default();\n        config.playout_buffer_length = NonZeroU8::new(1).unwrap();\n        config.decode_mode = DecodeMode::Decode(DecodeConfig::default());\n        let mut encoder =\n            opus2::Encoder::new(48_000, opus2::Channels::Stereo, opus2::Application::Audio).unwrap();\n        let frames: Vec<Vec<u8>> = (0..6)\n            .map(|frame| {\n                let tone: Vec<f32> = (0..960)\n                    .flat_map(|sample| [((frame * 960 + sample) as f32 * 0.0576).sin() * 0.5; 2])\n                    .collect();\n                encoder.encode_vec_float(&tone, 1_000).unwrap()\n            })\n            .collect();\n        let heard = |first: u16| {\n            let mut speaker: Option<SsrcState> = None;\n            let mut sound = Vec::new();\n            for (number, frame) in frames.iter().enumerate() {\n                let mut data = vec![0; 12 + mode.payload_prefix_len()];\n                data[0] = 0x80; data[1] = 120;\n                data[2..4].copy_from_slice(&first.wrapping_add(number as u16).to_be_bytes());\n                data[4..8].copy_from_slice(&(number as u32 * 960).to_be_bytes());\n                data.extend_from_slice(frame);\n                data.resize(data.len() + mode.payload_suffix_len(), 0);\n                let state = speaker.get_or_insert_with(|| {\n                    SsrcState::new(&RtpPacket::new(&data).unwrap(), mode, &config)\n                });\n                state.store_packet(StoredPacket { packet: Bytes::from(data), decrypted: true }, &config);\n                sound.push(state.get_voice_tick(&config).unwrap().unwrap().decoded_voice.unwrap());\n            }\n            sound\n        };\n        let plain = heard(100);\n        assert!(plain.iter().flatten().any(|sample| *sample != 0));\n        assert!(heard(65_533) == plain);\n    }\n}\n"
       ]
     ],
     "src/driver/tasks/ws.rs": [
@@ -220,6 +240,12 @@
       [
         "",
         "\n#[cfg(all(test, feature = \"tungstenite\"))]\nmod security_tests {\n    use super::*;\n    use tokio::net::TcpListener;\n\n    #[test]\n    fn a_close_without_a_code_is_an_error_and_a_ping_is_not() {\n        assert!(matches!(\n            convert_ws_message(Some(Message::Close(None))),\n            Err(Error::WsClosed(None))\n        ));\n        assert!(matches!(\n            convert_ws_message(Some(Message::Ping(Bytes::new()))),\n            Ok(None)\n        ));\n    }\n\n    #[tokio::test]\n    async fn a_closed_socket_is_never_reported_as_no_message_yet() {\n        let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n        let address = listener.local_addr().unwrap();\n        let server = tokio::spawn(async move {\n            let (socket, _) = listener.accept().await.unwrap();\n            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();\n            socket.close(None).await.unwrap();\n            while let Some(Ok(_)) = socket.next().await {}\n        });\n        let url = Url::parse(&format!(\"ws://{address}\")).unwrap();\n        let mut client = WsStream::connect(url).await.unwrap();\n\n        timeout(Duration::from_secs(5), async {\n            // First the close itself, then the end of the stream.\n            for _ in 0..2 {\n                assert!(matches!(\n                    client.recv_event_no_timeout().await,\n                    Err(Error::WsClosed(None))\n                ));\n            }\n            assert!(matches!(\n                client.recv_event().await,\n                Err(Error::WsClosed(None))\n            ));\n        })\n        .await\n        .expect(\"a closed socket must answer at once\");\n        server.await.unwrap();\n    }\n}\n"
+      ]
+    ],
+    "src/driver/tasks/udp_rx/playout_buffer.rs": [
+      [
+        "\n    pub fn next_seq(&self) -> RtpSequence {\n        self.next_seq\n    }\n}\n\n#[inline]",
+        "}\n\n#[inline]"
       ]
     ]
   }

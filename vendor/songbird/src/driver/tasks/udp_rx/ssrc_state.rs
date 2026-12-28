@@ -10,7 +10,7 @@ use crate::{
 };
 use discortp::{rtp::RtpExtensionPacket, Packet, PacketSize};
 use opus2::{Decoder as OpusDecoder, ErrorCode};
-use tracing::{error, warn};
+use tracing::error;
 
 #[derive(Debug)]
 pub struct SsrcState {
@@ -90,17 +90,15 @@ impl SsrcState {
             let end = payload.len().checked_sub(payload_end_pad).ok_or(Error::IllegalVoicePacket)?;
             let body = payload.get(payload_offset..end).ok_or(Error::IllegalVoicePacket)?;
 
-            // We still need to compute missed packets here in case of long loss chains or similar.
-            // This occurs due to the fallback in 'store_packet' (i.e., empty buffer and massive seq difference).
-            // Normal losses should be handled by the below `else` branch.
-            let new_seq: u16 = rtp.get_sequence().into();
-            let missed_packets = new_seq.saturating_sub(self.playout_buffer.next_seq().0);
+            // Losses are handled by the below `else` branch, one per tick. Upstream also compared this
+            // packet with the next number of the playout buffer, which already counts it: the result
+            // was 0, and 65535 for the last number before the wrap. Decoding that many missed packets
+            // at once held the async runtime for 5 to 10 seconds.
 
             // TODO: maybe hand over audio and extension indices alongside packet?
             let (audio, _packet_size) = self.scan_and_decode(
                 body,
                 extensions,
-                missed_packets,
                 should_decode && decrypted,
             )?;
 
@@ -130,7 +128,6 @@ impl SsrcState {
         &mut self,
         data: &[u8],
         extension: bool,
-        missed_packets: u16,
         decode: bool,
     ) -> Result<(Option<Vec<i16>>, usize)> {
         let start = if extension {
@@ -146,15 +143,6 @@ impl SsrcState {
 
         let pkt = if decode {
             let mut out = vec![0; self.decode_size.len()];
-
-            for _ in 0..missed_packets {
-                let dest_samples = (&mut out[..])
-                    .try_into()
-                    .expect("Decode logic will cap decode buffer size at i32::MAX.");
-                if let Err(e) = self.decoder.decode(&[], dest_samples, false) {
-                    warn!("Issue while decoding for missed packet: {:?}.", e);
-                }
-            }
 
             // In general, we should expect 20 ms frames.
             // However, Discord occasionally like to surprise us with something bigger.
@@ -227,5 +215,45 @@ mod security_tests {
                 }
             }
         }
+    }
+
+    /// The same speech has to sound the same whatever number its packets start at.
+    #[test]
+    fn the_sequence_wrap_is_not_a_loss() {
+        let mode = CryptoMode::Aes256Gcm;
+        let mut config = Config::default();
+        config.playout_buffer_length = NonZeroU8::new(1).unwrap();
+        config.decode_mode = DecodeMode::Decode(DecodeConfig::default());
+        let mut encoder =
+            opus2::Encoder::new(48_000, opus2::Channels::Stereo, opus2::Application::Audio).unwrap();
+        let frames: Vec<Vec<u8>> = (0..6)
+            .map(|frame| {
+                let tone: Vec<f32> = (0..960)
+                    .flat_map(|sample| [((frame * 960 + sample) as f32 * 0.0576).sin() * 0.5; 2])
+                    .collect();
+                encoder.encode_vec_float(&tone, 1_000).unwrap()
+            })
+            .collect();
+        let heard = |first: u16| {
+            let mut speaker: Option<SsrcState> = None;
+            let mut sound = Vec::new();
+            for (number, frame) in frames.iter().enumerate() {
+                let mut data = vec![0; 12 + mode.payload_prefix_len()];
+                data[0] = 0x80; data[1] = 120;
+                data[2..4].copy_from_slice(&first.wrapping_add(number as u16).to_be_bytes());
+                data[4..8].copy_from_slice(&(number as u32 * 960).to_be_bytes());
+                data.extend_from_slice(frame);
+                data.resize(data.len() + mode.payload_suffix_len(), 0);
+                let state = speaker.get_or_insert_with(|| {
+                    SsrcState::new(&RtpPacket::new(&data).unwrap(), mode, &config)
+                });
+                state.store_packet(StoredPacket { packet: Bytes::from(data), decrypted: true }, &config);
+                sound.push(state.get_voice_tick(&config).unwrap().unwrap().decoded_voice.unwrap());
+            }
+            sound
+        };
+        let plain = heard(100);
+        assert!(plain.iter().flatten().any(|sample| *sample != 0));
+        assert!(heard(65_533) == plain);
     }
 }

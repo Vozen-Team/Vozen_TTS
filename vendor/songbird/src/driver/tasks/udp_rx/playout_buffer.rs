@@ -191,10 +191,6 @@ impl PlayoutBuffer {
 
         out
     }
-
-    pub fn next_seq(&self) -> RtpSequence {
-        self.next_seq
-    }
 }
 
 #[inline]
